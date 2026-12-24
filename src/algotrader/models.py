@@ -170,3 +170,4 @@ class StrangleState:
     trades_today: int = 0
     halt_reason: str = ""
     is_expiry_day: bool = False
+    max_spot_move_bps: int = 0

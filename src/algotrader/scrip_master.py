@@ -95,9 +95,9 @@ class SensexScripMaster:
             if contract is None:
                 continue
             exp_date = date.fromisoformat(contract.expiry)
-            by_expiry.setdefault(exp_date, {})[
-                (contract.strike_paise, contract.option_type)
-            ] = contract
+            by_expiry.setdefault(exp_date, {})[(contract.strike_paise, contract.option_type)] = (
+                contract
+            )
             target_set = ce_sets if contract.option_type is OptionType.CE else pe_sets
             target_set.setdefault(exp_date, set()).add(contract.strike_paise)
             token_map[contract.token] = contract
@@ -235,6 +235,7 @@ class SensexScripMaster:
         ltp_by_token: Mapping[str, int],
         max_adjust_steps: int = 2,
         max_skew_bps: int = 2500,
+        min_option_premium_paise: int = 0,
     ) -> tuple[OptionContract, OptionContract]:
         """Anchor at equal spot distance, then nudge within steps to balance CE/PE premiums."""
         base_ce, base_pe = self.select_strangle_contracts(
@@ -245,11 +246,13 @@ class SensexScripMaster:
 
         ce_ltp = ltp_by_token.get(base_ce.token, 0)
         pe_ltp = ltp_by_token.get(base_pe.token, 0)
-        if ce_ltp > 0 and pe_ltp > 0:
-            hi = max(ce_ltp, pe_ltp)
-            skew_bps = (abs(ce_ltp - pe_ltp) * 10_000) // hi
-            if skew_bps <= max_skew_bps:
-                return base_ce, base_pe
+        if ce_ltp <= 0 or pe_ltp <= 0:
+            return base_ce, base_pe
+
+        hi = max(ce_ltp, pe_ltp)
+        skew_bps = (abs(ce_ltp - pe_ltp) * 10_000) // hi
+        if skew_bps <= max_skew_bps:
+            return base_ce, base_pe
 
         ce_strikes = self._ce_strikes_by_expiry[expiry]
         pe_strikes = self._pe_strikes_by_expiry[expiry]
@@ -258,16 +261,32 @@ class SensexScripMaster:
         pe_idx = bisect_left(pe_strikes, base_pe.strike_paise)
 
         ce_cands = self._otm_candidates(
-            ce_strikes, ce_idx, max_adjust_steps, OptionType.CE, spot_paise, chain, ltp_by_token
+            ce_strikes,
+            ce_idx,
+            max_adjust_steps,
+            OptionType.CE,
+            spot_paise,
+            chain,
+            ltp_by_token,
+            min_option_premium_paise,
         )
         pe_cands = self._otm_candidates(
-            pe_strikes, pe_idx, max_adjust_steps, OptionType.PE, spot_paise, chain, ltp_by_token
+            pe_strikes,
+            pe_idx,
+            max_adjust_steps,
+            OptionType.PE,
+            spot_paise,
+            chain,
+            ltp_by_token,
+            min_option_premium_paise,
         )
         best_pair: tuple[OptionContract, OptionContract] = (base_ce, base_pe)
         best_score: tuple[int, int] | None = None
         for d_ce, cand_ce in ce_cands:
             for d_pe, cand_pe in pe_cands:
-                diff = abs(ltp_by_token[cand_ce.token] - ltp_by_token[cand_pe.token])
+                c_ltp = ltp_by_token[cand_ce.token]
+                p_ltp = ltp_by_token[cand_pe.token]
+                diff = abs(c_ltp - p_ltp)
                 score = (diff, d_ce + d_pe)
                 if best_score is None or score < best_score:
                     best_score = score
@@ -283,8 +302,10 @@ class SensexScripMaster:
         spot_paise: int,
         chain: dict[tuple[int, OptionType], OptionContract],
         ltp_by_token: Mapping[str, int],
+        min_option_premium_paise: int = 0,
     ) -> list[tuple[int, OptionContract]]:
         candidates: list[tuple[int, OptionContract]] = []
+        floor_px = max(0, min_option_premium_paise)
         for delta in range(-max_steps, max_steps + 1):
             idx = base_idx + delta
             if not (0 <= idx < len(strikes)):
@@ -295,7 +316,10 @@ class SensexScripMaster:
             if opt_type is OptionType.PE and strike >= spot_paise:
                 continue
             contract = chain.get((strike, opt_type))
-            if contract is not None and ltp_by_token.get(contract.token, 0) > 0:
+            if contract is None:
+                continue
+            ltp = ltp_by_token.get(contract.token, 0)
+            if ltp > 0 and ltp >= floor_px:
                 candidates.append((abs(delta), contract))
         return candidates
 
@@ -310,7 +334,5 @@ class SensexScripMaster:
         low = spot_paise - band_paise
         high = spot_paise + band_paise
         return [
-            contract.token
-            for (strike, _opt), contract in chain.items()
-            if low <= strike <= high
+            contract.token for (strike, _opt), contract in chain.items() if low <= strike <= high
         ]

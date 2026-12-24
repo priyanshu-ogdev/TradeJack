@@ -10,30 +10,40 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $RepoRoot
+try {
+    Write-Host "=== TradeJack Preflight Check ===" -ForegroundColor Cyan
 
-Write-Host "=== TradeJack Preflight Check ===" -ForegroundColor Cyan
+    $killPath = Join-Path $RepoRoot "KILL_SWITCH"
+    $envPath = if ([System.IO.Path]::IsPathRooted($EnvFile)) { $EnvFile } else { Join-Path $RepoRoot $EnvFile }
+    $scripPath = if ([System.IO.Path]::IsPathRooted($ScripMaster)) { $ScripMaster } else { Join-Path $RepoRoot $ScripMaster }
 
-if (Test-Path "KILL_SWITCH") {
-    Write-Warning "KILL_SWITCH file exists! Remove it only when ready to trade."
-} else {
-    Write-Host "[OK] No KILL_SWITCH active." -ForegroundColor Green
-}
-
-if (-not (Test-Path $EnvFile)) {
-    Write-Error "Missing $EnvFile. Copy .env.example to .env and fill credentials."
-    exit 1
-}
-
-if (Test-Path $ScripMaster) {
-    $ageHours = ((Get-Date) - (Get-Item $ScripMaster).LastWriteTime).TotalHours
-    if ($ageHours -gt $MaxScripAgeHours) {
-        Write-Warning ("ScripMaster is {0:N1}h old. Refresh with --refresh-scrip-master." -f $ageHours)
+    if (Test-Path $killPath) {
+        Write-Warning "KILL_SWITCH file exists at $killPath! Remove it only when ready to trade."
+        exit 2
     } else {
-        Write-Host ("[OK] ScripMaster age: {0:N1}h" -f $ageHours) -ForegroundColor Green
+        Write-Host "[OK] No KILL_SWITCH active." -ForegroundColor Green
     }
-} else {
-    Write-Warning "ScripMaster not found at $ScripMaster."
-}
 
-tradejack status --env-file $EnvFile
-exit $LASTEXITCODE
+    if (-not (Test-Path $envPath)) {
+        Write-Error "Missing $envPath. Copy .env.example to .env and fill credentials."
+        exit 1
+    }
+
+    if (Test-Path $scripPath) {
+        $ageHours = ((Get-Date) - (Get-Item $scripPath).LastWriteTime).TotalHours
+        if ($ageHours -gt $MaxScripAgeHours) {
+            Write-Warning ("ScripMaster is {0:N1}h old. Refresh with --refresh-scrip-master." -f $ageHours)
+        } else {
+            Write-Host ("[OK] ScripMaster age: {0:N1}h" -f $ageHours) -ForegroundColor Green
+        }
+    } else {
+        Write-Warning "ScripMaster not found at $scripPath."
+    }
+
+    python -m algotrader.cli status --env-file $envPath
+    exit $LASTEXITCODE
+} finally {
+    Pop-Location
+}

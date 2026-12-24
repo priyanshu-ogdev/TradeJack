@@ -62,8 +62,13 @@ def test_rate_limiter_enforces_below_10_ops() -> None:
     with pytest.raises(RateLimitExceeded):
         limiter.acquire_or_raise()
 
+    # Strict 1-second sliding window: still blocked at +0.5s (no burst doubling!)
     now_ns += 500_000_000
-    for _ in range(4):
+    assert limiter.try_acquire() is False
+
+    # Window clears at +1.0s -> full budget available again
+    now_ns += 500_000_000
+    for _ in range(8):
         assert limiter.try_acquire() is True
     assert limiter.try_acquire() is False
 
@@ -199,8 +204,9 @@ def test_trailing_sl_gap_escalation_at_ts0_and_eod_squareoff() -> None:
         state, Tick(pe.token, 3_400, 3_350, 3_450, 1_500_000_000, t_entry + 122)
     )
     assert gap_esc[1].reason == ExitReason.GAP_ESCALATION
+    state = engine.attach_order_id(state, OptionType.PE, "EX_PE_1", OrderSlot.EXIT)
 
-    # EOD squareoff still closes open CE leg even when PE is already EXIT_PENDING
+    # EOD squareoff still closes open CE leg even when PE is already EXIT_PENDING with active exit
     t_sq = parse_ist_time_sec("15:10:00")
     state, sq_intents = engine.on_option_tick(
         state, Tick(ce.token, 18_000, 17_950, 18_050, 30_000_000_000, t_sq)

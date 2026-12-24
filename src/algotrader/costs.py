@@ -105,15 +105,7 @@ def compute_order_charges_paise(
     config: CostConfig,
 ) -> int:
     """Compute exact integer BSE options order charges (paise) including taxes and GST."""
-    if turnover_paise <= 0:
-        return 0
-    brokerage = config.brokerage_per_order_paise
-    exchange_fee = (turnover_paise * config.exchange_txn_ppm) // 1_000_000
-    sebi_fee = (turnover_paise * config.sebi_turnover_ppm) // 1_000_000
-    stt = (turnover_paise * config.stt_sell_ppm) // 1_000_000 if side is Side.SELL else 0
-    stamp = (turnover_paise * config.stamp_duty_buy_ppm) // 1_000_000 if side is Side.BUY else 0
-    gst = ((brokerage + exchange_fee + sebi_fee) * config.gst_bps) // 10_000
-    return brokerage + exchange_fee + sebi_fee + stt + stamp + gst
+    return compute_order_charges_breakdown(side, turnover_paise, config).total_paise
 
 
 def apply_slippage_paise(

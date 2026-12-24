@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 .venv/
 __pycache__/
 *.pyc
@@ -8,5 +10,11 @@ KILL_SWITCH
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
-infra/oracle-wireguard/*.conf
+*.conf
 *.key
+*.pem
+*.ppk
+*.pfx
+*.p12
+id_rsa*
+id_ed25519*

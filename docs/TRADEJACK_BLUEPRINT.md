@@ -9,8 +9,8 @@
 | `src/algotrader/costs.py` | Exact integer-paise BSE F&O charge breakdown (brokerage, STT, exchange txn, SEBI fee, stamp duty, GST), slippage & tick rounding |
 | `src/algotrader/scrip_master.py` | Dynamic Angel One `OpenAPIScripMaster` parser (`BFO` `SENSEX` `OPTIDX`), auto lot-size (`20 -> 25` from Jan 2027), premium-balanced strike selection |
 | `src/algotrader/strategy.py` | Zero-allocation neutral-tick state machine (`StrangleEngine`): SL-L, trailing SL, move-to-cost, fixed TP, gap escalation, Thursday/0-DTE 12:00 PM exit, early stagnation exit |
-| `src/algotrader/risk_guard.py` | Thread-safe `< 10 OPS` token bucket, proxy-bypassed IPv4 check, daily net loss breaker & disk `KILL_SWITCH` |
-| `src/algotrader/broker.py` | `PaperBroker`, `SmartAPIBroker` (`TOTP`, `placeOrder`, `modifyOrder`, `cancelOrder`, `orderBook`, `tradeBook`, `rmsLimit`, `position`, `holding`, `ltpData`, `SmartWebSocketV2`), `dispatch_intents` cancel-race guard |
+| `src/algotrader/risk_guard.py` | Thread-safe `< 10 OPS` 1-second sliding-window limiter, proxy-bypassed IPv4/IPv6 checks, daily net/MTM loss breaker & disk `KILL_SWITCH` |
+| `src/algotrader/broker.py` | `PaperBroker`, `SmartAPIBroker` (`TOTP`, `placeOrder` with `producttype=INTRADAY` & `ordertag=TRADEJACK`, `modifyOrder`, `cancelOrder`, `orderBook`, `tradeBook`, `rmsLimit`, `position`, `holding`, `ltpData`, verified-TLS `SmartWebSocketV2`), `dispatch_intents` cancel-race guard |
 | `src/algotrader/state_store.py` | Atomic `fsync` + `os.replace` JSON state persistence & broker snapshot reconciliation |
 | `src/algotrader/ledger.py` | Append-only JSONL audit & tax ledger (`TradeLedger`) with Indian FY grouping, ICAI F&O turnover, and CSV export |
 | `src/algotrader/runner.py` | Lock-free `SimpleQueue` orchestrator for live/paper sessions |
@@ -20,7 +20,7 @@
 ## 2. Strategy Rules Encoded
 
 - **Strike Selection:** Symmetric distance from Sensex spot (`points` or `percent`), with optional adjacent-strike nudge (`balance_premium_max_steps`, `balance_premium_max_skew_bps`) to keep CE and PE premiums balanced.
-- **Trading Days:** All trading days (`0–6 DTE`), strictly **intraday only** (no overnight holds).
+- **Trading Days:** All trading days (`0–7 DTE` default window), strictly **intraday only** (`producttype="INTRADAY"` by default, configurable to `"CARRYFORWARD"`).
 - **Mandatory Time Exits:**
   - **Thursday / 0-DTE expiry:** Hard square-off at **12:00 PM IST** (`expiry_day_squareoff_ist`).
   - **Non-expiry days:** Hard square-off at **15:10 PM IST** (`squareoff_ist`).
@@ -30,7 +30,7 @@
 ## 3. Angel One SmartAPI Compliance Checklist (2026)
 
 1. **SmartAPI App:** Created at `https://smartapi.angelone.in/new/apps` under your own Client ID as a **Tech-savvy Retail Investor** running self-developed code.
-2. **Static IPv4 (mandatory for live orders since 01-Apr-2026):** Dynamic home broadband IPs fail when rotated. See [NETWORK_AND_STATIC_IP.md](NETWORK_AND_STATIC_IP.md) for permanent laptop-first options (Oracle Cloud Always Free Mumbai + WireGuard split-tunnel, AWS Lightsail Mumbai, or ISP static IP) and why Cloudflare Free/WARP does not qualify.
+2. **Static IPv4 / IPv6 (mandatory for live orders since 01-Apr-2026):** Dynamic home broadband IPs fail when rotated. Set `ANGEL_USE_IPV6_ENDPOINT=true` with `ANGEL_STATIC_IPV6` for dual-stack `apiconnect-v2.angelone.in`, or see [NETWORK_AND_STATIC_IP.md](NETWORK_AND_STATIC_IP.md) for IPv4 static-IP options.
 3. **Order Rate Cap:** `RiskConfig.max_ops <= 9` enforces staying strictly below the **10 OPS** retail threshold.
 4. **Exchange-Side Stops:** `BFO` uses `variety="STOPLOSS"`, `ordertype="STOPLOSS_LIMIT"` (never `ROBO`).
 5. **Secrets Hygiene:** Store `ANGEL_API_KEY`, `ANGEL_CLIENT_CODE`, `ANGEL_PIN`, `ANGEL_TOTP_SECRET`, and `ANGEL_STATIC_IPV4` only in local `.env` / OS environment variables.

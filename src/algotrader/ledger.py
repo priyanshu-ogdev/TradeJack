@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import os
 from dataclasses import asdict, dataclass, fields
 from datetime import date
@@ -12,7 +13,26 @@ from algotrader.config import CostConfig
 from algotrader.costs import compute_order_charges_breakdown
 from algotrader.models import LegPosition, LegStatus, Side, StrangleState
 
+logger = logging.getLogger(__name__)
 LedgerMode = Literal["LIVE", "PAPER", "BACKTEST"]
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_value(value: object) -> object:
+    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+def _entry_dedup_key(entry: LedgerEntry) -> tuple[str, str, str, str, str, str]:
+    return (
+        entry.trade_date,
+        entry.mode,
+        entry.entry_order_id,
+        entry.exit_order_id,
+        entry.symbol,
+        entry.option_type,
+    )
 
 
 def indian_financial_year(iso_date: str) -> str:
@@ -147,13 +167,27 @@ class TradeLedger:
         mode: LedgerMode = "PAPER",
         strategy_tag: str = "TRADEJACK_SENSEX_STRANGLE",
     ) -> list[LedgerEntry]:
-        """Persist closed filled legs from a StrangleState into the ledger."""
+        """Persist closed filled legs from a StrangleState idempotently into the ledger."""
+        existing_keys = {
+            _entry_dedup_key(item)
+            for item in self.load_entries(mode=mode)
+            if item.trade_date == state.trade_date
+        }
         recorded: list[LedgerEntry] = []
         for leg in (state.ce_leg, state.pe_leg):
-            if leg is None or leg.status is not LegStatus.CLOSED or leg.qty <= 0:
+            if (
+                leg is None
+                or leg.status is not LegStatus.CLOSED
+                or leg.qty <= 0
+                or leg.entry_price_paise <= 0
+            ):
                 continue
             entry = _leg_to_entry(state.trade_date, leg, costs, mode, strategy_tag)
+            key = _entry_dedup_key(entry)
+            if key in existing_keys:
+                continue
             self.append(entry)
+            existing_keys.add(key)
             recorded.append(entry)
         return recorded
 
@@ -166,11 +200,19 @@ class TradeLedger:
         if not self._path.exists():
             return []
         entries: list[LedgerEntry] = []
-        for raw_line in self._path.read_text(encoding="utf-8").splitlines():
+        for line_no, raw_line in enumerate(
+            self._path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
             if not raw_line.strip():
                 continue
-            data = json.loads(raw_line)
-            entry = LedgerEntry(**data)
+            try:
+                data = json.loads(raw_line)
+                entry = LedgerEntry(**data)
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "Skipping corrupt ledger line %d in %s: %s", line_no, self._path, exc
+                )
+                continue
             if fy is not None and entry.financial_year != fy:
                 continue
             if mode is not None and entry.mode != mode:
@@ -216,5 +258,6 @@ class TradeLedger:
             writer = csv.DictWriter(handle, fieldnames=col_names)
             writer.writeheader()
             for entry in entries:
-                writer.writerow(asdict(entry))
+                row = {k: _sanitize_csv_value(v) for k, v in asdict(entry).items()}
+                writer.writerow(row)
         return target

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import logging
 import queue
+import time
 from dataclasses import dataclass
 from datetime import date
 
 from algotrader.broker import BrokerAdapter, dispatch_intents
 from algotrader.config import CostConfig, RiskConfig, StrategyConfig
+from algotrader.ledger import LedgerMode, TradeLedger
 from algotrader.models import (
     EntryQuotes,
     ExitReason,
@@ -32,6 +34,8 @@ class SessionConfig:
     costs: CostConfig
     risk: RiskConfig
     spot_token: str = "SENSEX_SPOT"  # noqa: S105
+    order_poll_interval_sec: float = 1.5
+    ledger_mode: LedgerMode = "PAPER"
 
 
 class TradingSessionRunner:
@@ -43,28 +47,33 @@ class TradingSessionRunner:
         scrip_master: SensexScripMaster,
         broker: BrokerAdapter,
         state_store: JsonStateStore | None = None,
+        ledger: TradeLedger | None = None,
     ) -> None:
         self._trade_date = session_config.trade_date
         self._cfg = session_config.strategy
         self._costs = session_config.costs
         self._risk_cfg = session_config.risk
         self._spot_token = session_config.spot_token
+        self._order_poll_interval_ns = round(
+            max(0.1, session_config.order_poll_interval_sec) * 1_000_000_000
+        )
+        self._ledger_mode = session_config.ledger_mode
         self._master = scrip_master
         self._broker = broker
         self._store = state_store
+        self._ledger = ledger
         self._risk = DailyRiskGuard(session_config.risk)
         self._engine = StrangleEngine(session_config.strategy, session_config.costs)
         self._queue: queue.SimpleQueue[Tick] = queue.SimpleQueue()
         self._quotes: dict[str, Tick] = {}
+        self._last_poll_ns = 0
         self._state = self._restore_and_reconcile()
 
     def _restore_and_reconcile(self) -> StrangleState:
         loaded = self._store.load() if self._store is not None else None
         if loaded is None or loaded.trade_date != self._trade_date.isoformat():
             is_exp = self._is_trade_date_expiry()
-            return self._engine.initial_state(
-                self._trade_date.isoformat(), is_expiry_day=is_exp
-            )
+            return self._engine.initial_state(self._trade_date.isoformat(), is_expiry_day=is_exp)
 
         order_book = self._broker.fetch_order_book()
         reconciled, repair_intents = reconcile_with_broker_snapshot(
@@ -123,15 +132,77 @@ class TradingSessionRunner:
             self._apply_order_update(upd)
         self._persist_structural_change(prev_state)
 
-    def drain_queue(self) -> None:
-        self._risk.is_kill_switch_active(force=True)
+    def drain_queue(self, now_ist_sec: int | None = None) -> None:
+        prev_state = self._state
+        now_ns = time.monotonic_ns()
+
+        if self._risk.is_kill_switch_active(force=True):
+            self._state, intents = self._engine.force_squareoff(self._state, ExitReason.KILL_SWITCH)
+            if intents:
+                self._state = dispatch_intents(
+                    self._engine, self._broker, self._state, intents, now_ns, self._save_state
+                )
+            self._persist_structural_change(prev_state)
+        elif now_ist_sec is not None:
+            sq_sec = self._cfg.effective_squareoff_sec(self._state.is_expiry_day)
+            if now_ist_sec >= sq_sec and self._state.phase not in (
+                StranglePhase.IDLE,
+                StranglePhase.CLOSED,
+                StranglePhase.HALTED,
+            ):
+                self._state, intents = self._engine.force_squareoff(
+                    self._state, ExitReason.TIME_SQUAREOFF
+                )
+                if intents:
+                    self._state = dispatch_intents(
+                        self._engine, self._broker, self._state, intents, now_ns, self._save_state
+                    )
+                self._persist_structural_change(prev_state)
+
         while True:
             try:
                 tick = self._queue.get_nowait()
             except queue.Empty:
                 break
             self.process_tick(tick)
-        self.poll_open_orders()
+
+        if self._last_poll_ns == 0 or (now_ns - self._last_poll_ns) >= self._order_poll_interval_ns:
+            self._last_poll_ns = now_ns
+            self.poll_open_orders()
+
+    def _compute_unrealized_pnl_paise(self) -> int:
+        unrealized = 0
+        for leg in (self._state.ce_leg, self._state.pe_leg):
+            if leg is None or leg.status is not LegStatus.OPEN:
+                continue
+            quote = self._quotes.get(leg.contract.token)
+            if quote is not None and quote.ltp_paise > 0:
+                unrealized += (quote.ltp_paise - leg.entry_price_paise) * leg.qty
+        return unrealized
+
+    def _check_mtm_daily_loss(self, ts_ns: int) -> None:
+        if self._state.phase not in (
+            StranglePhase.ACTIVE_BOTH,
+            StranglePhase.CE_STOPPED_PE_ACTIVE,
+            StranglePhase.PE_STOPPED_CE_ACTIVE,
+        ):
+            return
+        net_realized = self._state.realized_pnl_paise - self._state.charges_paise
+        unrealized = self._compute_unrealized_pnl_paise()
+        if not self._risk.is_daily_loss_breached(net_realized, unrealized):
+            return
+        self._state, breach_intents = self._engine.force_squareoff(
+            self._state, ExitReason.KILL_SWITCH
+        )
+        if breach_intents:
+            self._state = dispatch_intents(
+                self._engine,
+                self._broker,
+                self._state,
+                breach_intents,
+                ts_ns,
+                self._save_state,
+            )
 
     def process_tick(self, tick: Tick) -> None:
         if tick.ltp_paise <= 0:
@@ -170,6 +241,7 @@ class TradingSessionRunner:
                     self._engine, self._broker, self._state, intents, tick.ts_ns, self._save_state
                 )
 
+        self._check_mtm_daily_loss(tick.ts_ns)
         self._persist_structural_change(prev_state)
 
     def _handle_spot_tick(self, tick: Tick) -> None:
@@ -191,6 +263,7 @@ class TradingSessionRunner:
                 ltp_by_token=ltp_map,
                 max_adjust_steps=self._cfg.balance_premium_max_steps,
                 max_skew_bps=self._cfg.balance_premium_max_skew_bps,
+                min_option_premium_paise=self._cfg.min_option_premium_paise,
             )
             ce_q = self._quotes.get(ce.token)
             pe_q = self._quotes.get(pe.token)
@@ -234,7 +307,7 @@ class TradingSessionRunner:
             )
 
     def _persist_structural_change(self, prev_state: StrangleState) -> None:
-        if self._store is None or self._state is prev_state:
+        if self._state is prev_state:
             return
         structural = (
             self._state.phase is not prev_state.phase
@@ -244,7 +317,10 @@ class TradingSessionRunner:
             or _leg_sig(self._state.pe_leg) != _leg_sig(prev_state.pe_leg)
         )
         if structural:
-            self._store.save(self._state)
+            if self._store is not None:
+                self._store.save(self._state)
+            if self._ledger is not None:
+                self._ledger.record_strangle_state(self._state, self._costs, mode=self._ledger_mode)
 
 
 def _leg_sig(leg: LegPosition | None) -> tuple[object, ...]:

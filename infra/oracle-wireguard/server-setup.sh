@@ -5,12 +5,17 @@
 set -euo pipefail
 
 WG_PORT="${1:-51820}"
+if ! [[ "${WG_PORT}" =~ ^[0-9]+$ ]] || (( WG_PORT < 1 || WG_PORT > 65535 )); then
+  echo "ERROR: WG_PORT must be an integer in [1, 65535], got '${WG_PORT}'" >&2
+  exit 1
+fi
 WG_IF="wg0"
 SERVER_TUN_IP="10.88.0.1"
 CLIENT_TUN_IP="10.88.0.2"
 WG_DIR="/etc/wireguard"
 
-# Current Angel One SmartAPI endpoints (verify periodically with Resolve-DnsName / dig)
+# Current Angel One SmartAPI IPv4 endpoints (re-verify periodically with Resolve-DnsName / dig).
+# Note: apiconnect-v2.angelone.in also serves IPv6 and smartapisocket uses Cloudflare anycast IPs.
 ANGEL_ALLOWED_IPS="103.82.178.77/32, 172.64.149.79/32, 104.18.38.177/32, ${SERVER_TUN_IP}/32"
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -26,11 +31,15 @@ if [[ -z "${PRIMARY_NIC}" || -z "${PUBLIC_IPV4}" ]]; then
   echo "ERROR: failed to detect primary NIC (${PRIMARY_NIC}) or public IPv4 (${PUBLIC_IPV4})" >&2
   exit 1
 fi
+if ! [[ "${PUBLIC_IPV4}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+  echo "ERROR: invalid detected PUBLIC_IPV4 '${PUBLIC_IPV4}'" >&2
+  exit 1
+fi
 
 echo "==> Installing wireguard and iptables-persistent..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
-apt-get install -y wireguard iptables-persistent curl qrencode
+apt-get install -y wireguard iptables-persistent curl
 
 echo "==> Enabling IPv4 forwarding..."
 cat >/etc/sysctl.d/99-tradejack-wireguard.conf <<EOF
@@ -65,12 +74,20 @@ Address = ${SERVER_TUN_IP}/24
 ListenPort = ${WG_PORT}
 PrivateKey = ${SERVER_PRIV}
 PostUp = iptables -I INPUT 1 -p udp --dport ${WG_PORT} -j ACCEPT
-PostUp = iptables -I FORWARD 1 -i ${WG_IF} -j ACCEPT
-PostUp = iptables -I FORWARD 1 -o ${WG_IF} -m state --state RELATED,ESTABLISHED -j ACCEPT
-PostUp = iptables -t nat -A POSTROUTING -s ${CLIENT_TUN_IP}/32 -o ${PRIMARY_NIC} -j MASQUERADE
+PostUp = iptables -I FORWARD 1 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 169.254.169.254/32 -j DROP
+PostUp = iptables -I FORWARD 2 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 10.0.0.0/8 -j DROP
+PostUp = iptables -I FORWARD 3 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 172.16.0.0/12 -j DROP
+PostUp = iptables -I FORWARD 4 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 192.168.0.0/16 -j DROP
+PostUp = iptables -I FORWARD 5 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -j ACCEPT
+PostUp = iptables -I FORWARD 6 -o ${WG_IF} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+PostUp = iptables -t nat -C POSTROUTING -s ${CLIENT_TUN_IP}/32 -o ${PRIMARY_NIC} -j MASQUERADE || iptables -t nat -A POSTROUTING -s ${CLIENT_TUN_IP}/32 -o ${PRIMARY_NIC} -j MASQUERADE
 PostDown = iptables -D INPUT -p udp --dport ${WG_PORT} -j ACCEPT || true
-PostDown = iptables -D FORWARD -i ${WG_IF} -j ACCEPT || true
-PostDown = iptables -D FORWARD -o ${WG_IF} -m state --state RELATED,ESTABLISHED -j ACCEPT || true
+PostDown = iptables -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 169.254.169.254/32 -j DROP || true
+PostDown = iptables -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 10.0.0.0/8 -j DROP || true
+PostDown = iptables -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 172.16.0.0/12 -j DROP || true
+PostDown = iptables -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 192.168.0.0/16 -j DROP || true
+PostDown = iptables -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -j ACCEPT || true
+PostDown = iptables -D FORWARD -o ${WG_IF} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || true
 PostDown = iptables -t nat -D POSTROUTING -s ${CLIENT_TUN_IP}/32 -o ${PRIMARY_NIC} -j MASQUERADE || true
 
 [Peer]
@@ -82,7 +99,6 @@ EOF
 
 chmod 600 "${WG_DIR}/${WG_IF}.conf"
 systemctl enable --now "wg-quick@${WG_IF}"
-systemctl restart "wg-quick@${WG_IF}"
 
 CLIENT_CONF="/root/tradejack-mumbai.conf"
 cat >"${CLIENT_CONF}" <<EOF

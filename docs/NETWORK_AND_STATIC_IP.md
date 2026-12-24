@@ -59,6 +59,9 @@ Ask your ISP (Airtel/ACT/JioFiber Business/Excitel) to assign a **dedicated stat
 
 ---
 
+> **Dual-Stack IPv6 Endpoint (`SmartAPI v2`):**
+> Angel One also serves `https://apiconnect-v2.angelone.in` (dual-stack IPv4/IPv6). If your ISP provides a sticky IPv6 address (with Windows randomized privacy suffixes disabled), set `ANGEL_STATIC_IPV6=<your_ipv6>` and `ANGEL_USE_IPV6_ENDPOINT=true` in `.env`, and register that IPv6 as your Primary Static IP on `smartapi.angelone.in/new/apps`. Note that `SmartWebSocketV2` (`smartapisocket.angelone.in`) is Cloudflare-fronted.
+
 ## 3. Compliance & Security Rules for Any Tunnel
 
 1. **Exclusive ownership:** Never share your static IP or proxy with any other Angel One account or third-party algo tool.

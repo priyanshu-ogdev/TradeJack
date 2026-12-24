@@ -6,6 +6,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from algotrader.config import RiskConfig
 _ONE_SEC_NS = 1_000_000_000
 _KILL_STAT_INTERVAL_NS = 10_000_000
 _IP_ECHO_URLS = ("https://api.ipify.org", "https://checkip.amazonaws.com")
+_IPV6_ECHO_URLS = ("https://api6.ipify.org", "https://ipv6.icanhazip.com")
 
 
 class RateLimitExceeded(RuntimeError):
@@ -21,9 +23,9 @@ class RateLimitExceeded(RuntimeError):
 
 
 class TokenBucketRateLimiter:
-    """Thread-safe nanosecond token bucket enforcing OPS < 10 exchange cap."""
+    """Thread-safe strict 1-second sliding-window limiter enforcing OPS < 10 cap."""
 
-    __slots__ = ("_capacity_ns", "_clock_ns", "_last_ns", "_lock", "_max_ops", "_tokens_ns")
+    __slots__ = ("_clock_ns", "_lock", "_max_ops", "_timestamps")
 
     def __init__(
         self,
@@ -33,38 +35,33 @@ class TokenBucketRateLimiter:
         if not (1 <= max_ops <= 9):
             raise ValueError(f"max_ops must be in [1, 9] (< 10 OPS cap), got {max_ops}")
         self._max_ops = max_ops
-        self._capacity_ns = max_ops * _ONE_SEC_NS
-        self._tokens_ns = self._capacity_ns
         self._clock_ns = clock_ns or time.monotonic_ns
-        self._last_ns = self._clock_ns()
+        self._timestamps: deque[int] = deque()
         self._lock = threading.Lock()
 
-    def _refill_locked(self) -> None:
-        now_ns = self._clock_ns()
-        elapsed_ns = now_ns - self._last_ns
-        if elapsed_ns > 0:
-            new_tokens = self._tokens_ns + (elapsed_ns * self._max_ops)
-            self._tokens_ns = min(self._capacity_ns, new_tokens)
-            self._last_ns = now_ns
+    def _evict_expired_locked(self, now_ns: int) -> None:
+        cutoff = now_ns - _ONE_SEC_NS
+        while self._timestamps and self._timestamps[0] <= cutoff:
+            self._timestamps.popleft()
 
     def try_acquire(self, tokens: int = 1) -> bool:
         if tokens <= 0:
             raise ValueError("tokens must be >= 1")
-        cost_ns = tokens * _ONE_SEC_NS
+        if tokens > self._max_ops:
+            return False
         with self._lock:
-            self._refill_locked()
-            if self._tokens_ns < cost_ns:
+            now_ns = self._clock_ns()
+            self._evict_expired_locked(now_ns)
+            if len(self._timestamps) + tokens > self._max_ops:
                 return False
-            self._tokens_ns -= cost_ns
+            self._timestamps.extend([now_ns] * tokens)
             return True
 
     def acquire_or_raise(self, tokens: int = 1, max_wait_sec: float = 0.0) -> None:
-        deadline = time.monotonic() + max_wait_sec
+        deadline_ns = self._clock_ns() + round(max_wait_sec * _ONE_SEC_NS)
         while not self.try_acquire(tokens):
-            if max_wait_sec <= 0.0 or time.monotonic() >= deadline:
-                raise RateLimitExceeded(
-                    f"Order rate limit exceeded (max_ops={self._max_ops}/sec)"
-                )
+            if max_wait_sec <= 0.0 or self._clock_ns() >= deadline_ns:
+                raise RateLimitExceeded(f"Order rate limit exceeded (max_ops={self._max_ops}/sec)")
             time.sleep(0.025)
 
 
@@ -75,17 +72,15 @@ def verify_static_ip(
     require_for_live: bool = True,
 ) -> None:
     """Ensure live SmartAPI orders originate only from the whitelisted Static IPv4."""
+    if not require_for_live:
+        return
     try:
         actual_addr = ipaddress.IPv4Address(actual_ipv4.strip())
     except ipaddress.AddressValueError as exc:
         raise PermissionError(f"Invalid actual IPv4 address: {actual_ipv4!r}") from exc
 
-    if not require_for_live:
-        return
     if not expected_ipv4 or not expected_ipv4.strip():
-        raise PermissionError(
-            "expected_static_ipv4 must be configured for live SmartAPI trading"
-        )
+        raise PermissionError("expected_static_ipv4 must be configured for live SmartAPI trading")
     try:
         expected_addr = ipaddress.IPv4Address(expected_ipv4.strip())
     except ipaddress.AddressValueError as exc:
@@ -115,16 +110,18 @@ def fetch_public_ipv4(timeout_sec: float = 3.0) -> str:
 
 
 def fetch_public_ipv6(timeout_sec: float = 3.0) -> str | None:
-    """Query direct IPv6 echo endpoint; returns None if IPv6 egress is unavailable."""
+    """Query direct IPv6 echo endpoints; returns None if IPv6 egress is unavailable."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open("https://api6.ipify.org", timeout=timeout_sec) as resp:
-            if getattr(resp, "status", 200) != 200:
-                return None
-            ip_text = resp.read(64).decode("ascii", errors="strict").strip()
-            return str(ipaddress.IPv6Address(ip_text))
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
+    for url in _IPV6_ECHO_URLS:
+        try:
+            with opener.open(url, timeout=timeout_sec) as resp:
+                if getattr(resp, "status", 200) != 200:
+                    continue
+                ip_text = resp.read(64).decode("ascii", errors="strict").strip()
+                return str(ipaddress.IPv6Address(ip_text))
+        except (urllib.error.URLError, OSError, ValueError):
+            continue
+    return None
 
 
 def verify_static_ipv6(

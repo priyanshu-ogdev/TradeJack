@@ -64,7 +64,7 @@ ssh -i "$HOME\.ssh\tradejack-oci.key" ubuntu@<ORACLE_RESERVED_IP> "sudo rm -f /r
 
 ## Step 4 — Lock In the Permanent Static IP on Angel One (Do Once!)
 
-1. Wait 7 days if you just updated Primary Static IP today (`49.37.8.100`) — Angel One allows **1 update per week**.
+1. Wait 7 days if you recently updated Primary Static IP — Angel One allows **1 update per week**.
 2. On `https://smartapi.angelone.in/new/apps`, edit **`TradeJack`** → change **Primary Static IP** to **`<ORACLE_RESERVED_IP>`**.
 3. Update `D:\AlgoTrader\.env`:
    ```env

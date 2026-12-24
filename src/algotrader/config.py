@@ -71,19 +71,23 @@ class StrategyConfig:
         sq_sec = parse_ist_time_sec(self.squareoff_ist)
         exp_sq_sec = parse_ist_time_sec(self.expiry_day_squareoff_ist)
         if not (start_sec <= end_sec < sq_sec):
-            raise ValueError(
-                "Invalid time ordering: require entry_start <= entry_end < squareoff"
-            )
+            raise ValueError("Invalid time ordering: require entry_start <= entry_end < squareoff")
         if not (end_sec < exp_sq_sec <= sq_sec):
-            raise ValueError(
-                "Require entry_end < expiry_day_squareoff <= squareoff"
-            )
+            raise ValueError("Require entry_end < expiry_day_squareoff <= squareoff")
 
         object.__setattr__(self, "entry_start_sec", start_sec)
         object.__setattr__(self, "entry_end_sec", end_sec)
         object.__setattr__(self, "squareoff_sec", sq_sec)
         object.__setattr__(self, "expiry_day_squareoff_sec", exp_sq_sec)
-        object.__setattr__(self, "sl_bps", round(self.sl_pct * 10_000))
+        sl_bps = round(self.sl_pct * 10_000)
+        if sl_bps < 1:
+            raise ValueError(f"sl_pct too small ({self.sl_pct}); rounds below 1 bps")
+        trail_dist_bps = round(self.trail_distance_pct * 10_000)
+        if trail_dist_bps < 1:
+            raise ValueError(
+                f"trail_distance_pct too small ({self.trail_distance_pct}); rounds below 1 bps"
+            )
+        object.__setattr__(self, "sl_bps", sl_bps)
         object.__setattr__(
             self,
             "tp_bps",
@@ -92,11 +96,9 @@ class StrategyConfig:
         object.__setattr__(
             self,
             "trail_activate_bps",
-            round(self.trail_activate_pct * 10_000)
-            if self.trail_activate_pct is not None
-            else 0,
+            round(self.trail_activate_pct * 10_000) if self.trail_activate_pct is not None else 0,
         )
-        object.__setattr__(self, "trail_distance_bps", round(self.trail_distance_pct * 10_000))
+        object.__setattr__(self, "trail_distance_bps", trail_dist_bps)
 
     def effective_squareoff_sec(self, is_expiry_day: bool) -> int:
         return self.expiry_day_squareoff_sec if is_expiry_day else self.squareoff_sec
@@ -219,7 +221,7 @@ class RiskConfig:
 @dataclass(frozen=True, slots=True)
 class BrokerConfig:
     api_key: str = field(default="", repr=False)
-    client_code: str = ""
+    client_code: str = field(default="", repr=False)
     pin: str = field(default="", repr=False)
     totp_secret: str = field(default="", repr=False)
     scrip_master_cache_path: str = "data/scrip_master_bfo.json"
@@ -228,6 +230,7 @@ class BrokerConfig:
     ws_reconnect_max_sec: float = 30.0
     ip_recheck_interval_sec: float = 300.0
     use_ipv6_endpoint: bool = False
+    product_type: Literal["INTRADAY", "CARRYFORWARD"] = "INTRADAY"
 
     def __post_init__(self) -> None:
         if self.ws_reconnect_base_sec <= 0:
@@ -236,6 +239,17 @@ class BrokerConfig:
             raise ValueError("ws_reconnect_max_sec must be >= ws_reconnect_base_sec")
         if self.ip_recheck_interval_sec <= 0:
             raise ValueError("ip_recheck_interval_sec must be > 0")
+        if self.product_type not in ("INTRADAY", "CARRYFORWARD"):
+            raise ValueError(
+                f"product_type must be 'INTRADAY' or 'CARRYFORWARD', got {self.product_type!r}"
+            )
+
+
+def _strip_env_quotes(value: str) -> str:
+    stripped = value.strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ('"', "'"):
+        return stripped[1:-1]
+    return stripped
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
@@ -247,7 +261,7 @@ def _parse_env_file(path: Path) -> dict[str, str]:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, val = line.split("=", 1)
-        parsed[key.strip()] = val.strip().strip('"').strip("'")
+        parsed[key.strip()] = _strip_env_quotes(val)
     return parsed
 
 
@@ -260,19 +274,22 @@ def load_broker_config_from_env(
     def _get(name: str, default: str = "") -> str:
         return os.environ.get(name) or file_vars.get(name, default)
 
-    static_ip = _get("ANGEL_STATIC_IPV4") or None
-    use_v6_raw = _get("ANGEL_USE_IPV6_ENDPOINT", "false").lower()
+    static_ip = _get("ANGEL_STATIC_IPV4").strip() or None
+    use_v6_raw = _get("ANGEL_USE_IPV6_ENDPOINT", "false").strip().lower()
     use_ipv6 = use_v6_raw in ("1", "true", "yes", "on")
+    product_raw = _get("ANGEL_PRODUCT_TYPE", "INTRADAY").strip().upper()
+    product_type: Literal["INTRADAY", "CARRYFORWARD"] = (
+        "CARRYFORWARD" if product_raw == "CARRYFORWARD" else "INTRADAY"
+    )
     cfg = BrokerConfig(
         api_key=_get("ANGEL_API_KEY"),
         client_code=_get("ANGEL_CLIENT_CODE"),
         pin=_get("ANGEL_PIN"),
         totp_secret=_get("ANGEL_TOTP_SECRET"),
-        scrip_master_cache_path=_get(
-            "ALGOTRADER_SCRIP_MASTER", "data/scrip_master_bfo.json"
-        ),
+        scrip_master_cache_path=_get("ALGOTRADER_SCRIP_MASTER", "data/scrip_master_bfo.json"),
         state_db_path=_get("ALGOTRADER_STATE_PATH", "data/algotrader_state.json"),
         use_ipv6_endpoint=use_ipv6,
+        product_type=product_type,
     )
     return cfg, static_ip
 

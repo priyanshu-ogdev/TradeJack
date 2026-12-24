@@ -77,7 +77,6 @@ class StrangleEngine:
         "_costs",
         "_expiry_squareoff_sec",
         "_last_ltp_by_token",
-        "_max_spot_move_bps",
         "_sl_bps",
         "_sl_grace_ns",
         "_squareoff_sec",
@@ -91,7 +90,6 @@ class StrangleEngine:
         self._cfg = strategy_config
         self._costs = cost_config
         self._last_ltp_by_token: dict[str, int] = {}
-        self._max_spot_move_bps = 0
         self._squareoff_sec = strategy_config.squareoff_sec
         self._expiry_squareoff_sec = strategy_config.expiry_day_squareoff_sec
         self._stagnation_ns = (
@@ -134,7 +132,6 @@ class StrangleEngine:
         pe_qty = self._cfg.lots * pe.lot_size
         self._last_ltp_by_token[ce.token] = quotes.ce_tick.ltp_paise
         self._last_ltp_by_token[pe.token] = quotes.pe_tick.ltp_paise
-        self._max_spot_move_bps = 0
 
         ce_ref = quotes.ce_tick.ask_paise or quotes.ce_tick.ltp_paise
         pe_ref = quotes.pe_tick.ask_paise or quotes.pe_tick.ltp_paise
@@ -149,6 +146,7 @@ class StrangleEngine:
             spot_at_entry_paise=quotes.spot_paise,
             entry_ts_ns=quotes.ce_tick.ts_ns,
             trades_today=state.trades_today + 1,
+            max_spot_move_bps=0,
         )
         return next_state, (ce_intent, pe_intent)
 
@@ -238,10 +236,21 @@ class StrangleEngine:
         leg: LegPosition | None,
         reason: ExitReason,
     ) -> tuple[LegPosition | None, tuple[OrderIntent, ...]]:
-        if leg is None or leg.status in (LegStatus.CLOSED, LegStatus.EXIT_PENDING):
+        if leg is None or leg.status is LegStatus.CLOSED:
             return leg, ()
+        if leg.status is LegStatus.EXIT_PENDING:
+            if leg.exit_order_id is not None:
+                return leg, ()
+            return self._close_leg_market(
+                leg,
+                reason,
+                force_market=reason in (ExitReason.KILL_SWITCH, ExitReason.TIME_SQUAREOFF),
+                emergency=reason is ExitReason.KILL_SWITCH,
+            )
         if leg.status is LegStatus.ENTRY_PENDING:
             if leg.entry_order_id is not None:
+                if leg.exit_reason is not None and reason is not ExitReason.KILL_SWITCH:
+                    return leg, ()
                 cancel_intent = OrderIntent(
                     intent_type=IntentType.CANCEL_ORDER,
                     leg_side=leg.contract.option_type,
@@ -255,7 +264,12 @@ class StrangleEngine:
                 )
                 return replace(leg, exit_reason=reason), (cancel_intent,)
             return replace(leg, status=LegStatus.CLOSED, qty=0, exit_reason=reason), ()
-        return self._close_leg_market(leg, reason)
+        return self._close_leg_market(
+            leg,
+            reason,
+            force_market=reason in (ExitReason.KILL_SWITCH, ExitReason.TIME_SQUAREOFF),
+            emergency=reason is ExitReason.KILL_SWITCH,
+        )
 
     def on_option_tick(
         self,
@@ -302,21 +316,22 @@ class StrangleEngine:
         if tick.ist_sec_of_day >= sq_sec:
             return self.force_squareoff(state, ExitReason.TIME_SQUAREOFF)
 
+        cur_state = state
         if state.spot_at_entry_paise > 0:
             move_bps = (abs(tick.ltp_paise - state.spot_at_entry_paise) * 10_000) // (
                 state.spot_at_entry_paise
             )
-            if move_bps > self._max_spot_move_bps:
-                self._max_spot_move_bps = move_bps
+            if move_bps > state.max_spot_move_bps:
+                cur_state = replace(state, max_spot_move_bps=move_bps)
 
         if (
             self._stagnation_ns > 0
             and phase is StranglePhase.ACTIVE_BOTH
-            and (tick.ts_ns - state.entry_ts_ns) >= self._stagnation_ns
-            and self._max_spot_move_bps < self._cfg.stagnation_min_spot_move_bps
+            and (tick.ts_ns - cur_state.entry_ts_ns) >= self._stagnation_ns
+            and cur_state.max_spot_move_bps < self._cfg.stagnation_min_spot_move_bps
         ):
-            return self._maybe_stagnation_exit(state)
-        return state, ()
+            return self._maybe_stagnation_exit(cur_state)
+        return cur_state, ()
 
     def _maybe_stagnation_exit(
         self,
@@ -328,8 +343,10 @@ class StrangleEngine:
         entry_cost = ce_leg.entry_price_paise * ce_leg.qty + pe_leg.entry_price_paise * pe_leg.qty
         if entry_cost <= 0:
             return state, ()
-        ce_ltp = self._last_ltp_by_token.get(ce_leg.contract.token, ce_leg.entry_price_paise)
-        pe_ltp = self._last_ltp_by_token.get(pe_leg.contract.token, pe_leg.entry_price_paise)
+        ce_ltp = self._last_ltp_by_token.get(ce_leg.contract.token, 0)
+        pe_ltp = self._last_ltp_by_token.get(pe_leg.contract.token, 0)
+        if ce_ltp <= 0 or pe_ltp <= 0:
+            return state, ()
         cur_val = ce_ltp * ce_leg.qty + pe_ltp * pe_leg.qty
         pnl_bps = ((cur_val - entry_cost) * 10_000) // entry_cost
         if -self._cfg.stagnation_max_loss_bps <= pnl_bps <= self._cfg.stagnation_max_profit_bps:
@@ -431,7 +448,7 @@ class StrangleEngine:
             )
             return updated, (intent,)
 
-        return replace(leg, highest_ltp_paise=ltp_paise, trail_active=True), ()
+        return replace(leg, highest_ltp_paise=ltp_paise), ()
 
     def _close_leg_market(
         self,
@@ -538,6 +555,8 @@ class StrangleEngine:
         if update.status is OrderStatus.COMPLETE:
             return self._on_entry_complete(state, leg_side, leg, update)
         if update.status in (OrderStatus.REJECTED, OrderStatus.CANCELLED):
+            if update.filled_qty > 0:
+                return self._on_entry_complete(state, leg_side, leg, update)
             return self._on_entry_failed(state, leg_side, leg, sibling)
         return state, ()
 
@@ -553,11 +572,14 @@ class StrangleEngine:
         buy_charges = compute_order_charges_paise(Side.BUY, fill_qty * entry_px, self._costs)
         base_state = replace(state, charges_paise=state.charges_paise + buy_charges)
 
-        if state.phase in (StranglePhase.EXITING, StranglePhase.HALTED):
+        if (
+            state.phase in (StranglePhase.EXITING, StranglePhase.HALTED)
+            or leg.exit_reason is not None
+        ):
             reason = (
                 ExitReason.KILL_SWITCH
                 if state.phase is StranglePhase.HALTED
-                else ExitReason.ORPHAN_UNWIND
+                else (leg.exit_reason or ExitReason.ORPHAN_UNWIND)
             )
             filled_leg = replace(
                 leg,
@@ -663,6 +685,45 @@ class StrangleEngine:
 
         return self._on_exit_complete(state, leg_side, leg, sibling, update)
 
+    def _apply_partial_exit_fill(
+        self,
+        state: StrangleState,
+        leg_side: OptionType,
+        leg: LegPosition,
+        update: OrderUpdate,
+    ) -> tuple[StrangleState, LegPosition]:
+        partial_qty = min(update.filled_qty, leg.qty)
+        if partial_qty <= 0:
+            return state, leg
+        exit_px = update.avg_price_paise
+        sell_charges = compute_order_charges_paise(Side.SELL, partial_qty * exit_px, self._costs)
+        gross_pnl = (exit_px - leg.entry_price_paise) * partial_qty
+        next_state = replace(
+            state,
+            realized_pnl_paise=state.realized_pnl_paise + gross_pnl,
+            charges_paise=state.charges_paise + sell_charges,
+        )
+        remaining = leg.qty - partial_qty
+        if remaining <= 0:
+            reason = leg.exit_reason or (
+                ExitReason.TRAILING_SL if leg.trail_active else ExitReason.STOP_LOSS
+            )
+            closed_leg = replace(
+                leg,
+                qty=0,
+                status=LegStatus.CLOSED,
+                exit_order_id=update.order_id,
+                exit_price_paise=exit_px,
+                exit_reason=reason,
+                sl_order_id=None,
+            )
+            next_state = self._with_leg(next_state, leg_side, closed_leg)
+            return replace(
+                next_state,
+                phase=_compute_phase(next_state.phase, next_state.ce_leg, next_state.pe_leg),
+            ), closed_leg
+        return next_state, replace(leg, qty=remaining, exit_price_paise=exit_px)
+
     def _on_exit_order_failed(
         self,
         state: StrangleState,
@@ -670,9 +731,14 @@ class StrangleEngine:
         leg: LegPosition,
         update: OrderUpdate,
     ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
+        if update.filled_qty > 0:
+            state, leg = self._apply_partial_exit_fill(state, leg_side, leg, update)
+            if leg.status is LegStatus.CLOSED:
+                return state, ()
+
         if update.order_id == leg.sl_order_id:
             cleared = replace(leg, sl_order_id=None)
-            if update.status is OrderStatus.REJECTED and leg.status is LegStatus.OPEN:
+            if leg.status is LegStatus.OPEN:
                 unwound, intents = self._close_leg_market(
                     cleared, ExitReason.SL_REJECTED_EXIT, force_market=True
                 )
@@ -712,7 +778,7 @@ class StrangleEngine:
         update: OrderUpdate,
     ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
         exit_px = update.avg_price_paise
-        fill_qty = update.filled_qty if update.filled_qty > 0 else leg.qty
+        fill_qty = min(update.filled_qty, leg.qty) if update.filled_qty > 0 else leg.qty
         sell_charges = compute_order_charges_paise(Side.SELL, fill_qty * exit_px, self._costs)
         gross_pnl = (exit_px - leg.entry_price_paise) * fill_qty
         reason = leg.exit_reason or (
@@ -722,6 +788,7 @@ class StrangleEngine:
         closed_leg = replace(
             leg,
             status=LegStatus.CLOSED,
+            exit_order_id=update.order_id,
             exit_price_paise=exit_px,
             exit_reason=reason,
             sl_order_id=None,
@@ -798,7 +865,5 @@ class StrangleEngine:
         leg: LegPosition,
     ) -> StrangleState:
         return (
-            replace(state, ce_leg=leg)
-            if leg_side is OptionType.CE
-            else replace(state, pe_leg=leg)
+            replace(state, ce_leg=leg) if leg_side is OptionType.CE else replace(state, pe_leg=leg)
         )

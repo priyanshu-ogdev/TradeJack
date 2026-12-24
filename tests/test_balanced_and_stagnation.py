@@ -126,9 +126,9 @@ def test_balanced_premium_strike_selection() -> None:
     quotes = {
         "801": 45_000,  # 80000CE
         "802": 14_000,  # 80500CE
-        "806": 8_000,   # 80600CE
-        "803": 7_500,   # 79500PE
-        "807": 4_200,   # 79400PE
+        "806": 8_000,  # 80600CE
+        "803": 7_500,  # 79500PE
+        "807": 4_200,  # 79400PE
         "804": 42_000,  # 80000PE
     }
     ce, pe = master.select_balanced_strangle_contracts(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import sys
 import time
 from collections.abc import Sequence
@@ -43,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    st = sub.add_parser("status", help="Check .env, public IPv4, margin, positions & holdings")
+    st = sub.add_parser("status", help="Check .env, IPv4/IPv6, margin, positions & holdings")
     st.add_argument("--env-file", default=".env", help="Path to .env with ANGEL_* credentials")
 
     tx = sub.add_parser("tax-report", help="Summarize FY P&L, charges & ICAI F&O turnover")
@@ -69,6 +70,11 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--env-file", default=".env", help="Path to .env with ANGEL_* credentials")
     pl.add_argument("--refresh-scrip-master", action="store_true")
     pl.add_argument("--ledger", default="data/tradejack_ledger.jsonl", help="Path to JSONL ledger")
+    pl.add_argument(
+        "--state-path",
+        default="data/paper_state.json",
+        help="Isolated state file for paper mode (keeps live state clean)",
+    )
     pl.add_argument("--duration-sec", type=int, default=0, help="0 runs until Ctrl+C")
     return parser
 
@@ -111,8 +117,20 @@ def run_parameter_sweep(
     return results
 
 
+def _canonical_ip_match(expected: str | None, actual: str | None, *, ipv6: bool) -> bool:
+    if not expected or not actual:
+        return False
+    try:
+        if ipv6:
+            return ipaddress.IPv6Address(expected.strip()) == ipaddress.IPv6Address(actual.strip())
+        return ipaddress.IPv4Address(expected.strip()) == ipaddress.IPv4Address(actual.strip())
+    except ipaddress.AddressValueError:
+        return False
+
+
 def _run_paper_live(args: argparse.Namespace) -> int:
-    b_cfg, static_ip = load_broker_config_from_env(args.env_file)
+    b_cfg, _ = load_broker_config_from_env(args.env_file)
+    static_v4, static_v6 = load_static_ips_from_env(args.env_file)
     scrip_path = Path(b_cfg.scrip_master_cache_path)
     if args.refresh_scrip_master or not scrip_path.exists():
         download_scrip_master(scrip_path)
@@ -131,14 +149,27 @@ def _run_paper_live(args: argparse.Namespace) -> int:
         stagnation_check_sec=args.stagnation_sec,
         require_bid_ask_quotes=False,
     )
-    risk_cfg = RiskConfig(expected_static_ipv4=static_ip, require_static_ip_for_live=False)
+    risk_cfg = RiskConfig(
+        expected_static_ipv4=static_v4,
+        expected_static_ipv6=static_v6,
+        require_static_ip_for_live=False,
+    )
     live_feed = SmartAPIBroker(b_cfg, risk_cfg, TokenBucketRateLimiter(risk_cfg.max_ops))
     paper = PaperBroker(CostConfig())
+    ledger = TradeLedger(args.ledger)
     runner = TradingSessionRunner(
-        SessionConfig(today, s_cfg, CostConfig(), risk_cfg, spot_token=_SENSEX_BSE_CM_TOKEN),
+        SessionConfig(
+            today,
+            s_cfg,
+            CostConfig(),
+            risk_cfg,
+            spot_token=_SENSEX_BSE_CM_TOKEN,
+            ledger_mode="PAPER",
+        ),
         master,
         paper,
-        JsonStateStore(b_cfg.state_db_path),
+        JsonStateStore(args.state_path),
+        ledger=ledger,
     )
 
     live_feed.connect()
@@ -150,18 +181,16 @@ def _run_paper_live(args: argparse.Namespace) -> int:
                 exp, spot_paise, args.offset_mode, args.offset_value
             )
             bfo_tokens = [ce.token, pe.token]
-        live_feed.start_websocket(
-            bfo_tokens, runner.tick_queue, _now_ist_sec, _SENSEX_BSE_CM_TOKEN
-        )
+        live_feed.start_websocket(bfo_tokens, runner.tick_queue, _now_ist_sec, _SENSEX_BSE_CM_TOKEN)
         deadline = time.monotonic() + args.duration_sec if args.duration_sec > 0 else None
         while deadline is None or time.monotonic() < deadline:
-            runner.drain_queue()
+            runner.drain_queue(now_ist_sec=_now_ist_sec())
             time.sleep(0.05)
     except KeyboardInterrupt:
         pass
     finally:
         live_feed.disconnect()
-    TradeLedger(args.ledger).record_strangle_state(runner.state, CostConfig(), mode="PAPER")
+    ledger.record_strangle_state(runner.state, CostConfig(), mode="PAPER")
     net_inr = (runner.state.realized_pnl_paise - runner.state.charges_paise) / 100
     print(f"paper_phase={runner.state.phase} net_inr={net_inr:.2f}")
     return 0
@@ -170,7 +199,11 @@ def _run_paper_live(args: argparse.Namespace) -> int:
 def _run_status(args: argparse.Namespace) -> int:
     b_cfg, _ = load_broker_config_from_env(args.env_file)
     static_v4, static_v6 = load_static_ips_from_env(args.env_file)
-    current_v4 = fetch_public_ipv4()
+    current_v4: str | None = None
+    try:
+        current_v4 = fetch_public_ipv4()
+    except PermissionError:
+        current_v4 = None
     current_v6 = fetch_public_ipv6()
     missing = [
         name
@@ -183,16 +216,17 @@ def _run_status(args: argparse.Namespace) -> int:
         if not val
     ]
     endpoint = "v2(IPv6)" if b_cfg.use_ipv6_endpoint else "v1(IPv4)"
-    print(
-        f"brand=TradeJack client={b_cfg.client_code or 'UNSET'} endpoint={endpoint}"
-    )
-    v4_match = bool(static_v4 and static_v4 == current_v4)
-    v6_match = bool(static_v6 and current_v6 and static_v6 == current_v6)
-    print(f"ipv4={current_v4} cfg={static_v4 or 'UNSET'} match={v4_match}")
+    print(f"brand=TradeJack client={b_cfg.client_code or 'UNSET'} endpoint={endpoint}")
+    v4_match = _canonical_ip_match(static_v4, current_v4, ipv6=False)
+    v6_match = _canonical_ip_match(static_v6, current_v6, ipv6=True)
+    print(f"ipv4={current_v4 or 'NONE'} cfg={static_v4 or 'UNSET'} match={v4_match}")
     print(f"ipv6={current_v6 or 'NONE'} cfg={static_v6 or 'UNSET'} match={v6_match}")
     if missing:
         print(f"status=INCOMPLETE missing={','.join(missing)}")
         return 1
+
+    active_configured = bool(static_v6) if b_cfg.use_ipv6_endpoint else bool(static_v4)
+    active_match = v6_match if b_cfg.use_ipv6_endpoint else v4_match
 
     risk_cfg = RiskConfig(
         expected_static_ipv4=static_v4,
@@ -214,6 +248,9 @@ def _run_status(args: argparse.Namespace) -> int:
         f"utilized_inr={funds.utilized_margin_paise / 100:.2f} "
         f"positions={len(positions)} holdings={len(holdings)} orders={len(orders)}"
     )
+    if active_configured and not active_match:
+        print("warning=ACTIVE_ENDPOINT_STATIC_IP_MISMATCH", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -278,7 +315,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command == "paper-live":
             return _run_paper_live(args)
-    except (OSError, ValueError, LookupError, RuntimeError) as exc:
+    except (OSError, ValueError, KeyError, LookupError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 1

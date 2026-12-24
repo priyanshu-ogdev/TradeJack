@@ -149,13 +149,13 @@ def test_smartapi_account_funds_positions_and_holdings() -> None:
             del client_code
             return {"status": True}
 
-    cfg = BrokerConfig(api_key="KEY", client_code="AAAE502436", pin="1234", totp_secret="SECRET")
-    risk = RiskConfig(expected_static_ipv4="49.37.8.100", require_static_ip_for_live=True)
+    cfg = BrokerConfig(api_key="KEY", client_code="TJDEMO01", pin="1234", totp_secret="SECRET")
+    risk = RiskConfig(expected_static_ipv4="203.0.113.10", require_static_ip_for_live=True)
     broker = SmartAPIBroker(
         cfg,
         risk,
         TokenBucketRateLimiter(8),
-        SmartAPIDeps(_AccountFakeClient(), lambda _s: "123456", lambda: "49.37.8.100"),
+        SmartAPIDeps(_AccountFakeClient(), lambda _s: "123456", lambda: "203.0.113.10"),
     )
     broker.connect()
 
@@ -167,17 +167,17 @@ def test_smartapi_account_funds_positions_and_holdings() -> None:
     assert len(broker.fetch_holdings()) == 1
     assert len(broker.fetch_trade_book()) == 1
     ok, ip = broker.check_static_ip_status()
-    assert ok is True and ip == "49.37.8.100"
+    assert ok is True and ip == "203.0.113.10"
 
 
 def test_dual_stack_ipv6_validation_and_env_loader(tmp_path: Path) -> None:
     from algotrader.config import load_broker_config_from_env, load_static_ips_from_env
     from algotrader.risk_guard import verify_static_ipv6
 
-    v6 = "2405:201:800b:c174:366f:24ff:fee7:7545"
+    v6 = "2001:db8:800b:c174::7545"
     verify_static_ipv6(v6, v6, require_for_live=True)
     with pytest.raises(PermissionError, match="Static IPv6 mismatch"):
-        verify_static_ipv6(v6, "2405:201:800b:c174::1", require_for_live=True)
+        verify_static_ipv6(v6, "2001:db8:800b:c174::1", require_for_live=True)
     with pytest.raises(PermissionError, match="No public IPv6"):
         verify_static_ipv6(v6, None, require_for_live=True)
 
@@ -189,7 +189,7 @@ def test_dual_stack_ipv6_validation_and_env_loader(tmp_path: Path) -> None:
                 "ANGEL_CLIENT_CODE=C1",
                 "ANGEL_PIN=1234",
                 "ANGEL_TOTP_SECRET=SECRET",
-                "ANGEL_STATIC_IPV4=49.37.8.100",
+                "ANGEL_STATIC_IPV4=203.0.113.10",
                 f"ANGEL_STATIC_IPV6={v6}",
                 "ANGEL_USE_IPV6_ENDPOINT=true",
             ]
@@ -199,7 +199,7 @@ def test_dual_stack_ipv6_validation_and_env_loader(tmp_path: Path) -> None:
     b_cfg, v4 = load_broker_config_from_env(env_file)
     s4, s6 = load_static_ips_from_env(env_file)
     assert b_cfg.use_ipv6_endpoint is True
-    assert v4 == "49.37.8.100" and s4 == "49.37.8.100" and s6 == v6
+    assert v4 == "203.0.113.10" and s4 == "203.0.113.10" and s6 == v6
 
 
 def test_cli_tax_report_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

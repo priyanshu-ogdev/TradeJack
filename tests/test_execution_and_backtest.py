@@ -131,8 +131,7 @@ def test_atomic_state_store_and_entry_reconciliation(tmp_path: Path) -> None:
     assert reconciled.pe_leg is not None and reconciled.pe_leg.status is LegStatus.CLOSED
     assert reconciled.charges_paise > 0
     assert any(
-        i.intent_type is IntentType.PLACE_SL and i.leg_side is OptionType.CE
-        for i in repair_intents
+        i.intent_type is IntentType.PLACE_SL and i.leg_side is OptionType.CE for i in repair_intents
     )
 
 
@@ -223,12 +222,23 @@ def test_smartapi_broker_static_ip_ws_parsing_and_cancel_race() -> None:
     )
     intents = (
         OrderIntent(
-            IntentType.CANCEL_ORDER, OptionType.CE, ce, Side.SELL, OrderVariety.STOPLOSS,
-            OrderType.STOPLOSS_LIMIT, 20, order_id="SL_1",
+            IntentType.CANCEL_ORDER,
+            OptionType.CE,
+            ce,
+            Side.SELL,
+            OrderVariety.STOPLOSS,
+            OrderType.STOPLOSS_LIMIT,
+            20,
+            order_id="SL_1",
         ),
         OrderIntent(
-            IntentType.EXIT_MARKET, OptionType.CE, ce, Side.SELL, OrderVariety.NORMAL,
-            OrderType.MARKET, 20,
+            IntentType.EXIT_MARKET,
+            OptionType.CE,
+            ce,
+            Side.SELL,
+            OrderVariety.NORMAL,
+            OrderType.MARKET,
+            20,
         ),
     )
     next_state = dispatch_intents(engine, ok_broker, state, intents, ts_ns=1_000)

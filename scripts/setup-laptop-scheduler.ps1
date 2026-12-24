@@ -12,9 +12,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ResolvedRoot = (Resolve-Path $RepoRoot).Path
+$PreflightScript = Join-Path $ResolvedRoot "scripts\preflight.ps1"
 
-$preflightCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$RepoRoot\scripts\preflight.ps1`""
-$reportCmd = "cmd.exe /c cd /d `"$RepoRoot`" && tradejack tax-report --fy FY2026-27 --export-csv data\tradejack_fy2026_27.csv"
+$preflightCmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$PreflightScript`""
+$reportCmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -Command `"Set-Location -LiteralPath '$ResolvedRoot'; python -m algotrader.cli tax-report --export-csv 'data\tradejack_fy_latest.csv'`""
 
 Write-Host "Planned Task 1: TradeJack-Preflight (Mon-Fri $PreflightTime IST)" -ForegroundColor Cyan
 Write-Host "  Action: $preflightCmd"

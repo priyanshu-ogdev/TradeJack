@@ -12,7 +12,7 @@ Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** running
    ```powershell
    .\scripts\preflight.ps1
    ```
-   Confirms: `.env` keys present, public IPv4 matches `ANGEL_STATIC_IPV4` (for live), Angel One TOTP login succeeds, margin/cash (`rmsLimit`) readable, and ScripMaster is up to date.
+   Confirms: `.env` keys present, active endpoint IP (IPv4 or IPv6 v2) matches `.env`, Angel One TOTP login succeeds, margin/cash (`rmsLimit`) readable, and ScripMaster is up to date. Returns non-zero if `KILL_SWITCH` exists or the active static IP mismatches.
 4. **Refresh ScripMaster (especially Mondays & Jan 2027 rollover):**
    ```powershell
    tradejack paper-live --refresh-scrip-master --duration-sec 5
@@ -32,7 +32,7 @@ Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** running
   ```powershell
   New-Item -Path D:\AlgoTrader\KILL_SWITCH -ItemType File -Force
   ```
-  Cancels pending entries/SLs and squares off open legs immediately on the next tick. Also double-check the **Angel One mobile app** to confirm zero open positions.
+  Cancels pending entries/SLs and squares off open legs immediately on the next `drain_queue()` cycle (even if the tick stream is silent). Because `DailyRiskGuard` latches the kill switch in memory, restart the process after deleting the file. Also double-check the **Angel One mobile app** to confirm zero open positions.
 
 ---
 
