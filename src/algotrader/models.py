@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+
+class OptionType(StrEnum):
+    CE = "CE"
+    PE = "PE"
+
+
+class Side(StrEnum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+class OrderVariety(StrEnum):
+    NORMAL = "NORMAL"
+    STOPLOSS = "STOPLOSS"
+
+
+class OrderType(StrEnum):
+    MARKET = "MARKET"
+    LIMIT = "LIMIT"
+    STOPLOSS_LIMIT = "STOPLOSS_LIMIT"
+
+
+class OrderStatus(StrEnum):
+    PENDING = "PENDING"
+    OPEN = "OPEN"
+    TRIGGER_PENDING = "TRIGGER_PENDING"
+    COMPLETE = "COMPLETE"
+    REJECTED = "REJECTED"
+    CANCELLED = "CANCELLED"
+
+
+class OrderSlot(StrEnum):
+    ENTRY = "ENTRY"
+    SL = "SL"
+    EXIT = "EXIT"
+
+
+class LegStatus(StrEnum):
+    ENTRY_PENDING = "ENTRY_PENDING"
+    OPEN = "OPEN"
+    EXIT_PENDING = "EXIT_PENDING"
+    CLOSED = "CLOSED"
+
+
+class StranglePhase(StrEnum):
+    IDLE = "IDLE"
+    ENTERING = "ENTERING"
+    ACTIVE_BOTH = "ACTIVE_BOTH"
+    CE_STOPPED_PE_ACTIVE = "CE_STOPPED_PE_ACTIVE"
+    PE_STOPPED_CE_ACTIVE = "PE_STOPPED_CE_ACTIVE"
+    EXITING = "EXITING"
+    CLOSED = "CLOSED"
+    HALTED = "HALTED"
+
+
+class ExitReason(StrEnum):
+    STOP_LOSS = "STOP_LOSS"
+    TRAILING_SL = "TRAILING_SL"
+    TARGET_PROFIT = "TARGET_PROFIT"
+    GAP_ESCALATION = "GAP_ESCALATION"
+    TIME_SQUAREOFF = "TIME_SQUAREOFF"
+    ORPHAN_UNWIND = "ORPHAN_UNWIND"
+    SL_REJECTED_EXIT = "SL_REJECTED_EXIT"
+    STAGNATION_EXIT = "STAGNATION_EXIT"
+    KILL_SWITCH = "KILL_SWITCH"
+    MANUAL = "MANUAL"
+
+
+class IntentType(StrEnum):
+    PLACE_ENTRY = "PLACE_ENTRY"
+    PLACE_SL = "PLACE_SL"
+    MODIFY_SL = "MODIFY_SL"
+    CANCEL_ORDER = "CANCEL_ORDER"
+    EXIT_MARKET = "EXIT_MARKET"
+    EMERGENCY_UNWIND = "EMERGENCY_UNWIND"
+
+
+@dataclass(frozen=True, slots=True)
+class OptionContract:
+    symbol: str
+    token: str
+    expiry: str
+    strike_paise: int
+    option_type: OptionType
+    lot_size: int
+    tick_size_paise: int = 5
+    exchange: str = "BFO"
+
+
+@dataclass(frozen=True, slots=True)
+class Tick:
+    token: str
+    ltp_paise: int
+    bid_paise: int
+    ask_paise: int
+    ts_ns: int
+    ist_sec_of_day: int
+
+
+@dataclass(frozen=True, slots=True)
+class EntryQuotes:
+    ce_contract: OptionContract
+    pe_contract: OptionContract
+    ce_tick: Tick
+    pe_tick: Tick
+    spot_paise: int
+
+
+@dataclass(frozen=True, slots=True)
+class LegPosition:
+    contract: OptionContract
+    qty: int
+    status: LegStatus
+    entry_order_id: str | None = None
+    entry_price_paise: int = 0
+    highest_ltp_paise: int = 0
+    sl_order_id: str | None = None
+    sl_trigger_paise: int = 0
+    sl_limit_paise: int = 0
+    sl_breached_ts_ns: int = -1
+    exit_order_id: str | None = None
+    exit_price_paise: int = 0
+    exit_reason: ExitReason | None = None
+    trail_active: bool = False
+    exit_retries: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class OrderIntent:
+    intent_type: IntentType
+    leg_side: OptionType
+    contract: OptionContract
+    transaction_type: Side
+    variety: OrderVariety
+    order_type: OrderType
+    qty: int
+    price_paise: int = 0
+    trigger_paise: int = 0
+    order_id: str | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class OrderUpdate:
+    order_id: str
+    token: str
+    status: OrderStatus
+    filled_qty: int
+    avg_price_paise: int
+    ts_ns: int
+    variety: OrderVariety = OrderVariety.NORMAL
+    rejection_reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class StrangleState:
+    phase: StranglePhase
+    trade_date: str
+    ce_leg: LegPosition | None = None
+    pe_leg: LegPosition | None = None
+    spot_at_entry_paise: int = 0
+    realized_pnl_paise: int = 0
+    charges_paise: int = 0
+    entry_ts_ns: int = 0
+    trades_today: int = 0
+    halt_reason: str = ""
+    is_expiry_day: bool = False

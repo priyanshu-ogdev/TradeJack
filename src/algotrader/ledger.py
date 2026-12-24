@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import csv
+import json
+import os
+from dataclasses import asdict, dataclass, fields
+from datetime import date
+from pathlib import Path
+from typing import Literal
+
+from algotrader.config import CostConfig
+from algotrader.costs import compute_order_charges_breakdown
+from algotrader.models import LegPosition, LegStatus, Side, StrangleState
+
+LedgerMode = Literal["LIVE", "PAPER", "BACKTEST"]
+
+
+def indian_financial_year(iso_date: str) -> str:
+    """Return Indian Financial Year tag (Apr 1 - Mar 31), e.g. 'FY2026-27'."""
+    parsed = date.fromisoformat(iso_date)
+    start_year = parsed.year if parsed.month >= 4 else parsed.year - 1
+    end_yy = (start_year + 1) % 100
+    return f"FY{start_year}-{end_yy:02d}"
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerEntry:
+    """Immutable per-leg execution record with itemized charges for CA/tax audit."""
+
+    trade_date: str
+    financial_year: str
+    mode: LedgerMode
+    strategy_tag: str
+    symbol: str
+    exchange: str
+    option_type: str
+    qty: int
+    entry_order_id: str
+    exit_order_id: str
+    entry_price_paise: int
+    exit_price_paise: int
+    exit_reason: str
+    gross_pnl_paise: int
+    brokerage_paise: int
+    stt_paise: int
+    exchange_fee_paise: int
+    sebi_fee_paise: int
+    stamp_duty_paise: int
+    gst_paise: int
+    total_charges_paise: int
+    net_pnl_paise: int
+    abs_pnl_turnover_paise: int
+    option_sell_premium_paise: int
+
+
+@dataclass(frozen=True, slots=True)
+class TaxSummary:
+    """Aggregated FY summary matching ICAI F&O audit & P&L reporting fields."""
+
+    financial_year: str
+    total_legs: int
+    gross_pnl_paise: int
+    brokerage_paise: int
+    stt_paise: int
+    exchange_fee_paise: int
+    sebi_fee_paise: int
+    stamp_duty_paise: int
+    gst_paise: int
+    total_charges_paise: int
+    net_pnl_paise: int
+    abs_pnl_turnover_paise: int
+    option_sell_premium_paise: int
+
+
+def _leg_to_entry(
+    trade_date: str,
+    leg: LegPosition,
+    costs: CostConfig,
+    mode: LedgerMode,
+    strategy_tag: str,
+) -> LedgerEntry:
+    buy_turnover = leg.qty * leg.entry_price_paise
+    sell_turnover = leg.qty * leg.exit_price_paise
+    buy_bd = compute_order_charges_breakdown(Side.BUY, buy_turnover, costs)
+    sell_bd = compute_order_charges_breakdown(Side.SELL, sell_turnover, costs)
+
+    brokerage = buy_bd.brokerage_paise + sell_bd.brokerage_paise
+    stt = buy_bd.stt_paise + sell_bd.stt_paise
+    exch = buy_bd.exchange_fee_paise + sell_bd.exchange_fee_paise
+    sebi = buy_bd.sebi_fee_paise + sell_bd.sebi_fee_paise
+    stamp = buy_bd.stamp_duty_paise + sell_bd.stamp_duty_paise
+    gst = buy_bd.gst_paise + sell_bd.gst_paise
+    total_charges = brokerage + stt + exch + sebi + stamp + gst
+    gross_pnl = sell_turnover - buy_turnover
+
+    return LedgerEntry(
+        trade_date=trade_date,
+        financial_year=indian_financial_year(trade_date),
+        mode=mode,
+        strategy_tag=strategy_tag,
+        symbol=leg.contract.symbol,
+        exchange=leg.contract.exchange,
+        option_type=leg.contract.option_type.value,
+        qty=leg.qty,
+        entry_order_id=leg.entry_order_id or "",
+        exit_order_id=leg.exit_order_id or leg.sl_order_id or "",
+        entry_price_paise=leg.entry_price_paise,
+        exit_price_paise=leg.exit_price_paise,
+        exit_reason=leg.exit_reason.value if leg.exit_reason else "",
+        gross_pnl_paise=gross_pnl,
+        brokerage_paise=brokerage,
+        stt_paise=stt,
+        exchange_fee_paise=exch,
+        sebi_fee_paise=sebi,
+        stamp_duty_paise=stamp,
+        gst_paise=gst,
+        total_charges_paise=total_charges,
+        net_pnl_paise=gross_pnl - total_charges,
+        abs_pnl_turnover_paise=abs(gross_pnl),
+        option_sell_premium_paise=sell_turnover,
+    )
+
+
+class TradeLedger:
+    """Append-only JSONL audit & tax ledger for TradeJack."""
+
+    def __init__(self, path: str | Path = "data/tradejack_ledger.jsonl") -> None:
+        self._path = Path(path)
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def append(self, entry: LedgerEntry) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(asdict(entry), separators=(",", ":")) + "\n"
+        with self._path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def record_strangle_state(
+        self,
+        state: StrangleState,
+        costs: CostConfig,
+        *,
+        mode: LedgerMode = "PAPER",
+        strategy_tag: str = "TRADEJACK_SENSEX_STRANGLE",
+    ) -> list[LedgerEntry]:
+        """Persist closed filled legs from a StrangleState into the ledger."""
+        recorded: list[LedgerEntry] = []
+        for leg in (state.ce_leg, state.pe_leg):
+            if leg is None or leg.status is not LegStatus.CLOSED or leg.qty <= 0:
+                continue
+            entry = _leg_to_entry(state.trade_date, leg, costs, mode, strategy_tag)
+            self.append(entry)
+            recorded.append(entry)
+        return recorded
+
+    def load_entries(
+        self,
+        *,
+        fy: str | None = None,
+        mode: LedgerMode | None = None,
+    ) -> list[LedgerEntry]:
+        if not self._path.exists():
+            return []
+        entries: list[LedgerEntry] = []
+        for raw_line in self._path.read_text(encoding="utf-8").splitlines():
+            if not raw_line.strip():
+                continue
+            data = json.loads(raw_line)
+            entry = LedgerEntry(**data)
+            if fy is not None and entry.financial_year != fy:
+                continue
+            if mode is not None and entry.mode != mode:
+                continue
+            entries.append(entry)
+        return entries
+
+    def summarize_fy(
+        self,
+        fy: str,
+        *,
+        mode: LedgerMode | None = None,
+    ) -> TaxSummary:
+        entries = self.load_entries(fy=fy, mode=mode)
+        return TaxSummary(
+            financial_year=fy,
+            total_legs=len(entries),
+            gross_pnl_paise=sum(e.gross_pnl_paise for e in entries),
+            brokerage_paise=sum(e.brokerage_paise for e in entries),
+            stt_paise=sum(e.stt_paise for e in entries),
+            exchange_fee_paise=sum(e.exchange_fee_paise for e in entries),
+            sebi_fee_paise=sum(e.sebi_fee_paise for e in entries),
+            stamp_duty_paise=sum(e.stamp_duty_paise for e in entries),
+            gst_paise=sum(e.gst_paise for e in entries),
+            total_charges_paise=sum(e.total_charges_paise for e in entries),
+            net_pnl_paise=sum(e.net_pnl_paise for e in entries),
+            abs_pnl_turnover_paise=sum(e.abs_pnl_turnover_paise for e in entries),
+            option_sell_premium_paise=sum(e.option_sell_premium_paise for e in entries),
+        )
+
+    def export_csv(
+        self,
+        dest_path: str | Path,
+        *,
+        fy: str | None = None,
+        mode: LedgerMode | None = None,
+    ) -> Path:
+        entries = self.load_entries(fy=fy, mode=mode)
+        target = Path(dest_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        col_names = [f.name for f in fields(LedgerEntry)]
+        with target.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=col_names)
+            writer.writeheader()
+            for entry in entries:
+                writer.writerow(asdict(entry))
+        return target

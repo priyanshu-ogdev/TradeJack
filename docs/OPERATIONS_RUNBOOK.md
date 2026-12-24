@@ -1,0 +1,57 @@
+# TradeJack Daily Operations Runbook (Laptop Mode)
+
+Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** running on Windows.
+
+---
+
+## Pre-Market (08:55 – 09:10 IST, Mon–Fri)
+
+1. **Power & Network:** Laptop plugged into AC power; Windows Sleep disabled during market hours (09:00–15:35 IST).
+2. **Kill Switch Clear:** Confirm `D:\AlgoTrader\KILL_SWITCH` does **not** exist.
+3. **Run Preflight Check:**
+   ```powershell
+   .\scripts\preflight.ps1
+   ```
+   Confirms: `.env` keys present, public IPv4 matches `ANGEL_STATIC_IPV4` (for live), Angel One TOTP login succeeds, margin/cash (`rmsLimit`) readable, and ScripMaster is up to date.
+4. **Refresh ScripMaster (especially Mondays & Jan 2027 rollover):**
+   ```powershell
+   tradejack paper-live --refresh-scrip-master --duration-sec 5
+   ```
+   *(Dynamic lot-size check: `20` for Dec 2026 expiries, `25` for Jan 2027 expiries onward.)*
+
+---
+
+## Market Hours (09:15 – 15:30 IST)
+
+- **Entry Window:** `09:20:00` – `09:30:00 IST` (configurable via `--offset-value` / `StrategyConfig`).
+- **Monitoring on Phone:** Watch live orders, fills, and exchange-side `STOPLOSS_LIMIT` orders directly in the **Angel One mobile app** (**Orders** / **Positions**).
+- **Mandatory Time Exits:**
+  - **Thursday / 0-DTE Expiry Day:** Hard exit at **12:00:00 IST** (never hold past noon on expiry!).
+  - **Mon/Tue/Wed/Fri (1–6 DTE):** Hard exit at **15:10:00 IST** (never hold overnight!).
+- **Emergency Kill Switch (Instant Halt):**
+  ```powershell
+  New-Item -Path D:\AlgoTrader\KILL_SWITCH -ItemType File -Force
+  ```
+  Cancels pending entries/SLs and squares off open legs immediately on the next tick. Also double-check the **Angel One mobile app** to confirm zero open positions.
+
+---
+
+## Post-Market (15:35 IST)
+
+1. Confirm `tradejack status` shows `positions=0` and no stale open SL orders.
+2. Review daily ledger & export periodic tax backup:
+   ```powershell
+   tradejack tax-report --fy FY2026-27 --export-csv data/tradejack_fy2026_27.csv
+   ```
+3. Keep daily logs / CSV backups in a safe folder (e.g. cloud backup of `data/tradejack_ledger.jsonl` — never back up `.env` in plaintext to public repos).
+
+---
+
+## Weekly / Monthly Maintenance
+
+- **Backtest & Sweep:** As real Sensex option CSV data accumulates, run `tradejack sweep` to validate offset, SL %, and stagnation exit thresholds out-of-sample.
+- **Software Quality Gate (after any code edit):**
+  ```powershell
+  python -m pytest -v; ruff check src tests scripts; ty check
+  ```
+- **Automation (Optional):** Use `.\scripts\setup-laptop-scheduler.ps1` (defaults to `-DryRun`) to preview Windows Task Scheduler jobs for automated 09:00 IST preflight and 15:35 IST tax-ledger snapshot.

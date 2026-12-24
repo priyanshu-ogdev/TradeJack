@@ -1,0 +1,259 @@
+from __future__ import annotations
+
+import logging
+import queue
+from dataclasses import dataclass
+from datetime import date
+
+from algotrader.broker import BrokerAdapter, dispatch_intents
+from algotrader.config import CostConfig, RiskConfig, StrategyConfig
+from algotrader.models import (
+    EntryQuotes,
+    ExitReason,
+    LegPosition,
+    LegStatus,
+    OrderUpdate,
+    StranglePhase,
+    StrangleState,
+    Tick,
+)
+from algotrader.risk_guard import DailyRiskGuard
+from algotrader.scrip_master import SensexScripMaster
+from algotrader.state_store import JsonStateStore, reconcile_with_broker_snapshot
+from algotrader.strategy import StrangleEngine
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionConfig:
+    trade_date: date
+    strategy: StrategyConfig
+    costs: CostConfig
+    risk: RiskConfig
+    spot_token: str = "SENSEX_SPOT"  # noqa: S105
+
+
+class TradingSessionRunner:
+    """Orchestrates lock-free tick queue -> StrangleEngine -> RiskGuard -> BrokerAdapter."""
+
+    def __init__(
+        self,
+        session_config: SessionConfig,
+        scrip_master: SensexScripMaster,
+        broker: BrokerAdapter,
+        state_store: JsonStateStore | None = None,
+    ) -> None:
+        self._trade_date = session_config.trade_date
+        self._cfg = session_config.strategy
+        self._costs = session_config.costs
+        self._risk_cfg = session_config.risk
+        self._spot_token = session_config.spot_token
+        self._master = scrip_master
+        self._broker = broker
+        self._store = state_store
+        self._risk = DailyRiskGuard(session_config.risk)
+        self._engine = StrangleEngine(session_config.strategy, session_config.costs)
+        self._queue: queue.SimpleQueue[Tick] = queue.SimpleQueue()
+        self._quotes: dict[str, Tick] = {}
+        self._state = self._restore_and_reconcile()
+
+    def _restore_and_reconcile(self) -> StrangleState:
+        loaded = self._store.load() if self._store is not None else None
+        if loaded is None or loaded.trade_date != self._trade_date.isoformat():
+            is_exp = self._is_trade_date_expiry()
+            return self._engine.initial_state(
+                self._trade_date.isoformat(), is_expiry_day=is_exp
+            )
+
+        order_book = self._broker.fetch_order_book()
+        reconciled, repair_intents = reconcile_with_broker_snapshot(
+            loaded, order_book, self._cfg, self._costs
+        )
+        if repair_intents:
+            reconciled = dispatch_intents(
+                self._engine,
+                self._broker,
+                reconciled,
+                repair_intents,
+                on_state_step=self._save_state,
+            )
+        if reconciled is not loaded:
+            self._save_state(reconciled)
+        return reconciled
+
+    def _is_trade_date_expiry(self) -> bool:
+        if self._trade_date.weekday() == 3:
+            return True
+        try:
+            expiry = self._master.select_expiry(
+                self._trade_date, self._cfg.min_dte, self._cfg.max_dte
+            )
+            return expiry == self._trade_date
+        except LookupError:
+            return False
+
+    def _save_state(self, state: StrangleState) -> None:
+        if self._store is not None:
+            self._store.save(state)
+
+    @property
+    def state(self) -> StrangleState:
+        return self._state
+
+    @property
+    def tick_queue(self) -> queue.SimpleQueue[Tick]:
+        return self._queue
+
+    def push_tick(self, tick: Tick) -> None:
+        self._queue.put(tick)
+
+    def poll_open_orders(self) -> None:
+        tracked: list[str] = []
+        for leg in (self._state.ce_leg, self._state.pe_leg):
+            if leg is None or leg.status is LegStatus.CLOSED:
+                continue
+            tracked.extend(
+                oid for oid in (leg.entry_order_id, leg.sl_order_id, leg.exit_order_id) if oid
+            )
+        if not tracked:
+            return
+        prev_state = self._state
+        for upd in self._broker.poll_order_updates(tracked):
+            self._apply_order_update(upd)
+        self._persist_structural_change(prev_state)
+
+    def drain_queue(self) -> None:
+        self._risk.is_kill_switch_active(force=True)
+        while True:
+            try:
+                tick = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            self.process_tick(tick)
+        self.poll_open_orders()
+
+    def process_tick(self, tick: Tick) -> None:
+        if tick.ltp_paise <= 0:
+            return
+        self._quotes[tick.token] = tick
+        prev_state = self._state
+
+        if self._risk.is_kill_switch_active():
+            self._state, intents = self._engine.force_squareoff(self._state, ExitReason.KILL_SWITCH)
+            if intents:
+                self._state = dispatch_intents(
+                    self._engine, self._broker, self._state, intents, tick.ts_ns, self._save_state
+                )
+            self._persist_structural_change(prev_state)
+            return
+
+        if tick.token == self._spot_token:
+            self._state, spot_intents = self._engine.on_spot_tick(self._state, tick)
+            if spot_intents:
+                self._state = dispatch_intents(
+                    self._engine,
+                    self._broker,
+                    self._state,
+                    spot_intents,
+                    tick.ts_ns,
+                    self._save_state,
+                )
+            else:
+                self._handle_spot_tick(tick)
+        else:
+            for upd in self._broker.on_tick(tick):
+                self._apply_order_update(upd)
+            self._state, intents = self._engine.on_option_tick(self._state, tick)
+            if intents:
+                self._state = dispatch_intents(
+                    self._engine, self._broker, self._state, intents, tick.ts_ns, self._save_state
+                )
+
+        self._persist_structural_change(prev_state)
+
+    def _handle_spot_tick(self, tick: Tick) -> None:
+        if self._state.phase not in (StranglePhase.IDLE, StranglePhase.CLOSED):
+            return
+        if not (self._cfg.entry_start_sec <= tick.ist_sec_of_day <= self._cfg.entry_end_sec):
+            return
+
+        try:
+            expiry = self._master.select_expiry(
+                self._trade_date, self._cfg.min_dte, self._cfg.max_dte
+            )
+            ltp_map = {tok: q.ltp_paise for tok, q in self._quotes.items()}
+            ce, pe = self._master.select_balanced_strangle_contracts(
+                expiry=expiry,
+                spot_paise=tick.ltp_paise,
+                offset_mode=self._cfg.otm_offset_mode,
+                offset_value=self._cfg.otm_offset_value,
+                ltp_by_token=ltp_map,
+                max_adjust_steps=self._cfg.balance_premium_max_steps,
+                max_skew_bps=self._cfg.balance_premium_max_skew_bps,
+            )
+            ce_q = self._quotes.get(ce.token)
+            pe_q = self._quotes.get(pe.token)
+            if ce_q is None or pe_q is None:
+                return
+            if self._is_quote_stale(tick.ts_ns, ce_q.ts_ns) or self._is_quote_stale(
+                tick.ts_ns, pe_q.ts_ns
+            ):
+                return
+
+            ce_px = ce_q.ask_paise or ce_q.ltp_paise
+            pe_px = pe_q.ask_paise or pe_q.ltp_paise
+            combined_premium = (ce_px * ce.lot_size + pe_px * pe.lot_size) * self._cfg.lots
+            net_pnl = self._state.realized_pnl_paise - self._state.charges_paise
+            if not self._risk.can_open_trade(net_pnl, self._state.trades_today, combined_premium):
+                return
+
+            quotes = EntryQuotes(ce, pe, ce_q, pe_q, tick.ltp_paise)
+            self._state, intents = self._engine.request_entry(self._state, quotes)
+        except (LookupError, ValueError) as exc:
+            logger.warning("Entry skipped on tick: %s", exc)
+            return
+
+        if intents:
+            self._state = dispatch_intents(
+                self._engine, self._broker, self._state, intents, tick.ts_ns, self._save_state
+            )
+
+    def _is_quote_stale(self, now_ns: int, quote_ts_ns: int) -> bool:
+        return (
+            now_ns > 0
+            and quote_ts_ns > 0
+            and (now_ns - quote_ts_ns) > self._risk_cfg.quote_max_age_ns
+        )
+
+    def _apply_order_update(self, update: OrderUpdate) -> None:
+        self._state, followups = self._engine.on_order_update(self._state, update)
+        if followups:
+            self._state = dispatch_intents(
+                self._engine, self._broker, self._state, followups, update.ts_ns, self._save_state
+            )
+
+    def _persist_structural_change(self, prev_state: StrangleState) -> None:
+        if self._store is None or self._state is prev_state:
+            return
+        structural = (
+            self._state.phase is not prev_state.phase
+            or self._state.trades_today != prev_state.trades_today
+            or self._state.realized_pnl_paise != prev_state.realized_pnl_paise
+            or _leg_sig(self._state.ce_leg) != _leg_sig(prev_state.ce_leg)
+            or _leg_sig(self._state.pe_leg) != _leg_sig(prev_state.pe_leg)
+        )
+        if structural:
+            self._store.save(self._state)
+
+
+def _leg_sig(leg: LegPosition | None) -> tuple[object, ...]:
+    if leg is None:
+        return ()
+    return (
+        leg.status,
+        leg.entry_order_id,
+        leg.sl_order_id,
+        leg.sl_trigger_paise,
+        leg.exit_order_id,
+    )

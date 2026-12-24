@@ -1,0 +1,51 @@
+# TradeJack Blueprint — Architecture, Compliance & Tax Readiness
+
+## 1. System Architecture
+
+| Module | Responsibility |
+|---|---|
+| `src/algotrader/config.py` | Immutable configs (`StrategyConfig`, `CostConfig`, `RiskConfig`, `BrokerConfig`), env loader (`.env`), IST time parsing |
+| `src/algotrader/models.py` | Slotted frozen integer-paise domain models (`OptionContract`, `Tick`, `EntryQuotes`, `LegPosition`, `OrderIntent`, `StrangleState`) |
+| `src/algotrader/costs.py` | Exact integer-paise BSE F&O charge breakdown (brokerage, STT, exchange txn, SEBI fee, stamp duty, GST), slippage & tick rounding |
+| `src/algotrader/scrip_master.py` | Dynamic Angel One `OpenAPIScripMaster` parser (`BFO` `SENSEX` `OPTIDX`), auto lot-size (`20 -> 25` from Jan 2027), premium-balanced strike selection |
+| `src/algotrader/strategy.py` | Zero-allocation neutral-tick state machine (`StrangleEngine`): SL-L, trailing SL, move-to-cost, fixed TP, gap escalation, Thursday/0-DTE 12:00 PM exit, early stagnation exit |
+| `src/algotrader/risk_guard.py` | Thread-safe `< 10 OPS` token bucket, proxy-bypassed IPv4 check, daily net loss breaker & disk `KILL_SWITCH` |
+| `src/algotrader/broker.py` | `PaperBroker`, `SmartAPIBroker` (`TOTP`, `placeOrder`, `modifyOrder`, `cancelOrder`, `orderBook`, `tradeBook`, `rmsLimit`, `position`, `holding`, `ltpData`, `SmartWebSocketV2`), `dispatch_intents` cancel-race guard |
+| `src/algotrader/state_store.py` | Atomic `fsync` + `os.replace` JSON state persistence & broker snapshot reconciliation |
+| `src/algotrader/ledger.py` | Append-only JSONL audit & tax ledger (`TradeLedger`) with Indian FY grouping, ICAI F&O turnover, and CSV export |
+| `src/algotrader/runner.py` | Lock-free `SimpleQueue` orchestrator for live/paper sessions |
+| `src/algotrader/backtest.py` | Multi-day historical CSV replay engine sharing the live state machine |
+| `src/algotrader/cli.py` | `tradejack` / `algotrader` CLI (`status`, `paper-live`, `backtest`, `sweep`, `tax-report`) |
+
+## 2. Strategy Rules Encoded
+
+- **Strike Selection:** Symmetric distance from Sensex spot (`points` or `percent`), with optional adjacent-strike nudge (`balance_premium_max_steps`, `balance_premium_max_skew_bps`) to keep CE and PE premiums balanced.
+- **Trading Days:** All trading days (`0–6 DTE`), strictly **intraday only** (no overnight holds).
+- **Mandatory Time Exits:**
+  - **Thursday / 0-DTE expiry:** Hard square-off at **12:00 PM IST** (`expiry_day_squareoff_ist`).
+  - **Non-expiry days:** Hard square-off at **15:10 PM IST** (`squareoff_ist`).
+- **Stagnation Exit:** Early exit of both legs if spot stays inside `stagnation_min_spot_move_bps` after `stagnation_check_sec` and combined PnL sits within the small-loss/small-profit band.
+- **Phone Monitoring:** All SmartAPI orders hit the same Angel One client account and appear immediately in the **Angel One mobile app** (**Orders** / **Positions**) for live monitoring and manual override.
+
+## 3. Angel One SmartAPI Compliance Checklist (2026)
+
+1. **SmartAPI App:** Created at `https://smartapi.angelone.in/new/apps` under your own Client ID as a **Tech-savvy Retail Investor** running self-developed code.
+2. **Static IPv4 (mandatory for live orders since 01-Apr-2026):** Dynamic home broadband IPs fail when rotated. See [NETWORK_AND_STATIC_IP.md](NETWORK_AND_STATIC_IP.md) for permanent laptop-first options (Oracle Cloud Always Free Mumbai + WireGuard split-tunnel, AWS Lightsail Mumbai, or ISP static IP) and why Cloudflare Free/WARP does not qualify.
+3. **Order Rate Cap:** `RiskConfig.max_ops <= 9` enforces staying strictly below the **10 OPS** retail threshold.
+4. **Exchange-Side Stops:** `BFO` uses `variety="STOPLOSS"`, `ordertype="STOPLOSS_LIMIT"` (never `ROBO`).
+5. **Secrets Hygiene:** Store `ANGEL_API_KEY`, `ANGEL_CLIENT_CODE`, `ANGEL_PIN`, `ANGEL_TOTP_SECRET`, and `ANGEL_STATIC_IPV4` only in local `.env` / OS environment variables.
+
+## 4. Structuring & Taxation Notes for TradeJack (Consult a CA)
+
+> *Informational summary only — confirm entity choice, GST/audit requirements, and RBI NBFC rules with a Chartered Accountant before incorporating.*
+
+- **F&O Classification:** Under Indian Income Tax law, Futures & Options trading is treated as **Non-Speculative Business Income** (not capital gains).
+- **Tax-Deductible Business Expenses:** Brokerage, STT, BSE transaction charges, SEBI fees, stamp duty, GST on fees, data/VPS/software subscriptions, proportionate internet/electricity, and hardware depreciation.
+- **Loss Carry-Forward:** Net F&O losses can be carried forward for up to **8 assessment years** if ITR is filed on or before the due date.
+- **ICAI F&O Turnover (for Section 44AB tax audit check):**
+  - `TradeLedger` exports **both** `abs_pnl_turnover_paise` (`sum(|profit| + |loss|)`) and `option_sell_premium_paise` (`sum(exit_turnover)` on long options) for CA reconciliation.
+  - With >=95% digital transactions (standard for online brokers), the statutory tax audit turnover threshold is ₹10 crore (check current FY applicability and presumptive taxation caveats with your CA).
+- **Entity Comparison (General Trade-offs):**
+  - **Sole Proprietorship:** Lowest setup/compliance cost, individual slab rates, unlimited liability.
+  - **LLP:** Limited liability, moderate ROC compliance, flat 30% + surcharge/cess tax rate.
+  - **Private Limited Company:** Limited liability, concessional corporate rate (~25.168% under Section 115BAA incl. surcharge/cess), highest audit/ROC compliance. **Important:** Verify with a CA whether a pure trading company triggers RBI's NBFC 50-50 financial-asset/income principal-business test before registering a Pvt. Ltd.

@@ -1,0 +1,16 @@
+# Template ONLY — never commit filled .conf files containing real private keys!
+[Interface]
+PrivateKey = <PASTE_CLIENT_PRIVATE_KEY>
+Address = 10.88.0.2/32
+
+[Peer]
+PublicKey = <PASTE_SERVER_PUBLIC_KEY>
+PresharedKey = <PASTE_PRESHARED_KEY>
+Endpoint = <ORACLE_RESERVED_PUBLIC_IPV4>:51820
+
+# Split-tunnel ONLY Angel One SmartAPI traffic (home Wi-Fi untouched):
+# - apiconnect.angelone.in / apiconnect.angelbroking.com -> 103.82.178.77
+# - smartapisocket.angelone.in -> 172.64.149.79, 104.18.38.177
+# - Tunnel server healthcheck -> 10.88.0.1
+AllowedIPs = 103.82.178.77/32, 172.64.149.79/32, 104.18.38.177/32, 10.88.0.1/32
+PersistentKeepalive = 25

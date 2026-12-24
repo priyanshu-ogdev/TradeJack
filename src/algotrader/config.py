@@ -1,0 +1,270 @@
+from __future__ import annotations
+
+import ipaddress
+import math
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+
+def parse_ist_time_sec(hhmmss: str) -> int:
+    """Convert an 'HH:MM:SS' IST time string to integer seconds since midnight."""
+    parts = hhmmss.strip().split(":")
+    if len(parts) != 3:
+        raise ValueError(f"Invalid IST time format '{hhmmss}'; expected HH:MM:SS")
+    hours, minutes, seconds = (int(p) for p in parts)
+    if not (0 <= hours <= 23 and 0 <= minutes <= 59 and 0 <= seconds <= 59):
+        raise ValueError(f"Out-of-range IST time '{hhmmss}'")
+    return hours * 3600 + minutes * 60 + seconds
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyConfig:
+    lots: int = 1
+    otm_offset_mode: Literal["points", "percent"] = "points"
+    otm_offset_value: float = 500.0
+    min_dte: int = 0
+    max_dte: int = 7
+    entry_start_ist: str = "09:20:00"
+    entry_end_ist: str = "09:30:00"
+    squareoff_ist: str = "15:10:00"
+    expiry_day_squareoff_ist: str = "12:00:00"
+    balance_premium_max_steps: int = 0
+    balance_premium_max_skew_bps: int = 2500
+    stagnation_check_sec: int | None = None
+    stagnation_min_spot_move_bps: int = 25
+    stagnation_max_loss_bps: int = 1500
+    stagnation_max_profit_bps: int = 1500
+    sl_pct: float = 0.50
+    sl_limit_buffer_bps: int = 500
+    sl_limit_min_ticks: int = 2
+    sl_fill_grace_ns: int = 1_500_000_000
+    tp_multiplier: float | None = None
+    trail_activate_pct: float | None = None
+    trail_distance_pct: float = 0.25
+    trail_step_ticks: int = 4
+    move_winner_sl_to_cost: bool = True
+    min_option_premium_paise: int = 500
+    max_bid_ask_spread_bps: int = 1000
+    require_bid_ask_quotes: bool = False
+    entry_order_type: Literal["MARKET", "LIMIT"] = "MARKET"
+    entry_limit_slippage_bps: int = 100
+    exit_order_type: Literal["MARKET", "LIMIT"] = "MARKET"
+    exit_limit_slippage_bps: int = 200
+    max_exit_retries: int = 3
+
+    # Precomputed integer hot-path thresholds (derived in __post_init__).
+    entry_start_sec: int = field(init=False)
+    entry_end_sec: int = field(init=False)
+    squareoff_sec: int = field(init=False)
+    expiry_day_squareoff_sec: int = field(init=False)
+    sl_bps: int = field(init=False)
+    tp_bps: int = field(init=False)
+    trail_activate_bps: int = field(init=False)
+    trail_distance_bps: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._validate_fields()
+        start_sec = parse_ist_time_sec(self.entry_start_ist)
+        end_sec = parse_ist_time_sec(self.entry_end_ist)
+        sq_sec = parse_ist_time_sec(self.squareoff_ist)
+        exp_sq_sec = parse_ist_time_sec(self.expiry_day_squareoff_ist)
+        if not (start_sec <= end_sec < sq_sec):
+            raise ValueError(
+                "Invalid time ordering: require entry_start <= entry_end < squareoff"
+            )
+        if not (end_sec < exp_sq_sec <= sq_sec):
+            raise ValueError(
+                "Require entry_end < expiry_day_squareoff <= squareoff"
+            )
+
+        object.__setattr__(self, "entry_start_sec", start_sec)
+        object.__setattr__(self, "entry_end_sec", end_sec)
+        object.__setattr__(self, "squareoff_sec", sq_sec)
+        object.__setattr__(self, "expiry_day_squareoff_sec", exp_sq_sec)
+        object.__setattr__(self, "sl_bps", round(self.sl_pct * 10_000))
+        object.__setattr__(
+            self,
+            "tp_bps",
+            round(self.tp_multiplier * 10_000) if self.tp_multiplier is not None else 0,
+        )
+        object.__setattr__(
+            self,
+            "trail_activate_bps",
+            round(self.trail_activate_pct * 10_000)
+            if self.trail_activate_pct is not None
+            else 0,
+        )
+        object.__setattr__(self, "trail_distance_bps", round(self.trail_distance_pct * 10_000))
+
+    def effective_squareoff_sec(self, is_expiry_day: bool) -> int:
+        return self.expiry_day_squareoff_sec if is_expiry_day else self.squareoff_sec
+
+    def _validate_fields(self) -> None:
+        self._validate_entry_and_dte()
+        self._validate_stagnation()
+        self._validate_stops_and_exits()
+
+    def _validate_stagnation(self) -> None:
+        if self.stagnation_check_sec is not None and self.stagnation_check_sec <= 0:
+            raise ValueError("stagnation_check_sec must be > 0")
+        if (
+            self.stagnation_min_spot_move_bps < 0
+            or self.stagnation_max_loss_bps < 0
+            or self.stagnation_max_profit_bps < 0
+        ):
+            raise ValueError("stagnation thresholds must be non-negative")
+
+    def _validate_entry_and_dte(self) -> None:
+        if self.lots < 1:
+            raise ValueError(f"lots must be >= 1, got {self.lots}")
+        if self.otm_offset_mode not in ("points", "percent"):
+            raise ValueError(f"Invalid otm_offset_mode: {self.otm_offset_mode}")
+        if not math.isfinite(self.otm_offset_value) or self.otm_offset_value < 0:
+            raise ValueError(f"otm_offset_value must be finite >= 0, got {self.otm_offset_value}")
+        if self.min_dte < 0 or self.max_dte < self.min_dte:
+            raise ValueError(f"Invalid DTE range [{self.min_dte}, {self.max_dte}]")
+        if self.balance_premium_max_steps < 0 or self.balance_premium_max_skew_bps < 0:
+            raise ValueError("balance_premium bounds must be non-negative")
+        if self.min_option_premium_paise <= 0 or self.max_bid_ask_spread_bps < 0:
+            raise ValueError("Premium/spread bounds must be positive/non-negative")
+        if self.entry_order_type not in ("MARKET", "LIMIT"):
+            raise ValueError(f"Invalid entry_order_type: {self.entry_order_type}")
+        if self.entry_limit_slippage_bps < 0:
+            raise ValueError("entry_limit_slippage_bps must be >= 0")
+
+    def _validate_stops_and_exits(self) -> None:
+        if not math.isfinite(self.sl_pct) or not (0.0 < self.sl_pct < 1.0):
+            raise ValueError(f"sl_pct must be in (0, 1), got {self.sl_pct}")
+        if not (0 <= self.sl_limit_buffer_bps < 10_000):
+            raise ValueError("sl_limit_buffer_bps must be in [0, 10000)")
+        if self.sl_limit_min_ticks < 1 or self.sl_fill_grace_ns < 0:
+            raise ValueError("sl_limit_min_ticks >= 1 and sl_fill_grace_ns >= 0 required")
+        if self.tp_multiplier is not None and (
+            not math.isfinite(self.tp_multiplier) or self.tp_multiplier <= 1.0
+        ):
+            raise ValueError(f"tp_multiplier must be finite > 1.0, got {self.tp_multiplier}")
+        if self.trail_activate_pct is not None and (
+            not math.isfinite(self.trail_activate_pct) or self.trail_activate_pct <= 0.0
+        ):
+            raise ValueError("trail_activate_pct must be finite > 0")
+        if not math.isfinite(self.trail_distance_pct) or not (0.0 < self.trail_distance_pct < 1.0):
+            raise ValueError("trail_distance_pct must be in (0, 1)")
+        if self.trail_step_ticks < 1 or self.max_exit_retries < 1:
+            raise ValueError("trail_step_ticks >= 1 and max_exit_retries >= 1 required")
+        if self.exit_order_type not in ("MARKET", "LIMIT") or self.exit_limit_slippage_bps < 0:
+            raise ValueError(f"Invalid exit order settings: {self.exit_order_type}")
+
+
+@dataclass(frozen=True, slots=True)
+class CostConfig:
+    """BSE F&O transaction cost parameters in integer paise and parts-per-million (ppm)."""
+
+    brokerage_per_order_paise: int = 2000  # Rs 20 flat per executed order
+    stt_sell_ppm: int = 1000  # 0.10% on option sell turnover
+    exchange_txn_ppm: int = 325  # ~0.0325% BSE options transaction charge
+    sebi_turnover_ppm: int = 1  # Rs 10 per crore
+    stamp_duty_buy_ppm: int = 30  # 0.003% on buy turnover
+    gst_bps: int = 1800  # 18% GST on brokerage + exchange + SEBI fees
+    slippage_bps: int = 25  # 0.25% default simulated slippage
+    slippage_ticks: int = 1
+
+    def __post_init__(self) -> None:
+        for val in (
+            self.brokerage_per_order_paise,
+            self.stt_sell_ppm,
+            self.exchange_txn_ppm,
+            self.sebi_turnover_ppm,
+            self.stamp_duty_buy_ppm,
+            self.gst_bps,
+            self.slippage_bps,
+            self.slippage_ticks,
+        ):
+            if val < 0:
+                raise ValueError("CostConfig rates and fees must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class RiskConfig:
+    max_ops: int = 8  # Must stay strictly below exchange 10 OPS retail cap
+    max_daily_loss_paise: int = 500_000  # Rs 5,000 daily loss halt
+    max_trades_per_day: int = 2
+    max_combined_premium_paise: int = 2_000_000
+    expected_static_ipv4: str | None = None
+    require_static_ip_for_live: bool = True
+    kill_switch_file: str = "KILL_SWITCH"
+    quote_max_age_ns: int = 5_000_000_000
+
+    def __post_init__(self) -> None:
+        if not (1 <= self.max_ops <= 9):
+            raise ValueError(f"max_ops must be in [1, 9] (< 10 OPS cap), got {self.max_ops}")
+        if self.max_daily_loss_paise <= 0:
+            raise ValueError("max_daily_loss_paise must be > 0")
+        if self.max_trades_per_day < 1:
+            raise ValueError("max_trades_per_day must be >= 1")
+        if self.max_combined_premium_paise <= 0:
+            raise ValueError("max_combined_premium_paise must be > 0")
+        if not self.kill_switch_file.strip():
+            raise ValueError("kill_switch_file must be a non-empty path")
+        if self.quote_max_age_ns <= 0:
+            raise ValueError("quote_max_age_ns must be > 0")
+        if self.expected_static_ipv4 is not None:
+            ipaddress.IPv4Address(self.expected_static_ipv4.strip())
+
+
+@dataclass(frozen=True, slots=True)
+class BrokerConfig:
+    api_key: str = field(default="", repr=False)
+    client_code: str = ""
+    pin: str = field(default="", repr=False)
+    totp_secret: str = field(default="", repr=False)
+    scrip_master_cache_path: str = "data/scrip_master_bfo.json"
+    state_db_path: str = "data/algotrader_state.json"
+    ws_reconnect_base_sec: float = 1.0
+    ws_reconnect_max_sec: float = 30.0
+    ip_recheck_interval_sec: float = 300.0
+
+    def __post_init__(self) -> None:
+        if self.ws_reconnect_base_sec <= 0:
+            raise ValueError("ws_reconnect_base_sec must be > 0")
+        if self.ws_reconnect_max_sec < self.ws_reconnect_base_sec:
+            raise ValueError("ws_reconnect_max_sec must be >= ws_reconnect_base_sec")
+        if self.ip_recheck_interval_sec <= 0:
+            raise ValueError("ip_recheck_interval_sec must be > 0")
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    if not path.exists():
+        return parsed
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        parsed[key.strip()] = val.strip().strip('"').strip("'")
+    return parsed
+
+
+def load_broker_config_from_env(
+    env_file: str | Path | None = ".env",
+) -> tuple[BrokerConfig, str | None]:
+    """Load Angel One SmartAPI credentials & static IP from OS env or .env file."""
+    file_vars = _parse_env_file(Path(env_file)) if env_file is not None else {}
+
+    def _get(name: str, default: str = "") -> str:
+        return os.environ.get(name) or file_vars.get(name, default)
+
+    static_ip = _get("ANGEL_STATIC_IPV4") or None
+    cfg = BrokerConfig(
+        api_key=_get("ANGEL_API_KEY"),
+        client_code=_get("ANGEL_CLIENT_CODE"),
+        pin=_get("ANGEL_PIN"),
+        totp_secret=_get("ANGEL_TOTP_SECRET"),
+        scrip_master_cache_path=_get(
+            "ALGOTRADER_SCRIP_MASTER", "data/scrip_master_bfo.json"
+        ),
+        state_db_path=_get("ALGOTRADER_STATE_PATH", "data/algotrader_state.json"),
+    )
+    return cfg, static_ip

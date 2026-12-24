@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# TradeJack — Oracle Cloud Always Free (ap-mumbai-1) WireGuard Split-Tunnel Bootstrap
+# Run on a fresh Ubuntu 22.04/24.04 VM with a Reserved Public IPv4 attached.
+# Usage: sudo bash server-setup.sh [WG_PORT]
+set -euo pipefail
+
+WG_PORT="${1:-51820}"
+WG_IF="wg0"
+SERVER_TUN_IP="10.88.0.1"
+CLIENT_TUN_IP="10.88.0.2"
+WG_DIR="/etc/wireguard"
+
+# Current Angel One SmartAPI endpoints (verify periodically with Resolve-DnsName / dig)
+ANGEL_ALLOWED_IPS="103.82.178.77/32, 172.64.149.79/32, 104.18.38.177/32, ${SERVER_TUN_IP}/32"
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "ERROR: run as root (sudo bash server-setup.sh)" >&2
+  exit 1
+fi
+
+PRIMARY_NIC="$(ip -4 route show default | awk '{print $5; exit}')"
+PUBLIC_IPV4="$(curl -4 -fsS --max-time 5 https://api.ipify.org || curl -4 -fsS --max-time 5 https://checkip.amazonaws.com)"
+PUBLIC_IPV4="$(echo "${PUBLIC_IPV4}" | tr -d '[:space:]')"
+
+if [[ -z "${PRIMARY_NIC}" || -z "${PUBLIC_IPV4}" ]]; then
+  echo "ERROR: failed to detect primary NIC (${PRIMARY_NIC}) or public IPv4 (${PUBLIC_IPV4})" >&2
+  exit 1
+fi
+
+echo "==> Installing wireguard and iptables-persistent..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y wireguard iptables-persistent curl qrencode
+
+echo "==> Enabling IPv4 forwarding..."
+cat >/etc/sysctl.d/99-tradejack-wireguard.conf <<EOF
+net.ipv4.ip_forward=1
+EOF
+sysctl --system >/dev/null
+
+echo "==> Generating WireGuard keys in ${WG_DIR} (mode 0600)..."
+umask 077
+mkdir -p "${WG_DIR}"
+if [[ ! -f "${WG_DIR}/server_private.key" ]]; then
+  wg genkey | tee "${WG_DIR}/server_private.key" | wg pubkey > "${WG_DIR}/server_public.key"
+fi
+if [[ ! -f "${WG_DIR}/client_private.key" ]]; then
+  wg genkey | tee "${WG_DIR}/client_private.key" | wg pubkey > "${WG_DIR}/client_public.key"
+fi
+if [[ ! -f "${WG_DIR}/preshared.key" ]]; then
+  wg genpsk > "${WG_DIR}/preshared.key"
+fi
+
+SERVER_PRIV="$(cat "${WG_DIR}/server_private.key")"
+SERVER_PUB="$(cat "${WG_DIR}/server_public.key")"
+CLIENT_PRIV="$(cat "${WG_DIR}/client_private.key")"
+CLIENT_PUB="$(cat "${WG_DIR}/client_public.key")"
+PSK="$(cat "${WG_DIR}/preshared.key")"
+
+# Note: Oracle Cloud Ubuntu images place REJECT rules in INPUT/FORWARD.
+# Using -I (insert at top) ensures WireGuard UDP and forwarding work immediately.
+cat >"${WG_DIR}/${WG_IF}.conf" <<EOF
+[Interface]
+Address = ${SERVER_TUN_IP}/24
+ListenPort = ${WG_PORT}
+PrivateKey = ${SERVER_PRIV}
+PostUp = iptables -I INPUT 1 -p udp --dport ${WG_PORT} -j ACCEPT
+PostUp = iptables -I FORWARD 1 -i ${WG_IF} -j ACCEPT
+PostUp = iptables -I FORWARD 1 -o ${WG_IF} -m state --state RELATED,ESTABLISHED -j ACCEPT
+PostUp = iptables -t nat -A POSTROUTING -s ${CLIENT_TUN_IP}/32 -o ${PRIMARY_NIC} -j MASQUERADE
+PostDown = iptables -D INPUT -p udp --dport ${WG_PORT} -j ACCEPT || true
+PostDown = iptables -D FORWARD -i ${WG_IF} -j ACCEPT || true
+PostDown = iptables -D FORWARD -o ${WG_IF} -m state --state RELATED,ESTABLISHED -j ACCEPT || true
+PostDown = iptables -t nat -D POSTROUTING -s ${CLIENT_TUN_IP}/32 -o ${PRIMARY_NIC} -j MASQUERADE || true
+
+[Peer]
+# TradeJack Windows Laptop
+PublicKey = ${CLIENT_PUB}
+PresharedKey = ${PSK}
+AllowedIPs = ${CLIENT_TUN_IP}/32
+EOF
+
+chmod 600 "${WG_DIR}/${WG_IF}.conf"
+systemctl enable --now "wg-quick@${WG_IF}"
+systemctl restart "wg-quick@${WG_IF}"
+
+CLIENT_CONF="/root/tradejack-mumbai.conf"
+cat >"${CLIENT_CONF}" <<EOF
+[Interface]
+PrivateKey = ${CLIENT_PRIV}
+Address = ${CLIENT_TUN_IP}/32
+
+[Peer]
+PublicKey = ${SERVER_PUB}
+PresharedKey = ${PSK}
+Endpoint = ${PUBLIC_IPV4}:${WG_PORT}
+# Split-tunnel ONLY Angel One SmartAPI traffic (+ tunnel healthcheck IP):
+# Normal web browsing stays fast on your home Wi-Fi!
+AllowedIPs = ${ANGEL_ALLOWED_IPS}
+PersistentKeepalive = 25
+EOF
+chmod 600 "${CLIENT_CONF}"
+
+echo ""
+echo "================================================================"
+echo "TradeJack WireGuard Server Ready!"
+echo "  Permanent Static IPv4 : ${PUBLIC_IPV4}"
+echo "  WireGuard UDP Port    : ${WG_PORT}"
+echo "  Primary NIC           : ${PRIMARY_NIC}"
+echo "  Client config written : ${CLIENT_CONF}"
+echo "================================================================"
+echo "NEXT STEPS:"
+echo "  1. Ensure Oracle VCN Security List allows INGRESS UDP ${WG_PORT} from 0.0.0.0/0."
+echo "  2. Copy ${CLIENT_CONF} privately to your Windows laptop (DELETE after importing)."
+echo "  3. Import it into WireGuard for Windows and click Activate."
+echo "  4. Update smartapi.angelone.in/new/apps Primary Static IP -> ${PUBLIC_IPV4}"
+echo "  5. Update D:\\AlgoTrader\\.env ANGEL_STATIC_IPV4=${PUBLIC_IPV4}"
+echo ""
+wg show "${WG_IF}"

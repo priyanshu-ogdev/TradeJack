@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from algotrader.backtest import Backtester, BacktestReport, load_historical_csv
+from algotrader.broker import PaperBroker, SmartAPIBroker, download_scrip_master
+from algotrader.config import (
+    CostConfig,
+    RiskConfig,
+    StrategyConfig,
+    load_broker_config_from_env,
+)
+from algotrader.ledger import TradeLedger, indian_financial_year
+from algotrader.risk_guard import TokenBucketRateLimiter, fetch_public_ipv4
+from algotrader.runner import SessionConfig, TradingSessionRunner
+from algotrader.scrip_master import SensexScripMaster
+from algotrader.state_store import JsonStateStore
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+_SENSEX_BSE_CM_TOKEN = "99919000"  # noqa: S105
+
+
+def _now_ist_sec() -> int:
+    now = datetime.now(_IST)
+    return now.hour * 3600 + now.minute * 60 + now.second
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the command-line argument parser for TradeJack."""
+    parser = argparse.ArgumentParser(
+        prog="tradejack",
+        description="TradeJack — BSE Sensex Long Strangle engine, tax ledger & SmartAPI toolkit",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    st = sub.add_parser("status", help="Check .env, public IPv4, margin, positions & holdings")
+    st.add_argument("--env-file", default=".env", help="Path to .env with ANGEL_* credentials")
+
+    tx = sub.add_parser("tax-report", help="Summarize FY P&L, charges & ICAI F&O turnover")
+    tx.add_argument("--ledger", default="data/tradejack_ledger.jsonl", help="Path to JSONL ledger")
+    tx.add_argument("--fy", default=None, help="Indian FY tag (e.g. FY2026-27)")
+    tx.add_argument("--mode", choices=("LIVE", "PAPER", "BACKTEST"), default=None)
+    tx.add_argument("--export-csv", default=None, help="Optional CA-ready CSV output path")
+
+    bt = sub.add_parser("backtest", help="Run historical CSV backtest")
+    _add_strategy_args(bt)
+    bt.add_argument("--csv", required=True, help="Path to historical tick/bar CSV")
+    bt.add_argument("--scrip-master", required=True, help="Path to Angel One ScripMaster JSON")
+
+    sw = sub.add_parser("sweep", help="Sweep strike offsets, SL, and stagnation rules")
+    sw.add_argument("--csv", required=True, help="Path to historical tick/bar CSV")
+    sw.add_argument("--scrip-master", required=True, help="Path to Angel One ScripMaster JSON")
+    sw.add_argument("--offsets", default="300,500,700", help="Comma-separated point offsets")
+    sw.add_argument("--sl-pcts", default="0.35,0.50", help="Comma-separated SL fractions")
+    sw.add_argument("--stagnation-secs", default="0,1800,2700", help="0 disables stagnation exit")
+
+    pl = sub.add_parser("paper-live", help="Stream live SmartAPI ticks into PaperBroker")
+    _add_strategy_args(pl)
+    pl.add_argument("--env-file", default=".env", help="Path to .env with ANGEL_* credentials")
+    pl.add_argument("--refresh-scrip-master", action="store_true")
+    pl.add_argument("--ledger", default="data/tradejack_ledger.jsonl", help="Path to JSONL ledger")
+    pl.add_argument("--duration-sec", type=int, default=0, help="0 runs until Ctrl+C")
+    return parser
+
+
+def _add_strategy_args(cmd: argparse.ArgumentParser) -> None:
+    cmd.add_argument("--lots", type=int, default=1)
+    cmd.add_argument("--offset-mode", choices=("points", "percent"), default="points")
+    cmd.add_argument("--offset-value", type=float, default=500.0)
+    cmd.add_argument("--sl-pct", type=float, default=0.50)
+    cmd.add_argument("--tp-multiplier", type=float, default=None)
+    cmd.add_argument("--expiry-squareoff", default="12:00:00")
+    cmd.add_argument("--squareoff", default="15:10:00")
+    cmd.add_argument("--stagnation-sec", type=int, default=None)
+
+
+def run_parameter_sweep(
+    csv_path: str | Path,
+    scrip_path: str | Path,
+    offsets: Sequence[float],
+    sl_pcts: Sequence[float],
+    stagnation_secs: Sequence[int],
+) -> list[tuple[float, float, int, BacktestReport]]:
+    """Evaluate grid combinations of strike offsets, SL %, and stagnation windows."""
+    master = SensexScripMaster.from_json_file(scrip_path)
+    rows = load_historical_csv(csv_path)
+    costs = CostConfig()
+    results: list[tuple[float, float, int, BacktestReport]] = []
+    for off in offsets:
+        for sl in sl_pcts:
+            for stag in stagnation_secs:
+                cfg = StrategyConfig(
+                    otm_offset_mode="points",
+                    otm_offset_value=off,
+                    sl_pct=sl,
+                    stagnation_check_sec=stag if stag > 0 else None,
+                )
+                rep = Backtester(cfg, costs, master).run(rows)
+                results.append((off, sl, stag, rep))
+    results.sort(key=lambda item: item[3].net_pnl_paise, reverse=True)
+    return results
+
+
+def _run_paper_live(args: argparse.Namespace) -> int:
+    b_cfg, static_ip = load_broker_config_from_env(args.env_file)
+    scrip_path = Path(b_cfg.scrip_master_cache_path)
+    if args.refresh_scrip_master or not scrip_path.exists():
+        download_scrip_master(scrip_path)
+    master = SensexScripMaster.from_json_file(scrip_path)
+
+    today = datetime.now(_IST).date()
+    exp = master.select_expiry(today, min_dte=0, max_dte=7)
+    s_cfg = StrategyConfig(
+        lots=args.lots,
+        otm_offset_mode=args.offset_mode,
+        otm_offset_value=args.offset_value,
+        sl_pct=args.sl_pct,
+        tp_multiplier=args.tp_multiplier,
+        expiry_day_squareoff_ist=args.expiry_squareoff,
+        squareoff_ist=args.squareoff,
+        stagnation_check_sec=args.stagnation_sec,
+        require_bid_ask_quotes=False,
+    )
+    risk_cfg = RiskConfig(expected_static_ipv4=static_ip, require_static_ip_for_live=False)
+    live_feed = SmartAPIBroker(b_cfg, risk_cfg, TokenBucketRateLimiter(risk_cfg.max_ops))
+    paper = PaperBroker(CostConfig())
+    runner = TradingSessionRunner(
+        SessionConfig(today, s_cfg, CostConfig(), risk_cfg, spot_token=_SENSEX_BSE_CM_TOKEN),
+        master,
+        paper,
+        JsonStateStore(b_cfg.state_db_path),
+    )
+
+    live_feed.connect()
+    try:
+        spot_paise = live_feed.fetch_ltp_paise("BSE", "SENSEX", _SENSEX_BSE_CM_TOKEN)
+        bfo_tokens = master.tokens_near_spot(exp, spot_paise, band_paise=250_000)
+        if not bfo_tokens:
+            ce, pe = master.select_strangle_contracts(
+                exp, spot_paise, args.offset_mode, args.offset_value
+            )
+            bfo_tokens = [ce.token, pe.token]
+        live_feed.start_websocket(
+            bfo_tokens, runner.tick_queue, _now_ist_sec, _SENSEX_BSE_CM_TOKEN
+        )
+        deadline = time.monotonic() + args.duration_sec if args.duration_sec > 0 else None
+        while deadline is None or time.monotonic() < deadline:
+            runner.drain_queue()
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        live_feed.disconnect()
+    TradeLedger(args.ledger).record_strangle_state(runner.state, CostConfig(), mode="PAPER")
+    net_inr = (runner.state.realized_pnl_paise - runner.state.charges_paise) / 100
+    print(f"paper_phase={runner.state.phase} net_inr={net_inr:.2f}")
+    return 0
+
+
+def _run_status(args: argparse.Namespace) -> int:
+    b_cfg, static_ip = load_broker_config_from_env(args.env_file)
+    current_ip = fetch_public_ipv4()
+    missing = [
+        name
+        for name, val in (
+            ("ANGEL_API_KEY", b_cfg.api_key),
+            ("ANGEL_CLIENT_CODE", b_cfg.client_code),
+            ("ANGEL_PIN", b_cfg.pin),
+            ("ANGEL_TOTP_SECRET", b_cfg.totp_secret),
+        )
+        if not val
+    ]
+    print(f"brand=TradeJack client={b_cfg.client_code or 'UNSET'} public_ipv4={current_ip}")
+    ip_match = bool(static_ip and static_ip == current_ip)
+    print(f"static_ipv4_cfg={static_ip or 'UNSET'} match={ip_match}")
+    if missing:
+        print(f"status=INCOMPLETE missing={','.join(missing)}")
+        return 1
+
+    risk_cfg = RiskConfig(expected_static_ipv4=static_ip, require_static_ip_for_live=False)
+    broker = SmartAPIBroker(b_cfg, risk_cfg, TokenBucketRateLimiter(risk_cfg.max_ops))
+    broker.connect()
+    try:
+        funds = broker.fetch_funds()
+        positions = broker.fetch_positions()
+        holdings = broker.fetch_holdings()
+        orders = broker.fetch_order_book()
+    finally:
+        broker.disconnect()
+    print(
+        f"status=CONNECTED net_inr={funds.net_available_paise / 100:.2f} "
+        f"cash_inr={funds.available_cash_paise / 100:.2f} "
+        f"utilized_inr={funds.utilized_margin_paise / 100:.2f} "
+        f"positions={len(positions)} holdings={len(holdings)} orders={len(orders)}"
+    )
+    return 0
+
+
+def _run_tax_report(args: argparse.Namespace) -> int:
+    fy = args.fy or indian_financial_year(datetime.now(_IST).date().isoformat())
+    ledger = TradeLedger(args.ledger)
+    summary = ledger.summarize_fy(fy, mode=args.mode)
+    if args.export_csv:
+        ledger.export_csv(args.export_csv, fy=fy, mode=args.mode)
+    print(
+        f"fy={summary.financial_year} legs={summary.total_legs} "
+        f"gross_inr={summary.gross_pnl_paise / 100:.2f} "
+        f"charges_inr={summary.total_charges_paise / 100:.2f} "
+        f"net_inr={summary.net_pnl_paise / 100:.2f} "
+        f"turnover_abs_inr={summary.abs_pnl_turnover_paise / 100:.2f} "
+        f"sell_prem_inr={summary.option_sell_premium_paise / 100:.2f}"
+    )
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for TradeJack commands."""
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "status":
+            return _run_status(args)
+        if args.command == "tax-report":
+            return _run_tax_report(args)
+        if args.command == "backtest":
+            master = SensexScripMaster.from_json_file(args.scrip_master)
+            rows = load_historical_csv(args.csv)
+            cfg = StrategyConfig(
+                lots=args.lots,
+                otm_offset_mode=args.offset_mode,
+                otm_offset_value=args.offset_value,
+                sl_pct=args.sl_pct,
+                tp_multiplier=args.tp_multiplier,
+                expiry_day_squareoff_ist=args.expiry_squareoff,
+                squareoff_ist=args.squareoff,
+                stagnation_check_sec=args.stagnation_sec,
+            )
+            report = Backtester(cfg, CostConfig(), master).run(rows)
+            print(
+                f"trades={report.total_trades} win_rate={report.win_rate:.1%} "
+                f"net_inr={report.net_pnl_paise / 100:.2f} "
+                f"charges_inr={report.total_charges_paise / 100:.2f} "
+                f"max_dd_inr={report.max_drawdown_paise / 100:.2f}"
+            )
+            return 0
+        if args.command == "sweep":
+            offsets = [float(x) for x in args.offsets.split(",")]
+            sls = [float(x) for x in args.sl_pcts.split(",")]
+            stags = [int(x) for x in args.stagnation_secs.split(",")]
+            for off, sl, stag, rep in run_parameter_sweep(
+                args.csv, args.scrip_master, offsets, sls, stags
+            ):
+                print(
+                    f"offset={off:g} sl={sl:.2f} stag_s={stag} | "
+                    f"net_inr={rep.net_pnl_paise / 100:.2f} win={rep.win_rate:.1%} "
+                    f"max_dd_inr={rep.max_drawdown_paise / 100:.2f}"
+                )
+            return 0
+        if args.command == "paper-live":
+            return _run_paper_live(args)
+    except (OSError, ValueError, LookupError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
