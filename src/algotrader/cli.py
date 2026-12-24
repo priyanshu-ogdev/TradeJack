@@ -14,9 +14,14 @@ from algotrader.config import (
     RiskConfig,
     StrategyConfig,
     load_broker_config_from_env,
+    load_static_ips_from_env,
 )
 from algotrader.ledger import TradeLedger, indian_financial_year
-from algotrader.risk_guard import TokenBucketRateLimiter, fetch_public_ipv4
+from algotrader.risk_guard import (
+    TokenBucketRateLimiter,
+    fetch_public_ipv4,
+    fetch_public_ipv6,
+)
 from algotrader.runner import SessionConfig, TradingSessionRunner
 from algotrader.scrip_master import SensexScripMaster
 from algotrader.state_store import JsonStateStore
@@ -163,8 +168,10 @@ def _run_paper_live(args: argparse.Namespace) -> int:
 
 
 def _run_status(args: argparse.Namespace) -> int:
-    b_cfg, static_ip = load_broker_config_from_env(args.env_file)
-    current_ip = fetch_public_ipv4()
+    b_cfg, _ = load_broker_config_from_env(args.env_file)
+    static_v4, static_v6 = load_static_ips_from_env(args.env_file)
+    current_v4 = fetch_public_ipv4()
+    current_v6 = fetch_public_ipv6()
     missing = [
         name
         for name, val in (
@@ -175,14 +182,23 @@ def _run_status(args: argparse.Namespace) -> int:
         )
         if not val
     ]
-    print(f"brand=TradeJack client={b_cfg.client_code or 'UNSET'} public_ipv4={current_ip}")
-    ip_match = bool(static_ip and static_ip == current_ip)
-    print(f"static_ipv4_cfg={static_ip or 'UNSET'} match={ip_match}")
+    endpoint = "v2(IPv6)" if b_cfg.use_ipv6_endpoint else "v1(IPv4)"
+    print(
+        f"brand=TradeJack client={b_cfg.client_code or 'UNSET'} endpoint={endpoint}"
+    )
+    v4_match = bool(static_v4 and static_v4 == current_v4)
+    v6_match = bool(static_v6 and current_v6 and static_v6 == current_v6)
+    print(f"ipv4={current_v4} cfg={static_v4 or 'UNSET'} match={v4_match}")
+    print(f"ipv6={current_v6 or 'NONE'} cfg={static_v6 or 'UNSET'} match={v6_match}")
     if missing:
         print(f"status=INCOMPLETE missing={','.join(missing)}")
         return 1
 
-    risk_cfg = RiskConfig(expected_static_ipv4=static_ip, require_static_ip_for_live=False)
+    risk_cfg = RiskConfig(
+        expected_static_ipv4=static_v4,
+        expected_static_ipv6=static_v6,
+        require_static_ip_for_live=False,
+    )
     broker = SmartAPIBroker(b_cfg, risk_cfg, TokenBucketRateLimiter(risk_cfg.max_ops))
     broker.connect()
     try:

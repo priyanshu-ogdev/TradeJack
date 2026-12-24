@@ -170,6 +170,38 @@ def test_smartapi_account_funds_positions_and_holdings() -> None:
     assert ok is True and ip == "49.37.8.100"
 
 
+def test_dual_stack_ipv6_validation_and_env_loader(tmp_path: Path) -> None:
+    from algotrader.config import load_broker_config_from_env, load_static_ips_from_env
+    from algotrader.risk_guard import verify_static_ipv6
+
+    v6 = "2405:201:800b:c174:366f:24ff:fee7:7545"
+    verify_static_ipv6(v6, v6, require_for_live=True)
+    with pytest.raises(PermissionError, match="Static IPv6 mismatch"):
+        verify_static_ipv6(v6, "2405:201:800b:c174::1", require_for_live=True)
+    with pytest.raises(PermissionError, match="No public IPv6"):
+        verify_static_ipv6(v6, None, require_for_live=True)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "ANGEL_API_KEY=k",
+                "ANGEL_CLIENT_CODE=C1",
+                "ANGEL_PIN=1234",
+                "ANGEL_TOTP_SECRET=SECRET",
+                "ANGEL_STATIC_IPV4=49.37.8.100",
+                f"ANGEL_STATIC_IPV6={v6}",
+                "ANGEL_USE_IPV6_ENDPOINT=true",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    b_cfg, v4 = load_broker_config_from_env(env_file)
+    s4, s6 = load_static_ips_from_env(env_file)
+    assert b_cfg.use_ipv6_endpoint is True
+    assert v4 == "49.37.8.100" and s4 == "49.37.8.100" and s6 == v6
+
+
 def test_cli_tax_report_command(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     ledger_path = tmp_path / "ledger.jsonl"
     export_path = tmp_path / "tax.csv"

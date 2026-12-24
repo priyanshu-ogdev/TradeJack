@@ -28,7 +28,13 @@ from algotrader.models import (
     StrangleState,
     Tick,
 )
-from algotrader.risk_guard import TokenBucketRateLimiter, fetch_public_ipv4, verify_static_ip
+from algotrader.risk_guard import (
+    TokenBucketRateLimiter,
+    fetch_public_ipv4,
+    fetch_public_ipv6,
+    verify_static_ip,
+    verify_static_ipv6,
+)
 from algotrader.state_store import OrderBookRow
 
 if TYPE_CHECKING:
@@ -428,8 +434,15 @@ class SmartAPIBroker:
             and (now_ns - self._last_ip_check_ns) < interval_ns
         ):
             return
-        actual_ip = self._ip_fetcher()
-        verify_static_ip(self._risk.expected_static_ipv4, actual_ip, require_for_live=True)
+        if self._cfg.use_ipv6_endpoint:
+            verify_static_ipv6(
+                self._risk.expected_static_ipv6,
+                fetch_public_ipv6(),
+                require_for_live=True,
+            )
+        else:
+            actual_ip = self._ip_fetcher()
+            verify_static_ip(self._risk.expected_static_ipv4, actual_ip, require_for_live=True)
         self._last_ip_check_ns = now_ns
 
     def connect(self) -> None:
@@ -446,7 +459,12 @@ class SmartAPIBroker:
         client = self._client
         if client is None:
             smart_mod = importlib.import_module("SmartApi")
-            client = smart_mod.SmartConnect(api_key=self._cfg.api_key)
+            root_url = (
+                "https://apiconnect-v2.angelone.in"
+                if self._cfg.use_ipv6_endpoint
+                else "https://apiconnect.angelone.in"
+            )
+            client = smart_mod.SmartConnect(api_key=self._cfg.api_key, root=root_url)
             self._client = client
 
         totp = (

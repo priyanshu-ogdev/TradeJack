@@ -192,6 +192,7 @@ class RiskConfig:
     max_trades_per_day: int = 2
     max_combined_premium_paise: int = 2_000_000
     expected_static_ipv4: str | None = None
+    expected_static_ipv6: str | None = None
     require_static_ip_for_live: bool = True
     kill_switch_file: str = "KILL_SWITCH"
     quote_max_age_ns: int = 5_000_000_000
@@ -211,6 +212,8 @@ class RiskConfig:
             raise ValueError("quote_max_age_ns must be > 0")
         if self.expected_static_ipv4 is not None:
             ipaddress.IPv4Address(self.expected_static_ipv4.strip())
+        if self.expected_static_ipv6 is not None:
+            ipaddress.IPv6Address(self.expected_static_ipv6.strip())
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +227,7 @@ class BrokerConfig:
     ws_reconnect_base_sec: float = 1.0
     ws_reconnect_max_sec: float = 30.0
     ip_recheck_interval_sec: float = 300.0
+    use_ipv6_endpoint: bool = False
 
     def __post_init__(self) -> None:
         if self.ws_reconnect_base_sec <= 0:
@@ -257,6 +261,8 @@ def load_broker_config_from_env(
         return os.environ.get(name) or file_vars.get(name, default)
 
     static_ip = _get("ANGEL_STATIC_IPV4") or None
+    use_v6_raw = _get("ANGEL_USE_IPV6_ENDPOINT", "false").lower()
+    use_ipv6 = use_v6_raw in ("1", "true", "yes", "on")
     cfg = BrokerConfig(
         api_key=_get("ANGEL_API_KEY"),
         client_code=_get("ANGEL_CLIENT_CODE"),
@@ -266,5 +272,16 @@ def load_broker_config_from_env(
             "ALGOTRADER_SCRIP_MASTER", "data/scrip_master_bfo.json"
         ),
         state_db_path=_get("ALGOTRADER_STATE_PATH", "data/algotrader_state.json"),
+        use_ipv6_endpoint=use_ipv6,
     )
     return cfg, static_ip
+
+
+def load_static_ips_from_env(
+    env_file: str | Path | None = ".env",
+) -> tuple[str | None, str | None]:
+    """Load (ANGEL_STATIC_IPV4, ANGEL_STATIC_IPV6) from OS env or .env file."""
+    file_vars = _parse_env_file(Path(env_file)) if env_file is not None else {}
+    v4 = (os.environ.get("ANGEL_STATIC_IPV4") or file_vars.get("ANGEL_STATIC_IPV4", "")).strip()
+    v6 = (os.environ.get("ANGEL_STATIC_IPV6") or file_vars.get("ANGEL_STATIC_IPV6", "")).strip()
+    return (v4 or None), (v6 or None)

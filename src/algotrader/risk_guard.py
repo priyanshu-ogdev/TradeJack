@@ -114,6 +114,43 @@ def fetch_public_ipv4(timeout_sec: float = 3.0) -> str:
     raise PermissionError(f"Failed to verify public IPv4 address: {last_err}")
 
 
+def fetch_public_ipv6(timeout_sec: float = 3.0) -> str | None:
+    """Query direct IPv6 echo endpoint; returns None if IPv6 egress is unavailable."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open("https://api6.ipify.org", timeout=timeout_sec) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            ip_text = resp.read(64).decode("ascii", errors="strict").strip()
+            return str(ipaddress.IPv6Address(ip_text))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def verify_static_ipv6(
+    expected_ipv6: str | None,
+    actual_ipv6: str | None,
+    *,
+    require_for_live: bool = True,
+) -> None:
+    """Ensure live IPv6 SmartAPI v2 orders originate from the whitelisted IPv6 address."""
+    if not require_for_live:
+        return
+    if not expected_ipv6 or not expected_ipv6.strip():
+        raise PermissionError("expected_static_ipv6 must be configured for IPv6 live trading")
+    if not actual_ipv6 or not actual_ipv6.strip():
+        raise PermissionError("No public IPv6 egress detected for IPv6 live trading")
+    try:
+        expected_addr = ipaddress.IPv6Address(expected_ipv6.strip())
+        actual_addr = ipaddress.IPv6Address(actual_ipv6.strip())
+    except ipaddress.AddressValueError as exc:
+        raise PermissionError(f"Invalid IPv6 address: {exc}") from exc
+    if actual_addr != expected_addr:
+        raise PermissionError(
+            f"Static IPv6 mismatch: current egress {actual_addr} != registered {expected_addr}"
+        )
+
+
 class DailyRiskGuard:
     """Pre-trade risk checks, daily loss circuit breaker, and instant kill switch."""
 
