@@ -169,6 +169,26 @@ def test_broker_product_type_ordertag_ltp_int_and_preflight_validation() -> None
             ts_ns=1_000,
         )
 
+    # Valid BUY STOPLOSS_LIMIT (breakout/trigger entry: price >= trigger) passes validation
+    broker.submit_intent(
+        OrderIntent(
+            IntentType.PLACE_ENTRY,
+            OptionType.CE,
+            ce,
+            Side.BUY,
+            OrderVariety.STOPLOSS,
+            OrderType.STOPLOSS_LIMIT,
+            20,
+            price_paise=10_500,
+            trigger_paise=10_300,
+        ),
+        ts_ns=1_000,
+    )
+    assert client.placed[-1]["transactiontype"] == "BUY"
+    assert client.placed[-1]["variety"] == "STOPLOSS"
+    assert client.placed[-1]["ordertype"] == "STOPLOSS_LIMIT"
+    assert CostConfig().stt_sell_ppm == 1500
+
     # Non-True modifyOrder status must raise
     client.modify_resp = {"message": "missing status"}
     with pytest.raises(RuntimeError, match="modifyOrder rejected"):

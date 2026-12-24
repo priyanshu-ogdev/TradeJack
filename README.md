@@ -11,4 +11,4 @@ tradejack sweep --csv <ticks.csv> --scrip-master data/scrip_master_bfo.json
 tradejack tax-report --fy FY2026-27 --export-csv data/tradejack_fy2026_27.csv
 ```
 
-Docs: [Blueprint](docs/TRADEJACK_BLUEPRINT.md) · [Static IP / Oracle WireGuard](infra/oracle-wireguard/README.md) · [Runbook](docs/OPERATIONS_RUNBOOK.md)
+Docs: [Sensex Observability & Orders](docs/SENSEX_OBSERVABILITY_AND_EXECUTION.md) · [Blueprint](docs/TRADEJACK_BLUEPRINT.md) · [Static IP / Oracle WireGuard](infra/oracle-wireguard/README.md) · [Runbook](docs/OPERATIONS_RUNBOOK.md)

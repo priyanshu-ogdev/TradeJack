@@ -164,8 +164,8 @@ class CostConfig:
     """BSE F&O transaction cost parameters in integer paise and parts-per-million (ppm)."""
 
     brokerage_per_order_paise: int = 2000  # Rs 20 flat per executed order
-    stt_sell_ppm: int = 1000  # 0.10% on option sell turnover
-    exchange_txn_ppm: int = 325  # ~0.0325% BSE options transaction charge
+    stt_sell_ppm: int = 1500  # 0.15% on option sell turnover (effective 01-Apr-2026)
+    exchange_txn_ppm: int = 325  # 0.0325% BSE options txn fee (355 ppm from 01-Jan-2027)
     sebi_turnover_ppm: int = 1  # Rs 10 per crore
     stamp_duty_buy_ppm: int = 30  # 0.003% on buy turnover
     gst_bps: int = 1800  # 18% GST on brokerage + exchange + SEBI fees

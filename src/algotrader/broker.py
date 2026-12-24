@@ -817,17 +817,19 @@ class SmartAPIBroker:
         if intent.order_type is OrderType.LIMIT:
             if intent.price_paise <= 0 or intent.price_paise % tick != 0:
                 raise ValueError(f"Invalid LIMIT price {intent.price_paise} (tick={tick})")
-        elif intent.order_type is OrderType.STOPLOSS_LIMIT and (
-            intent.trigger_paise <= 0
-            or intent.price_paise <= 0
-            or intent.price_paise > intent.trigger_paise
-            or intent.trigger_paise % tick != 0
-            or intent.price_paise % tick != 0
-        ):
-            raise ValueError(
-                f"Invalid STOPLOSS_LIMIT price={intent.price_paise} "
-                f"trigger={intent.trigger_paise} (tick={tick})"
+        elif intent.order_type is OrderType.STOPLOSS_LIMIT:
+            bad_ticks = intent.trigger_paise % tick != 0 or intent.price_paise % tick != 0
+            bad_bounds = intent.trigger_paise <= 0 or intent.price_paise <= 0
+            bad_order = (
+                intent.price_paise > intent.trigger_paise
+                if intent.transaction_type is Side.SELL
+                else intent.price_paise < intent.trigger_paise
             )
+            if bad_bounds or bad_ticks or bad_order:
+                raise ValueError(
+                    f"Invalid STOPLOSS_LIMIT side={intent.transaction_type.value} "
+                    f"price={intent.price_paise} trigger={intent.trigger_paise} (tick={tick})"
+                )
 
     def _modify_sl(self, intent: OrderIntent) -> None:
         if not intent.order_id or self._client is None:
