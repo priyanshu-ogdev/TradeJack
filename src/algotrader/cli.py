@@ -19,6 +19,12 @@ from algotrader.config import (
 )
 from algotrader.ledger import TradeLedger, indian_financial_year
 from algotrader.models import OptionContract, OptionType
+from algotrader.move_gate import (
+    build_daily_samples,
+    evaluate_walk_forward_threshold,
+    evaluate_walk_forward_variance,
+    load_5m_bars_csv,
+)
 from algotrader.risk_guard import (
     TokenBucketRateLimiter,
     fetch_public_ipv4,
@@ -99,6 +105,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--buffer-bps", type=int, default=200, help="Safety buffer in bps (default 200)"
     )
     pa.add_argument("--equal-lots", action="store_true", help="Force equal CE & PE lot count")
+
+    mg = sub.add_parser(
+        "move-gate",
+        help="Evaluate causal Mon-Thu volatility gate & expected move on 5m CSV",
+    )
+    mg.add_argument("--csv", default="data/history/sensex_5m.csv", help="5m Sensex CSV path")
+    mg.add_argument(
+        "--thresholds-bps",
+        default="30,50,70,100",
+        help="Comma-separated bps thresholds (30=0.3%%, 50=0.5%%, 70=0.7%%, 100=1.0%%)",
+    )
+    mg.add_argument("--include-friday", action="store_true", help="Include Friday cycle-open day")
     return parser
 
 
@@ -331,6 +349,31 @@ def _run_plan_allocation(args: argparse.Namespace) -> int:
     return 0 if res.can_enter else 2
 
 
+def _run_move_gate(args: argparse.Namespace) -> int:
+    bars = load_5m_bars_csv(args.csv)
+    skip = () if args.include_friday else (4,)
+    samples = build_daily_samples(bars, skip_weekdays=skip)
+    print(f"bars={len(bars)} trade_samples={len(samples)} skip_weekdays={list(skip)}")
+    for raw_b in args.thresholds_bps.split(","):
+        bps = int(raw_b.strip())
+        ev = evaluate_walk_forward_threshold(samples, bps)
+        print(
+            f"thr={bps}bps({bps / 100:.2f}%) n={ev.total_oos_days} "
+            f"base={ev.base_rate:.1%} auc={ev.roc_auc:.3f} "
+            f"brier={ev.brier_model:.4f}(base={ev.brier_base:.4f},or5={ev.brier_or5_rule:.4f}) "
+            f"skill={ev.brier_skill:+.3f} trade@0.5={ev.trade_rate_at_50:.1%} "
+            f"prec@0.5={ev.precision_at_50:.1%} skip_hit={ev.hit_rate_skipped_at_50:.1%} "
+            f"topQ={ev.precision_top_quartile:.1%}"
+        )
+    vr = evaluate_walk_forward_variance(samples)
+    print(
+        f"ridge_excursion n={vr.total_oos_days} actual_mean={vr.mean_actual_bps:.1f}bps "
+        f"pred_mean={vr.mean_pred_bps:.1f}bps mae={vr.mae_bps:.1f}bps "
+        f"rv20_mae={vr.mae_rv20_baseline_bps:.1f}bps corr={vr.corr:.3f}"
+    )
+    return 0
+
+
 def _run_tax_report(args: argparse.Namespace) -> int:
     fy = args.fy or indian_financial_year(datetime.now(_IST).date().isoformat())
     ledger = TradeLedger(args.ledger)
@@ -356,6 +399,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_status(args)
         if args.command == "plan-allocation":
             return _run_plan_allocation(args)
+        if args.command == "move-gate":
+            return _run_move_gate(args)
         if args.command == "tax-report":
             return _run_tax_report(args)
         if args.command == "backtest":
