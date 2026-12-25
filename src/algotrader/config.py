@@ -272,15 +272,21 @@ def load_broker_config_from_env(
     file_vars = _parse_env_file(Path(env_file)) if env_file is not None else {}
 
     def _get(name: str, default: str = "") -> str:
-        return os.environ.get(name) or file_vars.get(name, default)
+        if name in os.environ:
+            return os.environ[name]
+        return file_vars.get(name, default)
 
     static_ip = _get("ANGEL_STATIC_IPV4").strip() or None
     use_v6_raw = _get("ANGEL_USE_IPV6_ENDPOINT", "false").strip().lower()
     use_ipv6 = use_v6_raw in ("1", "true", "yes", "on")
-    product_raw = _get("ANGEL_PRODUCT_TYPE", "INTRADAY").strip().upper()
-    product_type: Literal["INTRADAY", "CARRYFORWARD"] = (
-        "CARRYFORWARD" if product_raw == "CARRYFORWARD" else "INTRADAY"
-    )
+    product_raw = _get("ANGEL_PRODUCT_TYPE", "INTRADAY").strip().upper() or "INTRADAY"
+    product_type: Literal["INTRADAY", "CARRYFORWARD"]
+    if product_raw == "INTRADAY":
+        product_type = "INTRADAY"
+    elif product_raw == "CARRYFORWARD":
+        product_type = "CARRYFORWARD"
+    else:
+        raise ValueError(f"product_type must be 'INTRADAY' or 'CARRYFORWARD', got {product_raw!r}")
     cfg = BrokerConfig(
         api_key=_get("ANGEL_API_KEY"),
         client_code=_get("ANGEL_CLIENT_CODE"),

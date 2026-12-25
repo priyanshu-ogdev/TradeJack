@@ -12,9 +12,15 @@ from algotrader.ledger import LedgerMode, TradeLedger
 from algotrader.models import (
     EntryQuotes,
     ExitReason,
+    IntentType,
     LegPosition,
     LegStatus,
+    OptionType,
+    OrderIntent,
+    OrderType,
     OrderUpdate,
+    OrderVariety,
+    Side,
     StranglePhase,
     StrangleState,
     Tick,
@@ -89,6 +95,8 @@ class TradingSessionRunner:
             )
         if reconciled is not loaded:
             self._save_state(reconciled)
+        if self._ledger is not None:
+            self._ledger.record_strangle_state(reconciled, self._costs, mode=self._ledger_mode)
         return reconciled
 
     def _is_trade_date_expiry(self) -> bool:
@@ -125,12 +133,83 @@ class TradingSessionRunner:
             tracked.extend(
                 oid for oid in (leg.entry_order_id, leg.sl_order_id, leg.exit_order_id) if oid
             )
-        if not tracked:
-            return
         prev_state = self._state
-        for upd in self._broker.poll_order_updates(tracked):
-            self._apply_order_update(upd)
+        if tracked:
+            for upd in self._broker.poll_order_updates(tracked):
+                self._apply_order_update(upd)
+        self._repair_missing_exchange_sls()
         self._persist_structural_change(prev_state)
+
+    def _repair_missing_exchange_sls(self) -> None:
+        now_ns = time.monotonic_ns()
+        for leg_side, leg in (
+            (OptionType.CE, self._state.ce_leg),
+            (OptionType.PE, self._state.pe_leg),
+        ):
+            if (
+                leg is None
+                or leg.status is not LegStatus.OPEN
+                or leg.sl_order_id is not None
+                or leg.sl_trigger_paise <= 0
+                or leg.qty <= 0
+            ):
+                continue
+            quote = self._quotes.get(leg.contract.token)
+            if quote is not None and 0 < quote.ltp_paise <= leg.sl_trigger_paise:
+                logger.error(
+                    "Missing SL on %s and LTP %d <= trigger %d; exiting at market",
+                    leg.contract.symbol,
+                    quote.ltp_paise,
+                    leg.sl_trigger_paise,
+                )
+                intent = OrderIntent(
+                    intent_type=IntentType.EXIT_MARKET,
+                    leg_side=leg_side,
+                    contract=leg.contract,
+                    transaction_type=Side.SELL,
+                    variety=OrderVariety.NORMAL,
+                    order_type=OrderType.MARKET,
+                    qty=leg.qty,
+                    reason=ExitReason.SL_REJECTED_EXIT,
+                )
+            else:
+                logger.error("Repairing missing exchange SL for open leg %s", leg.contract.symbol)
+                intent = OrderIntent(
+                    intent_type=IntentType.PLACE_SL,
+                    leg_side=leg_side,
+                    contract=leg.contract,
+                    transaction_type=Side.SELL,
+                    variety=OrderVariety.STOPLOSS,
+                    order_type=OrderType.STOPLOSS_LIMIT,
+                    qty=leg.qty,
+                    price_paise=leg.sl_limit_paise,
+                    trigger_paise=leg.sl_trigger_paise,
+                    reason="REPAIR_MISSING_SL",
+                )
+            try:
+                self._state = dispatch_intents(
+                    self._engine, self._broker, self._state, (intent,), now_ns, self._save_state
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.error("Failed missing-SL repair for %s: %s", leg.contract.symbol, exc)
+
+    def _dispatch_with_sl_rollback(
+        self,
+        prev_state: StrangleState,
+        intents: tuple[OrderIntent, ...],
+        ts_ns: int,
+    ) -> None:
+        only_modify_sl = all(i.intent_type is IntentType.MODIFY_SL for i in intents)
+        try:
+            self._state = dispatch_intents(
+                self._engine, self._broker, self._state, intents, ts_ns, self._save_state
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            if only_modify_sl:
+                logger.warning("MODIFY_SL failed (%s); keeping prior exchange SL state", exc)
+                self._state = prev_state
+                return
+            raise
 
     def drain_queue(self, now_ist_sec: int | None = None) -> None:
         prev_state = self._state
@@ -237,9 +316,7 @@ class TradingSessionRunner:
                 self._apply_order_update(upd)
             self._state, intents = self._engine.on_option_tick(self._state, tick)
             if intents:
-                self._state = dispatch_intents(
-                    self._engine, self._broker, self._state, intents, tick.ts_ns, self._save_state
-                )
+                self._dispatch_with_sl_rollback(prev_state, intents, tick.ts_ns)
 
         self._check_mtm_daily_loss(tick.ts_ns)
         self._persist_structural_change(prev_state)
@@ -254,7 +331,11 @@ class TradingSessionRunner:
             expiry = self._master.select_expiry(
                 self._trade_date, self._cfg.min_dte, self._cfg.max_dte
             )
-            ltp_map = {tok: q.ltp_paise for tok, q in self._quotes.items()}
+            ltp_map = {
+                tok: q.ltp_paise
+                for tok, q in self._quotes.items()
+                if not self._is_quote_stale(tick.ts_ns, q.ts_ns)
+            }
             ce, pe = self._master.select_balanced_strangle_contracts(
                 expiry=expiry,
                 spot_paise=tick.ltp_paise,
@@ -300,26 +381,33 @@ class TradingSessionRunner:
         )
 
     def _apply_order_update(self, update: OrderUpdate) -> None:
+        prev_state = self._state
         self._state, followups = self._engine.on_order_update(self._state, update)
         if followups:
-            self._state = dispatch_intents(
-                self._engine, self._broker, self._state, followups, update.ts_ns, self._save_state
-            )
+            self._dispatch_with_sl_rollback(prev_state, followups, update.ts_ns)
 
     def _persist_structural_change(self, prev_state: StrangleState) -> None:
         if self._state is prev_state:
             return
+        stag_crossed = (
+            prev_state.max_spot_move_bps < self._cfg.stagnation_min_spot_move_bps
+            and self._state.max_spot_move_bps >= self._cfg.stagnation_min_spot_move_bps
+        )
         structural = (
             self._state.phase is not prev_state.phase
             or self._state.trades_today != prev_state.trades_today
             or self._state.realized_pnl_paise != prev_state.realized_pnl_paise
+            or stag_crossed
             or _leg_sig(self._state.ce_leg) != _leg_sig(prev_state.ce_leg)
             or _leg_sig(self._state.pe_leg) != _leg_sig(prev_state.pe_leg)
         )
         if structural:
             if self._store is not None:
                 self._store.save(self._state)
-            if self._ledger is not None:
+            has_closed_leg = (
+                self._state.ce_leg is not None and self._state.ce_leg.status is LegStatus.CLOSED
+            ) or (self._state.pe_leg is not None and self._state.pe_leg.status is LegStatus.CLOSED)
+            if self._ledger is not None and has_closed_leg:
                 self._ledger.record_strangle_state(self._state, self._costs, mode=self._ledger_mode)
 
 

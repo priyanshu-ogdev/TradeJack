@@ -135,6 +135,11 @@ class SensexScripMaster:
         if lot_size <= 0 or strike_paise <= 0:
             return None
 
+        freeze_raw = row.get("freeze_qty")
+        freeze_qty = round(float(str(freeze_raw))) if freeze_raw not in (None, "") else 1000
+        if freeze_qty <= 0:
+            freeze_qty = 1000
+
         return OptionContract(
             symbol=symbol,
             token=str(token_raw),
@@ -144,6 +149,7 @@ class SensexScripMaster:
             lot_size=lot_size,
             tick_size_paise=_parse_tick_size_paise(row.get("tick_size")),
             exchange="BFO",
+            freeze_qty=freeze_qty,
         )
 
     def select_expiry(self, today: date, min_dte: int = 0, max_dte: int = 7) -> date:

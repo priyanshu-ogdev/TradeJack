@@ -176,11 +176,12 @@ def _run_paper_live(args: argparse.Namespace) -> int:
     try:
         spot_paise = live_feed.fetch_ltp_paise("BSE", "SENSEX", _SENSEX_BSE_CM_TOKEN)
         bfo_tokens = master.tokens_near_spot(exp, spot_paise, band_paise=250_000)
-        if not bfo_tokens:
-            ce, pe = master.select_strangle_contracts(
-                exp, spot_paise, args.offset_mode, args.offset_value
-            )
-            bfo_tokens = [ce.token, pe.token]
+        ce, pe = master.select_strangle_contracts(
+            exp, spot_paise, args.offset_mode, args.offset_value
+        )
+        for tok in (ce.token, pe.token):
+            if tok not in bfo_tokens:
+                bfo_tokens.append(tok)
         live_feed.start_websocket(bfo_tokens, runner.tick_queue, _now_ist_sec, _SENSEX_BSE_CM_TOKEN)
         deadline = time.monotonic() + args.duration_sec if args.duration_sec > 0 else None
         while deadline is None or time.monotonic() < deadline:

@@ -375,8 +375,28 @@ class PaperBroker:
             return []
         if intent.intent_type is IntentType.CANCEL_ORDER and intent.order_id:
             self._open_stops.pop(intent.order_id, None)
-            self._open_limits.pop(intent.order_id, None)
+            cancelled_lim = self._open_limits.pop(intent.order_id, None)
             self._last_order_id = intent.order_id
+            if cancelled_lim is not None:
+                self._order_book.append(
+                    OrderBookRow(
+                        orderid=intent.order_id,
+                        status="cancelled",
+                        filledshares="0",
+                        averageprice="0.00",
+                    )
+                )
+                return [
+                    OrderUpdate(
+                        order_id=intent.order_id,
+                        token=cancelled_lim.intent.contract.token,
+                        status=OrderStatus.CANCELLED,
+                        filled_qty=0,
+                        avg_price_paise=0,
+                        ts_ns=ts_ns,
+                        variety=cancelled_lim.intent.variety,
+                    )
+                ]
         return []
 
     def _submit_immediate(self, intent: OrderIntent, ts_ns: int) -> list[OrderUpdate]:
@@ -590,7 +610,7 @@ class SmartAPIBroker:
             if self._ws_client is not None:
                 try:
                     self._ws_client.close_connection()
-                except (OSError, RuntimeError, ValueError) as exc:
+                except Exception as exc:  # noqa: BLE001 — websocket-client raises custom bases
                     logger.warning("Error closing SmartWebSocketV2: %s", exc)
                 self._ws_client = None
             if self._ws_thread is not None and self._ws_thread.is_alive():
@@ -599,7 +619,7 @@ class SmartAPIBroker:
             if self._client is not None and self._cfg.client_code:
                 try:
                     self._client.terminateSession(self._cfg.client_code)
-                except (OSError, RuntimeError, ValueError) as exc:
+                except Exception as exc:  # noqa: BLE001 — SmartAPIException subclasses Exception
                     logger.warning("Error terminating SmartAPI session: %s", exc)
         finally:
             self._jwt_token = ""
@@ -718,6 +738,8 @@ class SmartAPIBroker:
         row: Mapping[str, object],
         oid: str,
         ts_ns: int,
+        *,
+        force_terminal: bool = False,
     ) -> OrderUpdate | None:
         status = _map_order_status(str(row.get("status") or ""))
         filled_raw = row.get("filledshares")
@@ -725,11 +747,11 @@ class SmartAPIBroker:
         filled_qty = round(filled_float) if math.isfinite(filled_float) else 0
         if filled_qty < 0:
             filled_qty = 0
-        prev = self._emitted_order_states.get(oid)
-        if prev == (status, filled_qty):
-            return None
         is_terminal = status in (OrderStatus.COMPLETE, OrderStatus.REJECTED, OrderStatus.CANCELLED)
         if not is_terminal:
+            return None
+        prev = self._emitted_order_states.get(oid)
+        if not force_terminal and prev == (status, filled_qty):
             return None
         self._emitted_order_states[oid] = (status, filled_qty)
         avg_raw = row.get("averageprice")
@@ -762,10 +784,11 @@ class SmartAPIBroker:
             IntentType.CANCEL_ORDER,
             IntentType.EXIT_MARKET,
             IntentType.EMERGENCY_UNWIND,
+            IntentType.PLACE_SL,
         )
         if not is_emergency:
             self._ensure_static_ip()
-        wait_sec = 0.5 if (is_emergency or intent.intent_type is IntentType.PLACE_SL) else 0.0
+        wait_sec = 0.5 if is_emergency else 0.0
         self._limiter.acquire_or_raise(max_wait_sec=wait_sec)
 
         if intent.intent_type is IntentType.CANCEL_ORDER:
@@ -787,18 +810,19 @@ class SmartAPIBroker:
                 resp.get("message", "unknown"),
             )
         self._last_order_id = intent.order_id
-        # Verify against orderBook with bounded retries before allowing an EXIT_MARKET.
+        # Single orderBook() fetch per attempt; return terminal state immediately if present.
         for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
-            updates = self.poll_order_updates([intent.order_id])
-            if updates:
-                return updates
             rows = self.fetch_order_book()
             matching = [r for r in rows if str(r.get("orderid") or "") == intent.order_id]
-            if not matching:
-                return []
-            status = _map_order_status(str(matching[0].get("status") or ""))
-            if status in (OrderStatus.COMPLETE, OrderStatus.CANCELLED, OrderStatus.REJECTED):
-                return []
+            if matching:
+                upd = self._row_to_order_update(
+                    matching[0],
+                    intent.order_id,
+                    time.monotonic_ns(),
+                    force_terminal=True,
+                )
+                if upd is not None:
+                    return [upd]
             if attempt + 1 < _CANCEL_VERIFY_ATTEMPTS:
                 time.sleep(_CANCEL_VERIFY_SLEEP_SEC)
         raise RuntimeError(
@@ -812,6 +836,11 @@ class SmartAPIBroker:
         if intent.qty <= 0 or intent.qty % intent.contract.lot_size != 0:
             raise ValueError(
                 f"Invalid order qty {intent.qty} for lot_size {intent.contract.lot_size}"
+            )
+        if intent.contract.freeze_qty > 0 and intent.qty > intent.contract.freeze_qty:
+            raise ValueError(
+                f"Order qty {intent.qty} exceeds BFO freeze_qty {intent.contract.freeze_qty}; "
+                "slice order before submitting"
             )
         tick = intent.contract.tick_size_paise
         if intent.order_type is OrderType.LIMIT:
@@ -925,11 +954,18 @@ class SmartAPIBroker:
         def _bridge_close(ws: object, code: object = None, msg: object = None) -> None:
             sws.on_close(ws, code, msg)
 
+        def _bridge_error(ws: object, error: object = None) -> None:
+            sws.on_error(ws, error)
+            try:
+                sws.close_connection()
+            except Exception as exc:  # noqa: BLE001 — close during error must not mask error
+                logger.warning("Error closing WS inside error handler: %s", exc)
+
         wsapp = ws_mod.WebSocketApp(
             root_uri,
             header=headers,
             on_open=getattr(sws, "_on_open", None),
-            on_error=getattr(sws, "_on_error", None),
+            on_error=_bridge_error,
             on_close=_bridge_close,
             on_data=getattr(sws, "_on_data", None),
             on_ping=getattr(sws, "_on_ping", None),
@@ -937,7 +973,7 @@ class SmartAPIBroker:
         )
         sws.wsapp = wsapp
         wsapp.run_forever(
-            sslopt={"cert_reqs": ssl.CERT_REQUIRED, "ssl_context": ssl_ctx},
+            sslopt={"cert_reqs": ssl.CERT_REQUIRED, "context": ssl_ctx},
             ping_interval=hb_interval,
         )
 
@@ -972,6 +1008,8 @@ class SmartAPIBroker:
                 self._feed_token,
                 max_retry_attempt=0,
             )
+            # SmartWebSocketV2.__init__ re-attaches logzero INFO logfile; disable again.
+            _harden_logzero()
             # Prevent class-level dict bleed across reconnects in smartapi-python 1.5.5.
             sws.input_request_dict = {}
             self._ws_client = sws
@@ -1036,6 +1074,29 @@ def _apply_immediate_update(
     return state
 
 
+def _live_leg_for_exit(state: StrangleState, intent: OrderIntent) -> OrderIntent | None:
+    leg = state.ce_leg if intent.leg_side is OptionType.CE else state.pe_leg
+    if leg is None or leg.status is LegStatus.CLOSED or leg.qty <= 0:
+        return None
+    if leg.exit_order_id is not None:
+        return None
+    if leg.qty < intent.qty:
+        return OrderIntent(
+            intent_type=intent.intent_type,
+            leg_side=intent.leg_side,
+            contract=intent.contract,
+            transaction_type=intent.transaction_type,
+            variety=intent.variety,
+            order_type=intent.order_type,
+            qty=leg.qty,
+            price_paise=intent.price_paise,
+            trigger_paise=intent.trigger_paise,
+            order_id=intent.order_id,
+            reason=intent.reason,
+        )
+    return intent
+
+
 def dispatch_intents(
     engine: StrangleEngine,
     broker: BrokerAdapter,
@@ -1044,22 +1105,26 @@ def dispatch_intents(
     ts_ns: int = 0,
     on_state_step: Callable[[StrangleState], None] | None = None,
 ) -> StrangleState:
-    """Execute intents via broker, preventing naked double-exits if SL filled before cancel."""
+    """Execute intents via broker, preventing naked double-exits and stale partial qtys."""
     deferred: list[OrderUpdate] = []
-    for intent in intents:
-        if intent.intent_type in (
-            IntentType.EXIT_MARKET,
-            IntentType.EMERGENCY_UNWIND,
-        ) and _is_leg_already_closed(state, intent.leg_side):
-            continue
+    for raw_intent in intents:
+        exec_intent = raw_intent
+        if raw_intent.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND):
+            adjusted = _live_leg_for_exit(state, raw_intent)
+            if adjusted is None:
+                continue
+            exec_intent = adjusted
 
-        upds = broker.submit_intent(intent, ts_ns)
-        state = _attach_submitted_id(engine, state, intent, broker.last_order_id)
+        upds = broker.submit_intent(exec_intent, ts_ns)
+        state = _attach_submitted_id(engine, state, exec_intent, broker.last_order_id)
         if on_state_step is not None:
             on_state_step(state)
 
         for upd in upds:
-            if upd.status is OrderStatus.COMPLETE and intent.intent_type is IntentType.CANCEL_ORDER:
+            is_immediate = exec_intent.intent_type is IntentType.CANCEL_ORDER and (
+                upd.status is OrderStatus.COMPLETE or upd.filled_qty > 0
+            )
+            if is_immediate:
                 state = _apply_immediate_update(engine, broker, state, upd, ts_ns, on_state_step)
             else:
                 deferred.append(upd)

@@ -47,8 +47,8 @@ TradeJack subscribes in **`mode=3` (`SNAP_QUOTE`, 379-byte little-endian binary 
 - **Mode 1 (`LTP`):** `subscription_mode`, `exchange_type`, `token`, `sequence_number`, `exchange_timestamp`, `last_traded_price` (**integer paise**).
 - **Mode 2 (`QUOTE`) adds:** `last_traded_quantity`, `average_traded_price`, `volume_trade_for_the_day`, `total_buy_quantity`, `total_sell_quantity`, `open_price_of_the_day`, `high_price_of_the_day`, `low_price_of_the_day`, `closed_price`.
 - **Mode 3 (`SNAP_QUOTE`) adds:** `last_traded_timestamp`, `open_interest`, `open_interest_change_percentage` *(treat with caution — can carry raw/placeholder values on some feeds)*, `upper_circuit_limit`, `lower_circuit_limit`, `52_week_high_price`, `52_week_low_price`, `best_5_buy_data[0..4]`, `best_5_sell_data[0..4]` (each `{flag, quantity, price, no of orders}`).
-  - **SDK Quirk (`smartapi-python 1.5.5`, line 375–376):** The SDK intentionally swaps `best_5_buy_data` and `best_5_sell_data` after checking `flag == 0`. Verify best bid `<` best ask once market opens.
-- **Mode 4 (`DEPTH`):** 20-level `depth_20_buy_data` / `depth_20_sell_data` (`quantity`, `price`, `num_of_orders`).
+  - **SDK Quirk (`smartapi-python 1.5.5`, lines 379–380):** The SDK intentionally swaps `best_5_buy_data` and `best_5_sell_data` after checking `flag == 0`. Verify best bid `<` best ask once market opens.
+- **Mode 4 (`DEPTH`):** 20-level `depth_20_buy_data` / `depth_20_sell_data` — **NSE_CM (`exchangeType=1`) only** in `smartapi-python 1.5.5` (raises `ValueError` for `BSE_FO` `exchangeType=4`).
 - **TradeJack hot-path (`parse_ws_quote`):** Currently extracts `token`, `ltp_paise`, `bid_paise` (`best_5_buy_data[0]`), `ask_paise` (`best_5_sell_data[0]`), `ts_ns`, `ist_sec_of_day`. Extend `Tick` or a separate analytics record if you want live OI, VWAP, volume, and full 5-level depth logging.
 
 ### C. Historical Candles & Analytics Endpoints (Live Tested)
@@ -133,4 +133,5 @@ Run `.\scripts\preflight.ps1` before `09:15 IST`, then validate live market-hour
 2. Verify `best_5_buy_data[0]["price"] < best_5_sell_data[0]["price"]` on live `SmartWebSocketV2` ticks (confirms SDK depth orientation).
 3. Monitor `SENSEX` spot (`99919000`), selected CE/PE LTP, bid-ask spread (`<= max_bid_ask_spread_bps`), volume, and OI.
 4. Watch orders & exchange-side `STOPLOSS_LIMIT` triggers in the **Angel One mobile app** (**Orders** / **Positions**).
-5. After your first real trade, compare **actual contract note** charges (especially BSE txn fee `325` vs `355` ppm and rupee rounding on STT/stamp duty) against `data/tradejack_ledger.jsonl`.
+5. After your first real trade, compare **actual contract note** charges (especially BSE txn fee `325` vs `355` ppm, rupee rounding on STT/stamp duty, and multi-order partial-exit brokerage if one leg fills across separate `SL` + `EXIT` orders) against `data/tradejack_ledger.jsonl`.
+6. **Scope boundary (Options vs. Cash Equity Stocks):** TradeJack is deliberately locked to **`BFO` Sensex `OPTIDX`**. Accidental `NSE`/`BSE` stock orders are rejected pre-flight (`exchange != "BFO"`), because cash equity uses different `lot_size` (`1`), `producttype` (`DELIVERY`/`INTRADAY`), brokerage (`₹0` delivery), STT (`0.1%` buy+sell delivery / `0.025%` sell intraday), and stamp duty (`0.015%` delivery).

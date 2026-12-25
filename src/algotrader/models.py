@@ -90,6 +90,7 @@ class OptionContract:
     lot_size: int
     tick_size_paise: int = 5
     exchange: str = "BFO"
+    freeze_qty: int = 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +129,9 @@ class LegPosition:
     exit_reason: ExitReason | None = None
     trail_active: bool = False
     exit_retries: int = 0
+    closed_exit_qty: int = 0
+    closed_exit_value_paise: int = 0
+    exit_order_is_limit: bool = False
 
 
 @dataclass(frozen=True, slots=True)

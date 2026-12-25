@@ -238,8 +238,33 @@ class StrangleEngine:
     ) -> tuple[LegPosition | None, tuple[OrderIntent, ...]]:
         if leg is None or leg.status is LegStatus.CLOSED:
             return leg, ()
+        urgent = reason in (
+            ExitReason.KILL_SWITCH,
+            ExitReason.TIME_SQUAREOFF,
+            ExitReason.STAGNATION_EXIT,
+        )
         if leg.status is LegStatus.EXIT_PENDING:
             if leg.exit_order_id is not None:
+                # Escalate a resting LIMIT exit once when an urgent exit fires.
+                if urgent and leg.exit_order_is_limit and leg.exit_reason is not reason:
+                    cancel_exit = OrderIntent(
+                        intent_type=IntentType.CANCEL_ORDER,
+                        leg_side=leg.contract.option_type,
+                        contract=leg.contract,
+                        transaction_type=Side.SELL,
+                        variety=OrderVariety.NORMAL,
+                        order_type=OrderType.LIMIT,
+                        qty=leg.qty,
+                        order_id=leg.exit_order_id,
+                        reason=reason,
+                    )
+                    unwound, exit_intents = self._close_leg_market(
+                        replace(leg, exit_order_id=None, exit_order_is_limit=False),
+                        reason,
+                        force_market=True,
+                        emergency=reason is ExitReason.KILL_SWITCH,
+                    )
+                    return unwound, (cancel_exit, *exit_intents)
                 return leg, ()
             return self._close_leg_market(
                 leg,
@@ -249,7 +274,7 @@ class StrangleEngine:
             )
         if leg.status is LegStatus.ENTRY_PENDING:
             if leg.entry_order_id is not None:
-                if leg.exit_reason is not None and reason is not ExitReason.KILL_SWITCH:
+                if leg.exit_reason is reason:
                     return leg, ()
                 cancel_intent = OrderIntent(
                     intent_type=IntentType.CANCEL_ORDER,
@@ -327,6 +352,7 @@ class StrangleEngine:
         if (
             self._stagnation_ns > 0
             and phase is StranglePhase.ACTIVE_BOTH
+            and tick.ts_ns >= cur_state.entry_ts_ns
             and (tick.ts_ns - cur_state.entry_ts_ns) >= self._stagnation_ns
             and cur_state.max_spot_move_bps < self._cfg.stagnation_min_spot_move_bps
         ):
@@ -386,7 +412,7 @@ class StrangleEngine:
             return self._close_leg_market(leg, ExitReason.TARGET_PROFIT)
 
         if leg.sl_limit_paise > 0 and ltp_paise <= leg.sl_limit_paise:
-            if leg.sl_breached_ts_ns < 0:
+            if leg.sl_breached_ts_ns < 0 or ts_ns < leg.sl_breached_ts_ns:
                 return replace(leg, sl_breached_ts_ns=ts_ns), ()
             if ts_ns - leg.sl_breached_ts_ns >= self._sl_grace_ns:
                 return self._close_leg_market(leg, ExitReason.GAP_ESCALATION)
@@ -492,7 +518,12 @@ class StrangleEngine:
                 reason=reason,
             )
         )
-        updated = replace(leg, status=LegStatus.EXIT_PENDING, exit_reason=reason)
+        updated = replace(
+            leg,
+            status=LegStatus.EXIT_PENDING,
+            exit_reason=reason,
+            exit_order_is_limit=order_type is OrderType.LIMIT,
+        )
         return updated, tuple(intents)
 
     def _build_exit_order_pricing(
@@ -704,25 +735,37 @@ class StrangleEngine:
             charges_paise=state.charges_paise + sell_charges,
         )
         remaining = leg.qty - partial_qty
+        cum_qty = leg.closed_exit_qty + partial_qty
+        cum_val = leg.closed_exit_value_paise + partial_qty * exit_px
         if remaining <= 0:
             reason = leg.exit_reason or (
                 ExitReason.TRAILING_SL if leg.trail_active else ExitReason.STOP_LOSS
             )
+            avg_exit_px = cum_val // cum_qty if cum_qty > 0 else exit_px
             closed_leg = replace(
                 leg,
-                qty=0,
+                qty=cum_qty,
                 status=LegStatus.CLOSED,
                 exit_order_id=update.order_id,
-                exit_price_paise=exit_px,
+                exit_price_paise=avg_exit_px,
                 exit_reason=reason,
                 sl_order_id=None,
+                closed_exit_qty=cum_qty,
+                closed_exit_value_paise=cum_val,
+                exit_order_is_limit=False,
             )
             next_state = self._with_leg(next_state, leg_side, closed_leg)
             return replace(
                 next_state,
                 phase=_compute_phase(next_state.phase, next_state.ce_leg, next_state.pe_leg),
             ), closed_leg
-        return next_state, replace(leg, qty=remaining, exit_price_paise=exit_px)
+        return next_state, replace(
+            leg,
+            qty=remaining,
+            exit_price_paise=exit_px,
+            closed_exit_qty=cum_qty,
+            closed_exit_value_paise=cum_val,
+        )
 
     def _on_exit_order_failed(
         self,
@@ -738,10 +781,16 @@ class StrangleEngine:
 
         if update.order_id == leg.sl_order_id:
             cleared = replace(leg, sl_order_id=None)
-            if leg.status is LegStatus.OPEN:
-                unwound, intents = self._close_leg_market(
-                    cleared, ExitReason.SL_REJECTED_EXIT, force_market=True
+            need_exit = leg.status is LegStatus.OPEN or (
+                leg.status is LegStatus.EXIT_PENDING and leg.exit_order_id is None
+            )
+            if need_exit:
+                exit_reason = (
+                    leg.exit_reason
+                    if leg.status is LegStatus.EXIT_PENDING and leg.exit_reason is not None
+                    else ExitReason.SL_REJECTED_EXIT
                 )
+                unwound, intents = self._close_leg_market(cleared, exit_reason, force_market=True)
                 next_state = self._with_leg(state, leg_side, unwound)
                 return replace(
                     next_state,
@@ -784,14 +833,21 @@ class StrangleEngine:
         reason = leg.exit_reason or (
             ExitReason.TRAILING_SL if leg.trail_active else ExitReason.STOP_LOSS
         )
+        cum_qty = leg.closed_exit_qty + fill_qty
+        cum_val = leg.closed_exit_value_paise + fill_qty * exit_px
+        avg_exit_px = cum_val // cum_qty if cum_qty > 0 else exit_px
 
         closed_leg = replace(
             leg,
+            qty=cum_qty,
             status=LegStatus.CLOSED,
             exit_order_id=update.order_id,
-            exit_price_paise=exit_px,
+            exit_price_paise=avg_exit_px,
             exit_reason=reason,
             sl_order_id=None,
+            closed_exit_qty=cum_qty,
+            closed_exit_value_paise=cum_val,
+            exit_order_is_limit=False,
         )
         next_state = self._with_leg(
             replace(
