@@ -73,6 +73,7 @@ class ExitReason(StrEnum):
 
 class IntentType(StrEnum):
     PLACE_ENTRY = "PLACE_ENTRY"
+    MODIFY_ENTRY = "MODIFY_ENTRY"
     PLACE_SL = "PLACE_SL"
     MODIFY_SL = "MODIFY_SL"
     CANCEL_ORDER = "CANCEL_ORDER"

@@ -329,6 +329,94 @@ class SensexScripMaster:
                 candidates.append((abs(delta), contract))
         return candidates
 
+    def _quoted_otm_candidates(
+        self,
+        expiry: date,
+        spot_paise: int,
+        opt_type: OptionType,
+        ltp_by_token: Mapping[str, int],
+    ) -> list[tuple[int, OptionContract, int]]:
+        chain = self._contracts_by_expiry[expiry]
+        strikes = (
+            self._ce_strikes_by_expiry.get(expiry, [])
+            if opt_type is OptionType.CE
+            else self._pe_strikes_by_expiry.get(expiry, [])
+        )
+        out: list[tuple[int, OptionContract, int]] = []
+        for strike in strikes:
+            dist = (strike - spot_paise) if opt_type is OptionType.CE else (spot_paise - strike)
+            if dist <= 0:
+                continue
+            contract = chain[(strike, opt_type)]
+            ltp = ltp_by_token.get(contract.token, 0)
+            if ltp > 0:
+                out.append((dist, contract, ltp))
+        return out
+
+    @staticmethod
+    def _band_penalty(px: int, target_min_paise: int, target_max_paise: int) -> int:
+        if target_min_paise <= px <= target_max_paise:
+            return 0
+        return (target_min_paise - px) if px < target_min_paise else (px - target_max_paise)
+
+    def _pick_best_symmetric_pair(
+        self,
+        ce_cands: list[tuple[int, OptionContract, int]],
+        pe_cands: list[tuple[int, OptionContract, int]],
+        target_min_paise: int,
+        target_max_paise: int,
+        max_distance_skew_paise: int,
+    ) -> tuple[OptionContract, OptionContract] | None:
+        mid_target = (target_min_paise + target_max_paise) // 2
+        best_pair: tuple[OptionContract, OptionContract] | None = None
+        best_score: tuple[int, int, int, int] | None = None
+        for d_ce, ce, ce_px in ce_cands:
+            for d_pe, pe, pe_px in pe_cands:
+                dist_skew = abs(d_ce - d_pe)
+                if dist_skew > max_distance_skew_paise:
+                    continue
+                score = (
+                    self._band_penalty(ce_px, target_min_paise, target_max_paise)
+                    + self._band_penalty(pe_px, target_min_paise, target_max_paise),
+                    dist_skew,
+                    abs(ce_px - pe_px),
+                    abs(ce_px - mid_target) + abs(pe_px - mid_target),
+                )
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_pair = (ce, pe)
+        return best_pair
+
+    def select_symmetric_target_premium_contracts(
+        self,
+        expiry: date,
+        spot_paise: int,
+        target_min_paise: int,
+        target_max_paise: int,
+        ltp_by_token: Mapping[str, int],
+        *,
+        max_distance_skew_paise: int = 30_000,
+    ) -> tuple[OptionContract, OptionContract]:
+        """Select OTM CE & PE at almost equal distance from spot in [min, max] premium band."""
+        if expiry not in self._contracts_by_expiry:
+            raise LookupError(f"Expiry {expiry.isoformat()} not found in Sensex ScripMaster")
+        if spot_paise <= 0 or target_min_paise <= 0 or target_max_paise < target_min_paise:
+            raise ValueError("Invalid spot_paise or target premium bounds")
+
+        ce_cands = self._quoted_otm_candidates(expiry, spot_paise, OptionType.CE, ltp_by_token)
+        pe_cands = self._quoted_otm_candidates(expiry, spot_paise, OptionType.PE, ltp_by_token)
+        if not ce_cands or not pe_cands:
+            raise LookupError("Insufficient live CE/PE option quotes for target-premium selection")
+
+        best_pair = self._pick_best_symmetric_pair(
+            ce_cands, pe_cands, target_min_paise, target_max_paise, max_distance_skew_paise
+        )
+        if best_pair is None:
+            raise LookupError(
+                f"No OTM CE/PE pair within distance skew {max_distance_skew_paise} paise"
+            )
+        return best_pair
+
     def tokens_near_spot(
         self,
         expiry: date,

@@ -18,6 +18,7 @@ from algotrader.config import (
     load_static_ips_from_env,
 )
 from algotrader.ledger import TradeLedger, indian_financial_year
+from algotrader.models import OptionContract, OptionType
 from algotrader.risk_guard import (
     TokenBucketRateLimiter,
     fetch_public_ipv4,
@@ -25,6 +26,7 @@ from algotrader.risk_guard import (
 )
 from algotrader.runner import SessionConfig, TradingSessionRunner
 from algotrader.scrip_master import SensexScripMaster
+from algotrader.sizing import allocate_strangle_lots
 from algotrader.state_store import JsonStateStore
 
 _IST = timezone(timedelta(hours=5, minutes=30))
@@ -75,7 +77,28 @@ def build_parser() -> argparse.ArgumentParser:
         default="data/paper_state.json",
         help="Isolated state file for paper mode (keeps live state clean)",
     )
+    pl.add_argument(
+        "--ws-band-pts",
+        type=int,
+        default=3000,
+        help="WebSocket strike band around spot in index points (default 3000)",
+    )
     pl.add_argument("--duration-sec", type=int, default=0, help="0 runs until Ctrl+C")
+
+    pa = sub.add_parser(
+        "plan-allocation",
+        help="Calculate 50/50 CE/PE lots, BFO freeze_qty slices, fees & buffer",
+    )
+    pa.add_argument("--capital-inr", type=float, required=True, help="Total capital in INR")
+    pa.add_argument("--ce-price", type=float, required=True, help="CE max/entry price in INR")
+    pa.add_argument("--pe-price", type=float, required=True, help="PE max/entry price in INR")
+    pa.add_argument("--lot-size", type=int, default=20, help="20 (Dec 2026) or 25 (Jan 2027+)")
+    pa.add_argument("--freeze-qty", type=int, default=1000, help="BFO freeze qty per order")
+    pa.add_argument("--target-lots", type=int, default=None, help="Optional max desired lots/leg")
+    pa.add_argument(
+        "--buffer-bps", type=int, default=200, help="Safety buffer in bps (default 200)"
+    )
+    pa.add_argument("--equal-lots", action="store_true", help="Force equal CE & PE lot count")
     return parser
 
 
@@ -175,7 +198,8 @@ def _run_paper_live(args: argparse.Namespace) -> int:
     live_feed.connect()
     try:
         spot_paise = live_feed.fetch_ltp_paise("BSE", "SENSEX", _SENSEX_BSE_CM_TOKEN)
-        bfo_tokens = master.tokens_near_spot(exp, spot_paise, band_paise=250_000)
+        band_paise = max(50_000, args.ws_band_pts * 100)
+        bfo_tokens = master.tokens_near_spot(exp, spot_paise, band_paise=band_paise)
         ce, pe = master.select_strangle_contracts(
             exp, spot_paise, args.offset_mode, args.offset_value
         )
@@ -255,6 +279,58 @@ def _run_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_plan_allocation(args: argparse.Namespace) -> int:
+    ce = OptionContract(
+        symbol="SENSEX_CE",
+        token="CE",  # noqa: S106
+        expiry="2026-12-31",
+        strike_paise=8000000,
+        option_type=OptionType.CE,
+        lot_size=args.lot_size,
+        freeze_qty=args.freeze_qty,
+    )
+    pe = OptionContract(
+        symbol="SENSEX_PE",
+        token="PE",  # noqa: S106
+        expiry="2026-12-31",
+        strike_paise=7900000,
+        option_type=OptionType.PE,
+        lot_size=args.lot_size,
+        freeze_qty=args.freeze_qty,
+    )
+    res = allocate_strangle_lots(
+        round(args.capital_inr * 100),
+        ce,
+        pe,
+        round(args.ce_price * 100),
+        round(args.pe_price * 100),
+        CostConfig(),
+        target_lots=args.target_lots,
+        safety_buffer_bps=args.buffer_bps,
+        require_equal_lots=args.equal_lots,
+    )
+    print(
+        f"can_enter={res.can_enter} reason={res.reason} "
+        f"usable_inr={res.usable_capital_paise / 100:.2f} "
+        f"per_leg_inr={res.per_leg_budget_paise / 100:.2f}"
+    )
+    print(
+        f"ce_lots={res.ce_lots} ce_qty={res.ce_qty} ce_slices={list(res.ce_slices)} "
+        f"ce_prem_inr={res.ce_premium_paise / 100:.2f} "
+        f"ce_buy_chg_inr={res.ce_buy_charges_paise / 100:.2f}"
+    )
+    print(
+        f"pe_lots={res.pe_lots} pe_qty={res.pe_qty} pe_slices={list(res.pe_slices)} "
+        f"pe_prem_inr={res.pe_premium_paise / 100:.2f} "
+        f"pe_buy_chg_inr={res.pe_buy_charges_paise / 100:.2f}"
+    )
+    print(
+        f"total_est_inr={res.total_estimated_cost_paise / 100:.2f} "
+        f"remaining_inr={res.remaining_cash_paise / 100:.2f}"
+    )
+    return 0 if res.can_enter else 2
+
+
 def _run_tax_report(args: argparse.Namespace) -> int:
     fy = args.fy or indian_financial_year(datetime.now(_IST).date().isoformat())
     ledger = TradeLedger(args.ledger)
@@ -278,6 +354,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "status":
             return _run_status(args)
+        if args.command == "plan-allocation":
+            return _run_plan_allocation(args)
         if args.command == "tax-report":
             return _run_tax_report(args)
         if args.command == "backtest":

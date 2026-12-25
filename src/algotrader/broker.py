@@ -39,6 +39,7 @@ from algotrader.risk_guard import (
     verify_static_ip,
     verify_static_ipv6,
 )
+from algotrader.sizing import slice_intent
 from algotrader.state_store import OrderBookRow
 
 if TYPE_CHECKING:
@@ -82,6 +83,18 @@ class AccountFunds:
     net_available_paise: int
     available_cash_paise: int
     utilized_margin_paise: int
+
+
+@dataclass(frozen=True, slots=True)
+class SlicedOrderResult:
+    """Execution summary for a freeze-qty-sliced multi-child order submission."""
+
+    order_ids: tuple[str, ...]
+    updates: tuple[OrderUpdate, ...]
+    requested_qty: int
+    submitted_qty: int
+    failed_qty: int
+    error: str | None = None
 
 
 class _WsClientProtocol(Protocol):
@@ -296,6 +309,7 @@ class PaperBroker:
         self._last_order_id: str | None = None
         self._last_ticks: dict[str, Tick] = {}
         self._open_stops: dict[str, _PaperStopOrder] = {}
+        self._open_buy_stops: dict[str, _PaperStopOrder] = {}
         self._open_limits: dict[str, _PaperLimitOrder] = {}
         self._order_book: list[OrderBookRow] = []
 
@@ -350,12 +364,33 @@ class PaperBroker:
 
     def submit_intent(self, intent: OrderIntent, ts_ns: int) -> list[OrderUpdate]:
         self._last_order_id = None
+        if (
+            intent.intent_type is IntentType.PLACE_ENTRY
+            and intent.order_type is OrderType.STOPLOSS_LIMIT
+            and intent.transaction_type is Side.BUY
+        ):
+            oid = self._next_id("PBSL")
+            self._open_buy_stops[oid] = _PaperStopOrder(
+                order_id=oid,
+                token=intent.contract.token,
+                qty=intent.qty,
+                trigger_paise=intent.trigger_paise,
+                limit_paise=intent.price_paise,
+            )
+            return []
         if intent.intent_type in (
             IntentType.PLACE_ENTRY,
             IntentType.EXIT_MARKET,
             IntentType.EMERGENCY_UNWIND,
         ):
             return self._submit_immediate(intent, ts_ns)
+        if intent.intent_type is IntentType.MODIFY_ENTRY and intent.order_id:
+            existing_buy = self._open_buy_stops.get(intent.order_id)
+            if existing_buy is not None:
+                existing_buy.trigger_paise = intent.trigger_paise
+                existing_buy.limit_paise = intent.price_paise
+            self._last_order_id = intent.order_id
+            return []
         if intent.intent_type is IntentType.PLACE_SL:
             oid = self._next_id("PSL")
             self._open_stops[oid] = _PaperStopOrder(
@@ -375,9 +410,15 @@ class PaperBroker:
             return []
         if intent.intent_type is IntentType.CANCEL_ORDER and intent.order_id:
             self._open_stops.pop(intent.order_id, None)
+            cancelled_buy = self._open_buy_stops.pop(intent.order_id, None)
             cancelled_lim = self._open_limits.pop(intent.order_id, None)
             self._last_order_id = intent.order_id
-            if cancelled_lim is not None:
+            cancelled_tok = (
+                cancelled_buy.token
+                if cancelled_buy is not None
+                else (cancelled_lim.intent.contract.token if cancelled_lim is not None else None)
+            )
+            if cancelled_tok is not None:
                 self._order_book.append(
                     OrderBookRow(
                         orderid=intent.order_id,
@@ -389,12 +430,12 @@ class PaperBroker:
                 return [
                     OrderUpdate(
                         order_id=intent.order_id,
-                        token=cancelled_lim.intent.contract.token,
+                        token=cancelled_tok,
                         status=OrderStatus.CANCELLED,
                         filled_qty=0,
                         avg_price_paise=0,
                         ts_ns=ts_ns,
-                        variety=cancelled_lim.intent.variety,
+                        variety=intent.variety,
                     )
                 ]
         return []
@@ -430,11 +471,38 @@ class PaperBroker:
         if tick.ltp_paise <= 0:
             return []
         self._last_ticks[tick.token] = tick
-        if not self._open_stops and not self._open_limits:
+        if not self._open_stops and not self._open_limits and not self._open_buy_stops:
             return []
         updates = self._match_open_limits(tick)
+        updates.extend(self._match_open_buy_stops(tick))
         updates.extend(self._match_open_stops(tick))
         return updates
+
+    def _match_open_buy_stops(self, tick: Tick) -> list[OrderUpdate]:
+        triggered: list[OrderUpdate] = []
+        to_remove: list[str] = []
+        for oid, stop in self._open_buy_stops.items():
+            if stop.token != tick.token:
+                continue
+            exec_px = tick.ask_paise if tick.ask_paise > 0 else tick.ltp_paise
+            if tick.ltp_paise >= stop.trigger_paise and exec_px <= stop.limit_paise:
+                fill_px = max(exec_px, stop.trigger_paise)
+                to_remove.append(oid)
+                self._record_fill(oid, stop.qty, fill_px)
+                triggered.append(
+                    OrderUpdate(
+                        order_id=oid,
+                        token=stop.token,
+                        status=OrderStatus.COMPLETE,
+                        filled_qty=stop.qty,
+                        avg_price_paise=fill_px,
+                        ts_ns=tick.ts_ns,
+                        variety=OrderVariety.STOPLOSS,
+                    )
+                )
+        for oid in to_remove:
+            self._open_buy_stops.pop(oid, None)
+        return triggered
 
     def _match_open_limits(self, tick: Tick) -> list[OrderUpdate]:
         triggered: list[OrderUpdate] = []
@@ -793,11 +861,71 @@ class SmartAPIBroker:
 
         if intent.intent_type is IntentType.CANCEL_ORDER:
             return self._cancel_and_verify(intent)
-        if intent.intent_type is IntentType.MODIFY_SL:
+        if intent.intent_type in (IntentType.MODIFY_SL, IntentType.MODIFY_ENTRY):
             self._modify_sl(intent)
             return []
         self._place_order(intent)
         return []
+
+    def _execute_child_intent(self, child: OrderIntent) -> tuple[str | None, list[OrderUpdate]]:
+        self._last_order_id = None
+        if child.intent_type is IntentType.CANCEL_ORDER:
+            upds = self._cancel_and_verify(child)
+        elif child.intent_type in (IntentType.MODIFY_SL, IntentType.MODIFY_ENTRY):
+            self._modify_sl(child)
+            upds = []
+        else:
+            self._place_order(child)
+            upds = []
+        return self._last_order_id, upds
+
+    def submit_sliced_intent(
+        self,
+        intent: OrderIntent,
+        ts_ns: int,
+        *,
+        pace_wait_sec: float = 1.5,
+    ) -> SlicedOrderResult:
+        """Submit freeze-qty-sliced child orders while pacing under the <10 OPS cap."""
+        del ts_ns
+        children = slice_intent(intent)
+        order_ids: list[str] = []
+        updates: list[OrderUpdate] = []
+        submitted = 0
+        is_emergency = intent.intent_type in (
+            IntentType.CANCEL_ORDER,
+            IntentType.EXIT_MARKET,
+            IntentType.EMERGENCY_UNWIND,
+            IntentType.PLACE_SL,
+        )
+        for child in children:
+            try:
+                if not is_emergency:
+                    self._ensure_static_ip()
+                self._limiter.acquire_or_raise(max_wait_sec=pace_wait_sec)
+                oid, child_upds = self._execute_child_intent(child)
+            except (OSError, RuntimeError, ValueError) as exc:
+                return SlicedOrderResult(
+                    order_ids=tuple(order_ids),
+                    updates=tuple(updates),
+                    requested_qty=intent.qty,
+                    submitted_qty=submitted,
+                    failed_qty=intent.qty - submitted,
+                    error=str(exc),
+                )
+            if oid:
+                order_ids.append(oid)
+            updates.extend(child_upds)
+            submitted += child.qty
+
+        return SlicedOrderResult(
+            order_ids=tuple(order_ids),
+            updates=tuple(updates),
+            requested_qty=intent.qty,
+            submitted_qty=submitted,
+            failed_qty=0,
+            error=None,
+        )
 
     def _cancel_and_verify(self, intent: OrderIntent) -> list[OrderUpdate]:
         if not intent.order_id or self._client is None:

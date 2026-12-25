@@ -135,3 +135,27 @@ Run `.\scripts\preflight.ps1` before `09:15 IST`, then validate live market-hour
 4. Watch orders & exchange-side `STOPLOSS_LIMIT` triggers in the **Angel One mobile app** (**Orders** / **Positions**).
 5. After your first real trade, compare **actual contract note** charges (especially BSE txn fee `325` vs `355` ppm, rupee rounding on STT/stamp duty, and multi-order partial-exit brokerage if one leg fills across separate `SL` + `EXIT` orders) against `data/tradejack_ledger.jsonl`.
 6. **Scope boundary (Options vs. Cash Equity Stocks):** TradeJack is deliberately locked to **`BFO` Sensex `OPTIDX`**. Accidental `NSE`/`BSE` stock orders are rejected pre-flight (`exchange != "BFO"`), because cash equity uses different `lot_size` (`1`), `producttype` (`DELIVERY`/`INTRADAY`), brokerage (`₹0` delivery), STT (`0.1%` buy+sell delivery / `0.025%` sell intraday), and stamp duty (`0.015%` delivery).
+
+---
+
+## 7. Dynamic Dip-Trailing Buy-Stop, 50/50 Capital Allocation & Slicing
+
+Implemented in `src/algotrader/sizing.py` and `src/algotrader/dynamic_entry.py` (CLI preview: `tradejack plan-allocation`).
+
+### A. Dynamic Downward-Ratcheting `BUY STOPLOSS_LIMIT` (`DynamicBuyWatchEngine`)
+- Tracks `lowest_ltp_paise` monotonically downward per leg.
+- Computes `trigger = ceil_tick(lowest * (1 + rebound_bps))` (strictly `> current_ltp` — required by BSE `BFO`) and `limit = ceil_tick(trigger * (1 + buy_limit_buffer_bps))` (`limit >= trigger`).
+- If `max_entry_price_paise` ceiling is set (e.g., `₹70`), stays in `WATCHING` until price dips far enough for a legal `trigger <= limit <= ceiling`.
+- As price drops fast, lowers the resting exchange `BUY STOPLOSS_LIMIT` via `MODIFY_ENTRY`, gated by `step_ticks` and `modify_cooldown_ns` (`500ms`) to stay strictly below `< 10 OPS`. If a sudden whipsaw rejects `modifyOrder`, `rollback_modify()` restores the prior exchange trigger while preserving the newer low.
+- Cancels cleanly on `entry_end_sec` expiry or breach below `min_entry_price_paise` (default `₹5`).
+
+### B. 50% CE / 50% PE Lot Allocation (`allocate_strangle_lots`)
+- Reserves `safety_buffer_bps` (default `200` bps = `2%`), splits usable capital strictly `usable // 2` per leg, and checks **exact integer-paise BUY cost including per-slice brokerage (`₹20 × num_slices`) + exchange txn + SEBI + stamp duty + 18% GST**.
+- Always uses dynamic `contract.lot_size` (`20` through `31DEC2026`, **`25` from `07JAN2027` onward**).
+- If available capital cannot buy at least `1` lot on **both** legs, returns `can_enter=False` (`INSUFFICIENT_CAPITAL_FOR_BOTH_LEGS`) — never enters a 1-leg orphan.
+- Use `tradejack plan-allocation --capital-inr 10000 --ce-price 50 --pe-price 70 --lot-size 20` to preview exact quantities, slices, charges, and remaining cash.
+
+### C. BFO `freeze_qty` Order Slicing (`compute_order_slices` / `submit_sliced_intent`)
+- Computes `max_slice_qty = (freeze_qty // lot_size) * lot_size` (so every child order is `<= freeze_qty` AND a strict multiple of `lot_size` — e.g., `2400` qty @ lot `20` → `[1000, 1000, 400]`; `1020` qty @ lot `30` → `[990, 30]`).
+- `SmartAPIBroker.submit_sliced_intent()` paces child orders across the strict 1-second sliding-window limiter (`max_ops <= 9`) and reports exact `(order_ids, requested_qty, submitted_qty, failed_qty, error)` so partial-slice failures are never hidden.
+
