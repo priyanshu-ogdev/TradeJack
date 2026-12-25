@@ -5,7 +5,7 @@ import ipaddress
 import sys
 import time
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from algotrader.backtest import Backtester, BacktestReport, load_historical_csv
@@ -20,7 +20,10 @@ from algotrader.config import (
 from algotrader.ledger import TradeLedger, indian_financial_year
 from algotrader.models import OptionContract, OptionType
 from algotrader.move_gate import (
+    audit_recent_window,
     build_daily_samples,
+    collect_walk_forward_predictions,
+    compute_threshold_metrics,
     evaluate_walk_forward_threshold,
     evaluate_walk_forward_variance,
     load_5m_bars_csv,
@@ -116,7 +119,21 @@ def build_parser() -> argparse.ArgumentParser:
         default="30,50,70,100",
         help="Comma-separated bps thresholds (30=0.3%%, 50=0.5%%, 70=0.7%%, 100=1.0%%)",
     )
-    mg.add_argument("--include-friday", action="store_true", help="Include Friday cycle-open day")
+    mg.add_argument(
+        "--include-friday",
+        action="store_true",
+        default=True,
+        help="Include Friday cycle-open day inside the gate (default on)",
+    )
+    mg.add_argument("--skip-friday", action="store_true", help="Exclude Friday completely")
+    mg.add_argument(
+        "--cutoffs",
+        default="0.50,0.55,0.60,0.65,0.70,0.75",
+        help="Probability cutoffs to sweep for TP/FP/F1/F0.5",
+    )
+    mg.add_argument("--audit-since", default=None, help="Audit every day since YYYY-MM-DD")
+    mg.add_argument("--audit-threshold-bps", type=int, default=50)
+    mg.add_argument("--audit-cutoff", type=float, default=0.60)
     return parser
 
 
@@ -351,7 +368,7 @@ def _run_plan_allocation(args: argparse.Namespace) -> int:
 
 def _run_move_gate(args: argparse.Namespace) -> int:
     bars = load_5m_bars_csv(args.csv)
-    skip = () if args.include_friday else (4,)
+    skip = (4,) if args.skip_friday else ()
     samples = build_daily_samples(bars, skip_weekdays=skip)
     print(f"bars={len(bars)} trade_samples={len(samples)} skip_weekdays={list(skip)}")
     for raw_b in args.thresholds_bps.split(","):
@@ -361,9 +378,7 @@ def _run_move_gate(args: argparse.Namespace) -> int:
             f"thr={bps}bps({bps / 100:.2f}%) n={ev.total_oos_days} "
             f"base={ev.base_rate:.1%} auc={ev.roc_auc:.3f} "
             f"brier={ev.brier_model:.4f}(base={ev.brier_base:.4f},or5={ev.brier_or5_rule:.4f}) "
-            f"skill={ev.brier_skill:+.3f} trade@0.5={ev.trade_rate_at_50:.1%} "
-            f"prec@0.5={ev.precision_at_50:.1%} skip_hit={ev.hit_rate_skipped_at_50:.1%} "
-            f"topQ={ev.precision_top_quartile:.1%}"
+            f"skill={ev.brier_skill:+.3f} topQ={ev.precision_top_quartile:.1%}"
         )
     vr = evaluate_walk_forward_variance(samples)
     print(
@@ -371,6 +386,44 @@ def _run_move_gate(args: argparse.Namespace) -> int:
         f"pred_mean={vr.mean_pred_bps:.1f}bps mae={vr.mae_bps:.1f}bps "
         f"rv20_mae={vr.mae_rv20_baseline_bps:.1f}bps corr={vr.corr:.3f}"
     )
+
+    _, y_oos, p_oos, _, _ = collect_walk_forward_predictions(samples, args.audit_threshold_bps)
+    print(
+        f"--- cutoff sweep @ {args.audit_threshold_bps}bps "
+        f"({args.audit_threshold_bps / 100:.2f}%) ---"
+    )
+    for raw_c in args.cutoffs.split(","):
+        c = float(raw_c.strip())
+        m = compute_threshold_metrics(y_oos, p_oos, c)
+        print(
+            f"cut={c:.2f} trade={m.trade_rate:.1%} TP={m.tp} FP={m.fp} TN={m.tn} FN={m.fn} "
+            f"acc={m.accuracy:.1%} prec={m.precision:.1%} rec={m.recall:.1%} "
+            f"fpr={m.fpr:.1%} f1={m.f1:.3f} f0.5={m.f_half:.3f}"
+        )
+
+    if args.audit_since:
+        rows, rm = audit_recent_window(
+            samples,
+            threshold_bps=args.audit_threshold_bps,
+            cutoff=args.audit_cutoff,
+            window_start=date.fromisoformat(args.audit_since),
+        )
+        print(
+            f"--- daily audit since {args.audit_since} "
+            f"(thr={args.audit_threshold_bps}bps cut={args.audit_cutoff:.2f}) ---"
+        )
+        for r in rows:
+            print(
+                f"{r.trade_date} {r.weekday} or5={r.or5_range_bps:4.1f} rv20={r.rv_20d_bps:5.1f} "
+                f"p={r.p_move:.3f} pred={r.pred_excursion_bps:4.1f} "
+                f"act={r.actual_excursion_bps:5.1f} net={r.actual_net_close_bps:5.1f} "
+                f"{r.decision:5s} {r.outcome}"
+            )
+        print(
+            f"window_summary n={len(rows)} TP={rm.tp} FP={rm.fp} TN={rm.tn} FN={rm.fn} "
+            f"acc={rm.accuracy:.1%} prec={rm.precision:.1%} rec={rm.recall:.1%} "
+            f"fpr={rm.fpr:.1%} f1={rm.f1:.3f} f0.5={rm.f_half:.3f}"
+        )
     return 0
 
 

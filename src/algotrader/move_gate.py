@@ -20,6 +20,7 @@ FEATURE_NAMES: tuple[str, ...] = (
     "prev_close_edge",
     "is_expiry_day",
     "is_monday",
+    "is_friday",
 )
 
 
@@ -43,6 +44,42 @@ class DaySample:
     max_excursion_bps: float
     range_bps: float
     net_close_abs_bps: float
+
+
+@dataclass(frozen=True, slots=True)
+class ThresholdMetrics:
+    """Confusion matrix and precision-focused metrics at one probability cutoff."""
+
+    cutoff: float
+    tp: int
+    fp: int
+    tn: int
+    fn: int
+    accuracy: float
+    precision: float
+    recall: float
+    specificity: float
+    fpr: float
+    f1: float
+    f_half: float
+    trade_rate: float
+
+
+@dataclass(frozen=True, slots=True)
+class DayAuditRow:
+    """Strictly out-of-sample per-day prediction vs realized move outcome."""
+
+    trade_date: date
+    weekday: str
+    entry_spot: float
+    or5_range_bps: float
+    rv_20d_bps: float
+    p_move: float
+    pred_excursion_bps: float
+    actual_excursion_bps: float
+    actual_net_close_bps: float
+    decision: str
+    outcome: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +166,7 @@ def _build_features(
         prev_close_edge,
         1.0 if trade_d.weekday() == 3 else 0.0,
         1.0 if trade_d.weekday() == 0 else 0.0,
+        1.0 if trade_d.weekday() == 4 else 0.0,
     )
 
 
@@ -329,7 +367,50 @@ def compute_roc_auc(y_true: Sequence[int], y_prob: Sequence[float]) -> float:
     return (rank_sum - pos * (pos + 1) * 0.5) / (pos * neg)
 
 
-def evaluate_walk_forward_threshold(
+def compute_threshold_metrics(
+    y_true: Sequence[int],
+    y_prob: Sequence[float],
+    cutoff: float,
+) -> ThresholdMetrics:
+    """Compute confusion matrix, Accuracy, Precision, Recall, F1, F0.5, and FPR."""
+    tp = fp = tn = fn = 0
+    for yt, yp in zip(y_true, y_prob, strict=True):
+        pred = yp >= cutoff
+        if pred and yt == 1:
+            tp += 1
+        elif pred and yt == 0:
+            fp += 1
+        elif not pred and yt == 0:
+            tn += 1
+        else:
+            fn += 1
+    total = tp + fp + tn + fn
+    acc = (tp + tn) / total if total else 0.0
+    prec = tp / (tp + fp) if (tp + fp) else 0.0
+    rec = tp / (tp + fn) if (tp + fn) else 0.0
+    spec = tn / (tn + fp) if (tn + fp) else 0.0
+    fpr = fp / (fp + tn) if (fp + tn) else 0.0
+    f1 = (2.0 * prec * rec) / (prec + rec) if (prec + rec) else 0.0
+    beta_sq = 0.25  # F0.5 weights Precision 4x more heavily than Recall (FP costs real cash)
+    f_half = ((1.0 + beta_sq) * prec * rec) / (beta_sq * prec + rec) if (prec + rec) else 0.0
+    return ThresholdMetrics(
+        cutoff=cutoff,
+        tp=tp,
+        fp=fp,
+        tn=tn,
+        fn=fn,
+        accuracy=acc,
+        precision=prec,
+        recall=rec,
+        specificity=spec,
+        fpr=fpr,
+        f1=f1,
+        f_half=f_half,
+        trade_rate=(tp + fp) / total if total else 0.0,
+    )
+
+
+def collect_walk_forward_predictions(
     samples: Sequence[DaySample],
     threshold_bps: int,
     *,
@@ -337,8 +418,9 @@ def evaluate_walk_forward_threshold(
     test_step_days: int = 60,
     purge_days: int = 5,
     l2_reg: float = 10.0,
-) -> GateEvaluation:
-    """Purged expanding walk-forward evaluation for one binary move threshold."""
+) -> tuple[list[DaySample], list[int], list[float], list[float], list[float]]:
+    """Return strictly out-of-sample (samples, y_true, p_model, p_base, p_or5)."""
+    s_oos: list[DaySample] = []
     y_oos: list[int] = []
     p_oos: list[float] = []
     p_base_oos: list[float] = []
@@ -359,18 +441,19 @@ def evaluate_walk_forward_threshold(
         means, stds = _fit_scaler(x_tr_raw)
         b_full, w_full = fit_logistic_l2(_transform(x_tr_raw, means, stds), y_tr, l2_reg=l2_reg)
 
-        # 1-feature benchmark: or5_range_bps (index 1)
         or5_tr = [[r[1]] for r in x_tr_raw]
         or5_te = [[r[1]] for r in x_te_raw]
         m1, s1 = _fit_scaler(or5_tr)
         b_or5, w_or5 = fit_logistic_l2(_transform(or5_tr, m1, s1), y_tr, l2_reg=l2_reg)
 
-        for yt, xt, ot in zip(
+        for st, yt, xt, ot in zip(
+            test,
             y_te,
             _transform(x_te_raw, means, stds),
             _transform(or5_te, m1, s1),
             strict=True,
         ):
+            s_oos.append(st)
             y_oos.append(yt)
             p_oos.append(_sigmoid(b_full + sum(w_full[j] * xt[j] for j in range(len(w_full)))))
             p_base_oos.append(base_p)
@@ -379,6 +462,27 @@ def evaluate_walk_forward_threshold(
 
     if not y_oos:
         raise ValueError(f"Not enough samples ({len(samples)}) for walk-forward evaluation")
+    return s_oos, y_oos, p_oos, p_base_oos, p_or5_oos
+
+
+def evaluate_walk_forward_threshold(
+    samples: Sequence[DaySample],
+    threshold_bps: int,
+    *,
+    min_train_days: int = 250,
+    test_step_days: int = 60,
+    purge_days: int = 5,
+    l2_reg: float = 10.0,
+) -> GateEvaluation:
+    """Purged expanding walk-forward evaluation for one binary move threshold."""
+    _, y_oos, p_oos, p_base_oos, p_or5_oos = collect_walk_forward_predictions(
+        samples,
+        threshold_bps,
+        min_train_days=min_train_days,
+        test_step_days=test_step_days,
+        purge_days=purge_days,
+        l2_reg=l2_reg,
+    )
 
     n = len(y_oos)
     brier_m = sum((p - y) ** 2 for p, y in zip(p_oos, y_oos, strict=True)) / n
@@ -403,6 +507,82 @@ def evaluate_walk_forward_threshold(
         hit_rate_skipped_at_50=(sum(skipped) / len(skipped)) if skipped else 0.0,
         precision_top_quartile=sum(y_oos[i] for i in top_idx) / top_k,
     )
+
+
+_WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _classify_day_outcome(
+    trade: bool,
+    actual_bps: float,
+    net_close_bps: float,
+    threshold_bps: int,
+) -> str:
+    hit = actual_bps >= threshold_bps
+    if trade and hit:
+        return "TP_WHIPSAW" if net_close_bps < threshold_bps * 0.5 else "TP_TREND"
+    if trade and not hit:
+        return "FP"
+    if not trade and hit:
+        return "FN"
+    return "TN"
+
+
+def audit_recent_window(
+    samples: Sequence[DaySample],
+    *,
+    threshold_bps: int = 50,
+    cutoff: float = 0.55,
+    window_start: date,
+    purge_days: int = 5,
+    l2_reg: float = 10.0,
+    ridge_l2: float = 20.0,
+) -> tuple[list[DayAuditRow], ThresholdMetrics]:
+    """Train strictly before window_start - purge_days and score every day >= window_start."""
+    split_idx = next((i for i, s in enumerate(samples) if s.trade_date >= window_start), None)
+    if split_idx is None or split_idx <= purge_days + 50:
+        raise ValueError(f"Insufficient pre-window history before {window_start}")
+
+    train = samples[: split_idx - purge_days]
+    test = samples[split_idx:]
+    x_tr_raw = [s.features for s in train]
+    x_te_raw = [s.features for s in test]
+    y_tr = [1 if s.max_excursion_bps >= threshold_bps else 0 for s in train]
+    y_tr_log = [math.log(max(s.max_excursion_bps, 1.0)) for s in train]
+
+    means, stds = _fit_scaler(x_tr_raw)
+    x_tr = _transform(x_tr_raw, means, stds)
+    x_te = _transform(x_te_raw, means, stds)
+    b_log, w_log = fit_logistic_l2(x_tr, y_tr, l2_reg=l2_reg)
+    b_reg, w_reg = fit_ridge(x_tr, y_tr_log, l2_reg=ridge_l2)
+
+    rows: list[DayAuditRow] = []
+    y_true: list[int] = []
+    y_prob: list[float] = []
+    for st, xt in zip(test, x_te, strict=True):
+        prob = _sigmoid(b_log + sum(w_log[j] * xt[j] for j in range(len(w_log))))
+        pred_bps = math.exp(b_reg + sum(w_reg[j] * xt[j] for j in range(len(w_reg))))
+        trade = prob >= cutoff
+        y_true.append(1 if st.max_excursion_bps >= threshold_bps else 0)
+        y_prob.append(prob)
+        rows.append(
+            DayAuditRow(
+                trade_date=st.trade_date,
+                weekday=_WEEKDAY_NAMES[st.weekday],
+                entry_spot=st.entry_spot,
+                or5_range_bps=st.features[1],
+                rv_20d_bps=st.features[6],
+                p_move=prob,
+                pred_excursion_bps=pred_bps,
+                actual_excursion_bps=st.max_excursion_bps,
+                actual_net_close_bps=st.net_close_abs_bps,
+                decision="TRADE" if trade else "SKIP",
+                outcome=_classify_day_outcome(
+                    trade, st.max_excursion_bps, st.net_close_abs_bps, threshold_bps
+                ),
+            )
+        )
+    return rows, compute_threshold_metrics(y_true, y_prob, cutoff)
 
 
 def evaluate_walk_forward_variance(
