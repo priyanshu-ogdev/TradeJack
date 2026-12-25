@@ -65,6 +65,6 @@ Ask your ISP (Airtel/ACT/JioFiber Business/Excitel) to assign a **dedicated stat
 ## 3. Compliance & Security Rules for Any Tunnel
 
 1. **Exclusive ownership:** Never share your static IP or proxy with any other Angel One account or third-party algo tool.
-2. **Fail-closed preflight:** `SmartAPIBroker._ensure_static_ip()` verifies live egress IPv4 matches `ANGEL_STATIC_IPV4` before connecting and periodically during live sessions.
+2. **Fail-closed preflight:** `SmartAPIBroker._ensure_static_ip()` verifies the active egress IP (`ANGEL_STATIC_IPV4` or `ANGEL_STATIC_IPV6` when `ANGEL_USE_IPV6_ENDPOINT=true`) before connecting and periodically during live sessions. With IPv4 split-tunneling, also add the IP-echo endpoint to `AllowedIPs` (or verify routing via `Find-NetRoute`).
 3. **Always protect positions on the exchange:** `BFO` stops use `variety="STOPLOSS"`, `ordertype="STOPLOSS_LIMIT"` (never script-only stops), so a laptop Wi-Fi drop or power cut never leaves an open option leg naked.
 4. **Never commit secrets:** Keep `.env`, SSH keys, and WireGuard private keys outside git.

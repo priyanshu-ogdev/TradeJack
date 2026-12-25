@@ -138,7 +138,9 @@ def _leg_from_dict(raw: Mapping[str, object] | None) -> LegPosition | None:
         entry_filled_qty=max(0, int(str(raw.get("entry_filled_qty", 0)))),
         entry_filled_value_paise=max(0, int(str(raw.get("entry_filled_value_paise", 0)))),
         sl_filled_qty=max(0, int(str(raw.get("sl_filled_qty", 0)))),
+        sl_filled_value_paise=max(0, int(str(raw.get("sl_filled_value_paise", 0)))),
         exit_filled_qty=max(0, int(str(raw.get("exit_filled_qty", 0)))),
+        exit_filled_value_paise=max(0, int(str(raw.get("exit_filled_value_paise", 0)))),
         entry_tag=str(raw.get("entry_tag", "")),
         sl_tag=str(raw.get("sl_tag", "")),
         exit_tag=str(raw.get("exit_tag", "")),
@@ -200,6 +202,9 @@ class JsonStateStore:
             raise ValueError(f"Corrupt state file {self._path}: {exc}") from exc
         if not isinstance(raw, Mapping):
             raise ValueError("Persisted state root must be a JSON object")
+        schema_ver = int(str(raw.get("schema_version", 1)))
+        if schema_ver > 1:
+            raise ValueError(f"Unsupported future state schema_version={schema_ver}")
         trades_today = int(str(raw["trades_today"]))
         spot_at_entry = int(str(raw["spot_at_entry_paise"]))
         charges_paise = int(str(raw["charges_paise"]))
@@ -255,7 +260,22 @@ def _reconcile_pending_entry(
         if avg_px <= 0:
             return leg, [], 0, ""
         effective_qty = fill_qty or leg.qty
-        charges = compute_order_charges_paise(Side.BUY, effective_qty * avg_px, cost_config)
+        delta_qty = max(0, effective_qty - leg.entry_filled_qty)
+        new_val = effective_qty * avg_px
+        val_delta = (
+            max(0, new_val - leg.entry_filled_value_paise) if leg.entry_filled_qty > 0 else new_val
+        )
+        charges = (
+            compute_order_charges_paise(
+                Side.BUY,
+                val_delta,
+                cost_config,
+                include_flat_brokerage=(leg.entry_filled_qty == 0),
+            )
+            if delta_qty > 0
+            else 0
+        )
+        buy_ord_cnt = max(1, leg.buy_order_count)
         if (
             state_phase in (StranglePhase.EXITING, StranglePhase.HALTED)
             or leg.exit_reason is not None
@@ -273,6 +293,9 @@ def _reconcile_pending_entry(
                 status=LegStatus.EXIT_PENDING,
                 exit_reason=reason,
                 sl_breached_ts_ns=-1,
+                entry_filled_qty=effective_qty,
+                entry_filled_value_paise=new_val,
+                buy_order_count=buy_ord_cnt,
             )
             intent = OrderIntent(
                 intent_type=IntentType.EMERGENCY_UNWIND,
@@ -304,6 +327,9 @@ def _reconcile_pending_entry(
             sl_trigger_paise=sl_trigger,
             sl_limit_paise=sl_limit,
             sl_breached_ts_ns=-1,
+            entry_filled_qty=effective_qty,
+            entry_filled_value_paise=new_val,
+            buy_order_count=buy_ord_cnt,
         )
         intent = OrderIntent(
             intent_type=IntentType.PLACE_SL,
@@ -342,6 +368,22 @@ def _build_repair_intents(leg: LegPosition, leg_side: OptionType) -> list[OrderI
             )
         ]
     if leg.status is LegStatus.EXIT_PENDING and leg.exit_order_id is None:
+        if leg.pending_cancel_order_id is not None:
+            return []
+        if leg.sl_order_id is not None:
+            return [
+                OrderIntent(
+                    intent_type=IntentType.CANCEL_ORDER,
+                    leg_side=leg_side,
+                    contract=leg.contract,
+                    transaction_type=Side.SELL,
+                    variety=OrderVariety.STOPLOSS,
+                    order_type=OrderType.STOPLOSS_LIMIT,
+                    qty=leg.qty,
+                    order_id=leg.sl_order_id,
+                    reason=leg.exit_reason or ExitReason.SL_REJECTED_EXIT,
+                )
+            ]
         return [
             OrderIntent(
                 intent_type=IntentType.EXIT_MARKET,
@@ -366,41 +408,50 @@ def _reconcile_complete_exit_row(
 ) -> tuple[LegPosition, bool, int, int]:
     fill_qty = _safe_int(row.get("filledshares"))
     avg_px = round(_safe_float(row.get("averageprice")) * 100)
-    already = leg.sl_filled_qty if oid == leg.sl_order_id else leg.exit_filled_qty
+    if avg_px <= 0:
+        return leg, False, 0, 0
+    is_sl = oid == leg.sl_order_id
+    already = leg.sl_filled_qty if is_sl else leg.exit_filled_qty
+    prev_val = leg.sl_filled_value_paise if is_sl else leg.exit_filled_value_paise
     delta_qty = max(0, fill_qty - already) if fill_qty > 0 else max(0, leg.qty)
     effective_qty = min(delta_qty, leg.qty) if delta_qty > 0 else 0
     remaining_after = leg.qty - effective_qty
+    if fill_qty > 0 and remaining_after > 0 and effective_qty <= 0:
+        return leg, False, 0, 0
+    new_ord_qty = already + effective_qty
+    new_ord_val = (
+        fill_qty * avg_px
+        if (fill_qty > 0 and fill_qty == new_ord_qty)
+        else prev_val + effective_qty * avg_px
+    )
+    val_delta = max(0, new_ord_val - prev_val) if effective_qty > 0 else 0
+    pnl_delta = val_delta - effective_qty * leg.entry_price_paise
+    charges = (
+        compute_order_charges_paise(
+            Side.SELL, val_delta, cost_config, include_flat_brokerage=(already == 0)
+        )
+        if effective_qty > 0
+        else 0
+    )
+    new_sell_cnt = leg.sell_order_count + (1 if (effective_qty > 0 and already == 0) else 0)
+    cum_qty = leg.closed_exit_qty + effective_qty
+    cum_val = leg.closed_exit_value_paise + val_delta
     if fill_qty > 0 and remaining_after > 0:
-        if effective_qty <= 0:
-            return leg, False, 0, 0
-        pnl_delta = (avg_px - leg.entry_price_paise) * effective_qty
-        charges = compute_order_charges_paise(Side.SELL, effective_qty * avg_px, cost_config)
-        cum_qty = leg.closed_exit_qty + effective_qty
-        cum_val = leg.closed_exit_value_paise + effective_qty * avg_px
         updated = replace(
             leg,
             qty=remaining_after,
             exit_price_paise=cum_val // cum_qty if cum_qty > 0 else avg_px,
             closed_exit_qty=cum_qty,
             closed_exit_value_paise=cum_val,
-            sl_order_id=None if oid == leg.sl_order_id else leg.sl_order_id,
-            exit_order_id=None if oid == leg.exit_order_id else leg.exit_order_id,
-            sl_filled_qty=(already + effective_qty)
-            if oid == leg.sl_order_id
-            else leg.sl_filled_qty,
-            exit_filled_qty=(
-                (already + effective_qty) if oid == leg.exit_order_id else leg.exit_filled_qty
-            ),
+            sl_order_id=None if is_sl else leg.sl_order_id,
+            exit_order_id=None if not is_sl else leg.exit_order_id,
+            sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
+            sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
+            exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
+            exit_filled_value_paise=new_ord_val if not is_sl else leg.exit_filled_value_paise,
+            sell_order_count=new_sell_cnt,
         )
         return updated, False, pnl_delta, charges
-    pnl_delta = (avg_px - leg.entry_price_paise) * effective_qty
-    charges = (
-        compute_order_charges_paise(Side.SELL, effective_qty * avg_px, cost_config)
-        if effective_qty > 0
-        else 0
-    )
-    cum_qty = leg.closed_exit_qty + effective_qty
-    cum_val = leg.closed_exit_value_paise + effective_qty * avg_px
     closed = replace(
         leg,
         qty=cum_qty,
@@ -411,11 +462,12 @@ def _reconcile_complete_exit_row(
         sl_order_id=None,
         closed_exit_qty=cum_qty,
         closed_exit_value_paise=cum_val,
-        sl_filled_qty=(already + effective_qty) if oid == leg.sl_order_id else leg.sl_filled_qty,
-        exit_filled_qty=(
-            (already + effective_qty) if oid == leg.exit_order_id else leg.exit_filled_qty
-        ),
+        sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
+        sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
+        exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
+        exit_filled_value_paise=new_ord_val if not is_sl else leg.exit_filled_value_paise,
         pending_cancel_order_id=None,
+        sell_order_count=new_sell_cnt,
     )
     return closed, True, pnl_delta, charges
 
@@ -429,22 +481,32 @@ def _reconcile_cancelled_exit_row(
     cost_config: CostConfig,
 ) -> tuple[LegPosition, list[OrderIntent], bool, int, int]:
     fill_qty = _safe_int(row.get("filledshares"))
-    already = leg.sl_filled_qty if oid == leg.sl_order_id else leg.exit_filled_qty
+    is_sl = oid == leg.sl_order_id
+    already = leg.sl_filled_qty if is_sl else leg.exit_filled_qty
+    prev_val = leg.sl_filled_value_paise if is_sl else leg.exit_filled_value_paise
     delta_fill = max(0, fill_qty - already)
     if delta_fill <= 0:
         cleared = (
             replace(leg, sl_order_id=None, pending_cancel_order_id=None)
-            if oid == leg.sl_order_id
+            if is_sl
             else replace(leg, exit_order_id=None, pending_cancel_order_id=None)
         )
         return cleared, [], False, 0, 0
     avg_px = round(_safe_float(row.get("averageprice")) * 100)
+    if avg_px <= 0:
+        return leg, [], False, 0, 0
     partial_qty = min(delta_fill, leg.qty)
-    pnl_delta = (avg_px - leg.entry_price_paise) * partial_qty
-    charges = compute_order_charges_paise(Side.SELL, partial_qty * avg_px, cost_config)
+    new_ord_qty = already + partial_qty
+    new_ord_val = fill_qty * avg_px if fill_qty == new_ord_qty else prev_val + partial_qty * avg_px
+    val_delta = max(0, new_ord_val - prev_val)
+    pnl_delta = val_delta - partial_qty * leg.entry_price_paise
+    charges = compute_order_charges_paise(
+        Side.SELL, val_delta, cost_config, include_flat_brokerage=(already == 0)
+    )
+    new_sell_cnt = leg.sell_order_count + (1 if already == 0 else 0)
     remaining = leg.qty - partial_qty
     cum_qty = leg.closed_exit_qty + partial_qty
-    cum_val = leg.closed_exit_value_paise + partial_qty * avg_px
+    cum_val = leg.closed_exit_value_paise + val_delta
     if remaining <= 0:
         closed = replace(
             leg,
@@ -456,23 +518,29 @@ def _reconcile_cancelled_exit_row(
             sl_order_id=None,
             closed_exit_qty=cum_qty,
             closed_exit_value_paise=cum_val,
+            sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
+            sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
+            exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
+            exit_filled_value_paise=new_ord_val if not is_sl else leg.exit_filled_value_paise,
             pending_cancel_order_id=None,
+            sell_order_count=new_sell_cnt,
         )
         return closed, [], True, pnl_delta, charges
-    other_oid = leg.exit_order_id if oid == leg.sl_order_id else leg.sl_order_id
+    other_oid = leg.exit_order_id if is_sl else leg.sl_order_id
     updated = replace(
         leg,
         qty=remaining,
-        exit_price_paise=avg_px,
+        exit_price_paise=cum_val // cum_qty if cum_qty > 0 else avg_px,
         closed_exit_qty=cum_qty,
         closed_exit_value_paise=cum_val,
-        sl_order_id=None if oid == leg.sl_order_id else leg.sl_order_id,
-        exit_order_id=None if oid == leg.exit_order_id else leg.exit_order_id,
-        sl_filled_qty=(already + partial_qty) if oid == leg.sl_order_id else leg.sl_filled_qty,
-        exit_filled_qty=(
-            (already + partial_qty) if oid == leg.exit_order_id else leg.exit_filled_qty
-        ),
+        sl_order_id=None if is_sl else leg.sl_order_id,
+        exit_order_id=None if not is_sl else leg.exit_order_id,
+        sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
+        sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
+        exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
+        exit_filled_value_paise=new_ord_val if not is_sl else leg.exit_filled_value_paise,
         pending_cancel_order_id=None,
+        sell_order_count=new_sell_cnt,
     )
     cancel_intents = (
         [
@@ -520,11 +588,14 @@ def _reconcile_leg(
     )
     sl_filled = _safe_int(sl_row.get("filledshares")) if sl_row is not None else 0
     exit_filled = _safe_int(exit_row.get("filledshares")) if exit_row is not None else 0
-    if (sl_done and exit_done) or (sl_filled + exit_filled > leg.qty):
+    unbooked_sl = max(0, sl_filled - leg.sl_filled_qty)
+    unbooked_exit = max(0, exit_filled - leg.exit_filled_qty)
+    if (sl_done and exit_done) or (unbooked_sl + unbooked_exit > leg.qty):
         return leg, [], 0, 0, "DOUBLE_FILL_DETECTED"
 
-    # Reset monotonic gap timer after restart/reboot so elapsed math stays valid.
-    leg = replace(leg, sl_breached_ts_ns=-1) if leg.sl_breached_ts_ns >= 0 else leg
+    # Reset monotonic timers after restart/reboot so elapsed math stays valid.
+    cancel_ns = -1 if leg.pending_cancel_sent_ns >= 0 else leg.pending_cancel_sent_ns
+    leg = replace(leg, sl_breached_ts_ns=-1, pending_cancel_sent_ns=cancel_ns)
     total_pnl = 0
     total_chg = 0
     default_sl_reason = ExitReason.TRAILING_SL if leg.trail_active else ExitReason.STOP_LOSS
@@ -718,4 +789,5 @@ def reconcile_with_broker_snapshot(
         realized_pnl_paise=state.realized_pnl_paise + ce_pnl + pe_pnl,
         charges_paise=state.charges_paise + ce_chg + pe_chg,
         halt_reason=halt_reason,
+        entry_ts_ns=0,
     ), tuple(ce_intents + pe_intents)

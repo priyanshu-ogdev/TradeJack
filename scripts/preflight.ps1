@@ -6,7 +6,7 @@
 param(
     [string]$EnvFile = ".env",
     [string]$ScripMaster = "data/scrip_master_bfo.json",
-    [int]$MaxScripAgeHours = 36
+    [int]$MaxScripAgeHours = 24
 )
 
 $ErrorActionPreference = "Stop"

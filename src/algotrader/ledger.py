@@ -21,7 +21,7 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
 def _sanitize_csv_value(value: object) -> object:
-    if isinstance(value, str) and value.lstrip(" ").startswith(_CSV_FORMULA_PREFIXES):
+    if isinstance(value, str) and value.lstrip().startswith(_CSV_FORMULA_PREFIXES):
         return "'" + value
     return value
 
@@ -105,11 +105,23 @@ def _leg_to_entry(
     mode: LedgerMode,
     strategy_tag: str,
 ) -> LedgerEntry:
-    buy_turnover = leg.qty * leg.entry_price_paise
-    sell_turnover = leg.qty * leg.exit_price_paise
+    buy_turnover = (
+        leg.entry_filled_value_paise
+        if leg.entry_filled_value_paise > 0
+        else leg.qty * leg.entry_price_paise
+    )
+    sell_turnover = (
+        leg.closed_exit_value_paise
+        if leg.closed_exit_value_paise > 0
+        else leg.qty * leg.exit_price_paise
+    )
     buy_bd = compute_order_charges_breakdown(Side.BUY, buy_turnover, costs)
     sell_bd = compute_order_charges_breakdown(Side.SELL, sell_turnover, costs)
-    extra_orders = max(0, leg.buy_order_count - 1) + max(0, leg.sell_order_count - 1)
+    buy_cnt = leg.buy_order_count if leg.buy_order_count > 0 else (1 if buy_turnover > 0 else 0)
+    sell_cnt = leg.sell_order_count if leg.sell_order_count > 0 else (1 if sell_turnover > 0 else 0)
+    base_buy_ord = 1 if buy_turnover > 0 else 0
+    base_sell_ord = 1 if sell_turnover > 0 else 0
+    extra_orders = max(0, buy_cnt - base_buy_ord) + max(0, sell_cnt - base_sell_ord)
     extra_brok = extra_orders * costs.brokerage_per_order_paise
     extra_gst = (extra_brok * costs.gst_bps) // 10_000
 
@@ -189,6 +201,7 @@ class TradeLedger:
                 or leg.status is not LegStatus.CLOSED
                 or leg.qty <= 0
                 or leg.entry_price_paise <= 0
+                or leg.exit_price_paise <= 0
             ):
                 continue
             entry = _leg_to_entry(state.trade_date, leg, costs, mode, strategy_tag)
@@ -199,6 +212,21 @@ class TradeLedger:
             existing_keys.add(key)
             recorded.append(entry)
         return recorded
+
+    def count_corrupt_lines(self) -> int:
+        """Return number of unparseable JSONL lines in the ledger file."""
+        if not self._path.exists():
+            return 0
+        corrupt = 0
+        for raw_line in self._path.read_text(encoding="utf-8").splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                data = json.loads(raw_line, parse_constant=_reject_json_constant)
+                LedgerEntry(**data)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                corrupt += 1
+        return corrupt
 
     def load_entries(
         self,

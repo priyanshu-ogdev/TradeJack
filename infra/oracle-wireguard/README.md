@@ -69,6 +69,7 @@ ssh -i "$HOME\.ssh\tradejack-oci.key" ubuntu@<ORACLE_RESERVED_IP> "sudo rm -f /r
 3. Update `D:\AlgoTrader\.env`:
    ```env
    ANGEL_STATIC_IPV4=<ORACLE_RESERVED_IP>
+   ANGEL_USE_IPV6_ENDPOINT=false
    ```
 4. Re-check Angel One IP DNS targets occasionally:
    ```powershell

@@ -4,7 +4,7 @@ import csv
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 FEATURE_NAMES: tuple[str, ...] = (
@@ -112,20 +112,59 @@ class VarianceRegressionEval:
     corr: float
 
 
+_IST = timezone(timedelta(hours=5, minutes=30))
+_EXP_MIN = -20.0
+_EXP_MAX = 12.0
+
+
+def _clamped_exp(lin: float) -> float:
+    return math.exp(min(max(lin, _EXP_MIN), _EXP_MAX))
+
+
 def load_5m_bars_csv(path: str | Path) -> list[Bar5m]:
-    """Load deduplicated historical Sensex 5-minute OHLC bars from CSV."""
-    bars: list[Bar5m] = []
-    with Path(path).open("r", encoding="utf-8", newline="") as handle:
+    """Load deduplicated historical Sensex 5-minute OHLC bars from CSV (BOM/TZ/finite safe)."""
+    by_ts: dict[datetime, Bar5m] = {}
+    saw_aware: bool | None = None
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as handle:
         for rec in csv.DictReader(handle):
             ts = datetime.fromisoformat(rec["timestamp"].strip())
+            is_aware = ts.tzinfo is not None and ts.utcoffset() is not None
+            if saw_aware is None:
+                saw_aware = is_aware
+            elif saw_aware != is_aware:
+                raise ValueError("Mixed timezone-aware and naive timestamps in 5m CSV")
+            if is_aware:
+                ts = ts.astimezone(_IST)
             o = float(rec["open"])
             h = float(rec["high"])
             lo = float(rec["low"])
             c = float(rec["close"])
-            if o > 0 and h >= lo > 0 and c > 0:
-                bars.append(Bar5m(ts, o, h, lo, c))
-    bars.sort(key=lambda b: b.ts_ist)
-    return bars
+            if (
+                all(math.isfinite(v) for v in (o, h, lo, c))
+                and lo > 0
+                and lo <= min(o, c)
+                and h >= max(o, c)
+            ):
+                by_ts[ts] = Bar5m(ts, o, h, lo, c)
+    return [by_ts[ts] for ts in sorted(by_ts.keys())]
+
+
+def _recent_day_history(
+    prior_bars: Sequence[Bar5m],
+    *,
+    min_bars: int = 10,
+    limit: int = 20,
+) -> list[tuple[float, float, float, float, float]]:
+    by_day: dict[date, list[Bar5m]] = {}
+    for b in prior_bars:
+        by_day.setdefault(b.ts_ist.date(), []).append(b)
+    summaries: list[tuple[float, float, float, float, float]] = []
+    for d in sorted(by_day.keys()):
+        day_bars = sorted(by_day[d], key=lambda b: b.ts_ist)
+        if len(day_bars) < min_bars:
+            continue
+        summaries.append(_day_summary(day_bars))
+    return summaries[-limit:]
 
 
 def _day_summary(bars: list[Bar5m]) -> tuple[float, float, float, float, float]:
@@ -202,7 +241,7 @@ def build_daily_samples(
                 for b in day_bars
                 if 9 * 60 + 20 <= (b.ts_ist.hour * 60 + b.ts_ist.minute) < end_min
             ]
-            if fwd:
+            if fwd and (fwd[0].ts_ist.hour, fwd[0].ts_ist.minute) == (9, 20):
                 entry = fwd[0].open
                 hi = max(b.high for b in fwd)
                 lo = min(b.low for b in fwd)
@@ -240,8 +279,8 @@ def _solve_linear(mat: list[list[float]], rhs: list[float]) -> list[float]:
         pivot = max(range(col, n), key=lambda r: abs(aug[r][col]))
         aug[col], aug[pivot] = aug[pivot], aug[col]
         diag = aug[col][col]
-        if abs(diag) < 1e-12:
-            diag = 1e-12
+        if not math.isfinite(diag) or abs(diag) < 1e-12:
+            raise ValueError(f"Singular or non-finite linear system at col {col}: diag={diag}")
         inv = 1.0 / diag
         for j in range(col, n + 1):
             aug[col][j] *= inv
@@ -327,14 +366,15 @@ def fit_ridge(
     *,
     l2_reg: float = 20.0,
 ) -> tuple[float, list[float]]:
-    """Fit L2-regularized linear regression (unpenalized intercept)."""
+    """Fit L2-regularized linear regression (centered X, unpenalized intercept)."""
     d = len(x_rows[0])
     n = len(x_rows)
     y_mean = sum(y_vals) / n
+    x_means = [sum(row[j] for row in x_rows) / n for j in range(d)]
     mat = [[0.0] * d for _ in range(d)]
     rhs = [0.0] * d
     for i in range(n):
-        xi = x_rows[i]
+        xi = [x_rows[i][j] - x_means[j] for j in range(d)]
         yi = y_vals[i] - y_mean
         for j in range(d):
             rhs[j] += xi[j] * yi
@@ -343,11 +383,14 @@ def fit_ridge(
     for j in range(d):
         mat[j][j] += l2_reg
     weights = _solve_linear(mat, rhs)
-    return y_mean, weights
+    bias = y_mean - sum(weights[j] * x_means[j] for j in range(d))
+    return bias, weights
 
 
 def compute_roc_auc(y_true: Sequence[int], y_prob: Sequence[float]) -> float:
     """Exact rank-based ROC-AUC handling tied scores."""
+    if len(y_true) != len(y_prob):
+        raise ValueError(f"Mismatched lengths: y_true={len(y_true)}, y_prob={len(y_prob)}")
     pos = sum(y_true)
     neg = len(y_true) - pos
     if pos == 0 or neg == 0:
@@ -561,7 +604,7 @@ def audit_recent_window(
     y_prob: list[float] = []
     for st, xt in zip(test, x_te, strict=True):
         prob = _sigmoid(b_log + sum(w_log[j] * xt[j] for j in range(len(w_log))))
-        pred_bps = math.exp(b_reg + sum(w_reg[j] * xt[j] for j in range(len(w_reg))))
+        pred_bps = _clamped_exp(b_reg + sum(w_reg[j] * xt[j] for j in range(len(w_reg))))
         trade = prob >= cutoff
         y_true.append(1 if st.max_excursion_bps >= threshold_bps else 0)
         y_prob.append(prob)
@@ -616,11 +659,13 @@ def evaluate_walk_forward_variance(
         )
         for st, xt in zip(test, _transform(x_te_raw, means, stds), strict=True):
             actuals.append(st.max_excursion_bps)
-            preds.append(math.exp(bias + sum(weights[j] * xt[j] for j in range(len(weights)))))
+            preds.append(_clamped_exp(bias + sum(weights[j] * xt[j] for j in range(len(weights)))))
             rv20_preds.append(st.features[6] * rv_ratio)
         cursor = test_end
 
     n = len(actuals)
+    if n == 0:
+        raise ValueError("Insufficient samples for walk-forward variance evaluation")
     mean_a = sum(actuals) / n
     mean_p = sum(preds) / n
     mae = sum(abs(a - p) for a, p in zip(actuals, preds, strict=True)) / n
@@ -653,6 +698,91 @@ class LiveGateDecision:
     reason: str
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedMoveGate:
+    """Pre-fitted pre-market move-gate artifacts enabling <0.1ms live 09:20 scoring."""
+
+    trade_date: date
+    threshold_bps: int
+    cutoff: float
+    skip_weekdays: tuple[int, ...]
+    train_days: int
+    means: tuple[float, ...]
+    stds: tuple[float, ...]
+    bias_c: float
+    weights_c: tuple[float, ...]
+    bias_r: float
+    weights_r: tuple[float, ...]
+    day_hist: tuple[tuple[float, float, float, float, float], ...]
+
+
+def prepare_live_move_gate(
+    history_bars: Sequence[Bar5m],
+    trade_d: date,
+    *,
+    threshold_bps: int = 50,
+    cutoff: float = 0.60,
+    skip_weekdays: tuple[int, ...] = (),
+    min_train_days: int = 250,
+    l2_reg: float = 10.0,
+    ridge_l2: float = 20.0,
+) -> PreparedMoveGate | None:
+    """Fit logistic/ridge move-gate once pre-market strictly on completed days < trade_d."""
+    if trade_d.weekday() in skip_weekdays:
+        return None
+    prior_bars = [b for b in history_bars if b.ts_ist.date() < trade_d]
+    samples = build_daily_samples(prior_bars, skip_weekdays=skip_weekdays)
+    if len(samples) < min_train_days:
+        return None
+    day_hist = _recent_day_history(prior_bars, min_bars=10, limit=20)
+    if len(day_hist) < 20:
+        return None
+    x_tr_raw = [s.features for s in samples]
+    y_cls = [1 if s.max_excursion_bps >= threshold_bps else 0 for s in samples]
+    y_reg = [math.log(max(s.max_excursion_bps, 1.0)) for s in samples]
+    means, stds = _fit_scaler(x_tr_raw)
+    x_tr = _transform(x_tr_raw, means, stds)
+    bias_c, w_c = fit_logistic_l2(x_tr, y_cls, l2_reg=l2_reg)
+    bias_r, w_r = fit_ridge(x_tr, y_reg, l2_reg=ridge_l2)
+    return PreparedMoveGate(
+        trade_date=trade_d,
+        threshold_bps=threshold_bps,
+        cutoff=cutoff,
+        skip_weekdays=skip_weekdays,
+        train_days=len(samples),
+        means=tuple(means),
+        stds=tuple(stds),
+        bias_c=bias_c,
+        weights_c=tuple(w_c),
+        bias_r=bias_r,
+        weights_r=tuple(w_r),
+        day_hist=tuple(day_hist),
+    )
+
+
+def score_prepared_gate(prepared: PreparedMoveGate, or5_bar: Bar5m) -> LiveGateDecision:
+    """Score today's live 09:15-09:20 OR5 bar in O(d) (<0.1ms) using pre-fitted weights."""
+    feat_today = _build_features(prepared.trade_date, or5_bar, list(prepared.day_hist))
+    x_te = _transform([feat_today], prepared.means, prepared.stds)[0]
+    p_move = _sigmoid(
+        prepared.bias_c + sum(prepared.weights_c[j] * x_te[j] for j in range(len(x_te)))
+    )
+    exp_bps = _clamped_exp(
+        prepared.bias_r + sum(prepared.weights_r[j] * x_te[j] for j in range(len(x_te)))
+    )
+    allow = p_move >= prepared.cutoff
+    return LiveGateDecision(
+        trade_date=prepared.trade_date,
+        threshold_bps=prepared.threshold_bps,
+        cutoff=prepared.cutoff,
+        p_move=p_move,
+        expected_excursion_bps=exp_bps,
+        allow_trade=allow,
+        train_days=prepared.train_days,
+        reason="GATE_PASS" if allow else "GATE_BELOW_CUTOFF",
+    )
+
+
 def score_live_day(
     history_bars: Sequence[Bar5m],
     trade_d: date,
@@ -663,6 +793,7 @@ def score_live_day(
     skip_weekdays: tuple[int, ...] = (),
     min_train_days: int = 250,
     l2_reg: float = 10.0,
+    ridge_l2: float = 20.0,
 ) -> LiveGateDecision:
     """Score today's 09:15-09:20 OR5 bar strictly against completed prior days."""
     if trade_d.weekday() in skip_weekdays:
@@ -676,56 +807,25 @@ def score_live_day(
             train_days=0,
             reason="SKIPPED_WEEKDAY",
         )
-    prior_bars = [b for b in history_bars if b.ts_ist.date() < trade_d]
-    samples = build_daily_samples(prior_bars, skip_weekdays=skip_weekdays)
-    if len(samples) < min_train_days:
-        return LiveGateDecision(
-            trade_date=trade_d,
-            threshold_bps=threshold_bps,
-            cutoff=cutoff,
-            p_move=0.0,
-            expected_excursion_bps=0.0,
-            allow_trade=False,
-            train_days=len(samples),
-            reason="INSUFFICIENT_HISTORY",
-        )
-    by_day: dict[date, list[Bar5m]] = {}
-    for b in prior_bars:
-        by_day.setdefault(b.ts_ist.date(), []).append(b)
-    sorted_days = sorted(by_day.keys())
-    if len(sorted_days) < 20:
-        return LiveGateDecision(
-            trade_date=trade_d,
-            threshold_bps=threshold_bps,
-            cutoff=cutoff,
-            p_move=0.0,
-            expected_excursion_bps=0.0,
-            allow_trade=False,
-            train_days=len(samples),
-            reason="INSUFFICIENT_RECENT_DAYS",
-        )
-    day_hist = [_day_summary(by_day[d]) for d in sorted_days[-20:]]
-    feat_today = _build_features(trade_d, or5_bar, day_hist)
-
-    x_tr_raw = [s.features for s in samples]
-    y_cls = [1 if s.max_excursion_bps >= threshold_bps else 0 for s in samples]
-    y_reg = [math.log(max(s.max_excursion_bps, 1.0)) for s in samples]
-    means, stds = _fit_scaler(x_tr_raw)
-    x_tr = _transform(x_tr_raw, means, stds)
-    x_te = _transform([feat_today], means, stds)[0]
-
-    bias_c, w_c = fit_logistic_l2(x_tr, y_cls, l2_reg=l2_reg)
-    p_move = _sigmoid(bias_c + sum(w_c[j] * x_te[j] for j in range(len(w_c))))
-    bias_r, w_r = fit_ridge(x_tr, y_reg, l2_reg=20.0)
-    exp_bps = math.exp(bias_r + sum(w_r[j] * x_te[j] for j in range(len(w_r))))
-    allow = p_move >= cutoff
-    return LiveGateDecision(
-        trade_date=trade_d,
+    prepared = prepare_live_move_gate(
+        history_bars,
+        trade_d,
         threshold_bps=threshold_bps,
         cutoff=cutoff,
-        p_move=p_move,
-        expected_excursion_bps=exp_bps,
-        allow_trade=allow,
-        train_days=len(samples),
-        reason="GATE_PASS" if allow else "GATE_BELOW_CUTOFF",
+        skip_weekdays=skip_weekdays,
+        min_train_days=min_train_days,
+        l2_reg=l2_reg,
+        ridge_l2=ridge_l2,
     )
+    if prepared is None:
+        return LiveGateDecision(
+            trade_date=trade_d,
+            threshold_bps=threshold_bps,
+            cutoff=cutoff,
+            p_move=0.0,
+            expected_excursion_bps=0.0,
+            allow_trade=False,
+            train_days=0,
+            reason="INSUFFICIENT_HISTORY",
+        )
+    return score_prepared_gate(prepared, or5_bar)

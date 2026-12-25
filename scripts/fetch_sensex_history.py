@@ -24,6 +24,11 @@ class _CandleClient(Protocol):
     def getCandleData(self, payload: dict[str, str], /) -> object: ...
 
 
+def _is_rate_error(text: str) -> bool:
+    low = text.lower()
+    return any(k in low for k in ("rate", "429", "throttl", "too many"))
+
+
 def _fetch_chunk(
     client: _CandleClient,
     start_d: date,
@@ -44,7 +49,7 @@ def _fetch_chunk(
         try:
             resp = client.getCandleData(payload)
         except Exception as exc:  # noqa: BLE001 — SmartAPI raises custom DataException on 403
-            if "rate" in str(exc).lower() and attempt < 3:
+            if _is_rate_error(str(exc)) and attempt < 3:
                 print(f"  rate-limited on {start_d}..{end_d}, backing off {backoff:.1f}s")
                 backoff *= 2.0
                 continue
@@ -57,13 +62,13 @@ def _fetch_chunk(
             return list(resp["data"])
         msg = resp.get("message", "") if isinstance(resp, dict) else str(resp)
         code = resp.get("errorcode", "") if isinstance(resp, dict) else ""
-        if "rate" in str(msg).lower() and attempt < 3:
+        if _is_rate_error(str(msg)) and attempt < 3:
             backoff *= 2.0
             continue
         if isinstance(resp, dict) and (resp.get("status") is False or code):
             raise RuntimeError(f"SmartAPI candle error {code} on {start_d}..{end_d}: {msg}")
-        return []
-    return []
+        raise RuntimeError(f"Malformed candle response on {start_d}..{end_d}: {msg}")
+    raise RuntimeError(f"Rate-limit retries exhausted for {start_d}..{end_d}")
 
 
 def fetch_sensex_history(
@@ -76,6 +81,8 @@ def fetch_sensex_history(
     sleep_sec: float = 1.0,
 ) -> int:
     """Download BSE Sensex spot OHLC candles safely into a deduplicated CSV."""
+    if start_date > end_date:
+        raise ValueError(f"start_date ({start_date}) must be <= end_date ({end_date})")
     b_cfg, _ = load_broker_config_from_env(env_file)
     root_url = (
         "https://apiconnect-v2.angelone.in"
@@ -106,6 +113,9 @@ def fetch_sensex_history(
     finally:
         with contextlib.suppress(Exception):
             client.terminateSession(b_cfg.client_code)
+
+    if not rows_by_ts and out_path.exists() and out_path.stat().st_size > 0:
+        raise RuntimeError(f"Refusing to overwrite non-empty {out_path} with 0 rows")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(

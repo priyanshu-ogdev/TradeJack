@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from algotrader.costs import round_to_tick
 from algotrader.models import DepthLevel, Side
 
 __all__ = [
@@ -81,6 +82,28 @@ class PaperExecutionStats:
     total_slippage_paise: int
 
 
+def _compute_sweep_price(
+    last_px: int,
+    side: Side,
+    residual_sweep_bps: int,
+    tick_size_paise: int,
+) -> int:
+    adj = (last_px * residual_sweep_bps) // 10_000
+    if residual_sweep_bps > 0 and adj == 0:
+        adj = tick_size_paise
+    if side is Side.BUY:
+        return round_to_tick(last_px + adj, tick_size_paise, mode="up")
+    return round_to_tick(max(tick_size_paise, last_px - adj), tick_size_paise, mode="down")
+
+
+def _level_exceeds_limit(level_px: int, side: Side, limit_paise: int) -> bool:
+    if limit_paise <= 0:
+        return False
+    return (side is Side.BUY and level_px > limit_paise) or (
+        side is Side.SELL and level_px < limit_paise
+    )
+
+
 def walk_order_book(
     levels: Sequence[DepthLevel],
     qty: int,
@@ -88,6 +111,7 @@ def walk_order_book(
     *,
     limit_paise: int = 0,
     residual_sweep_bps: int = 0,
+    tick_size_paise: int = 5,
 ) -> tuple[int, int]:
     """Walk 5-level depth to compute (filled_qty, vwap_paise).
 
@@ -96,6 +120,10 @@ def walk_order_book(
     (limit_paise == 0), any quantity exceeding the 5 visible levels fills at the
     worst visible price plus an adverse residual_sweep_bps penalty.
     """
+    if limit_paise < 0:
+        raise ValueError(f"limit_paise must be >= 0, got {limit_paise}")
+    if tick_size_paise <= 0:
+        raise ValueError(f"tick_size_paise must be > 0, got {tick_size_paise}")
     if qty <= 0 or not levels:
         return 0, 0
     valid = [lv for lv in levels if lv.price_paise > 0 and lv.qty > 0]
@@ -109,13 +137,8 @@ def walk_order_book(
     value = 0
     last_px = ordered[0].price_paise
     for lv in ordered:
-        if remaining <= 0:
+        if remaining <= 0 or _level_exceeds_limit(lv.price_paise, side, limit_paise):
             break
-        if limit_paise > 0:
-            if side is Side.BUY and lv.price_paise > limit_paise:
-                break
-            if side is Side.SELL and lv.price_paise < limit_paise:
-                break
         take = min(remaining, lv.qty)
         filled += take
         value += take * lv.price_paise
@@ -123,14 +146,14 @@ def walk_order_book(
         last_px = lv.price_paise
 
     if remaining > 0 and limit_paise == 0:
-        adj = (last_px * residual_sweep_bps) // 10_000
-        sweep_px = last_px + adj if side is Side.BUY else max(5, last_px - adj)
+        sweep_px = _compute_sweep_price(last_px, side, residual_sweep_bps, tick_size_paise)
         filled += remaining
         value += remaining * sweep_px
 
     if filled <= 0:
         return 0, 0
-    return filled, value // filled
+    vwap = (value + filled - 1) // filled if side is Side.BUY else value // filled
+    return filled, vwap
 
 
 def apply_size_impact_paise(
@@ -142,15 +165,16 @@ def apply_size_impact_paise(
     tick_size_paise: int,
 ) -> int:
     """Apply extra adverse market impact proportional to order size above 1 lot."""
+    if tick_size_paise <= 0:
+        raise ValueError(f"tick_size_paise must be > 0, got {tick_size_paise}")
     if impact_bps_per_lot <= 0 or lot_size <= 0 or qty <= lot_size:
         return price_paise
     extra_lots = max(0, (qty - 1) // lot_size)
     adj_bps = extra_lots * impact_bps_per_lot
     adj = (price_paise * adj_bps) // 10_000
-    raw = price_paise + adj if side is Side.BUY else max(tick_size_paise, price_paise - adj)
-    rem = raw % tick_size_paise
-    if rem == 0:
-        return raw
-    if side is Side.BUY:
-        return raw + (tick_size_paise - rem)
-    return max(tick_size_paise, raw - rem)
+    raw = (
+        max(tick_size_paise, price_paise + adj)
+        if side is Side.BUY
+        else max(tick_size_paise, price_paise - adj)
+    )
+    return round_to_tick(raw, tick_size_paise, mode="up" if side is Side.BUY else "down")

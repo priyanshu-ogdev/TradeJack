@@ -115,6 +115,24 @@ class StrangleEngine:
             phase=StranglePhase.IDLE, trade_date=trade_date, is_expiry_day=is_expiry_day
         )
 
+    def set_lots(self, lots: int) -> None:
+        """Update target lot count without clearing live LTP/trailing-SL cooldown caches."""
+        if lots <= 0:
+            raise ValueError(f"lots must be positive, got {lots}")
+        self._cfg = replace(self._cfg, lots=lots)
+
+    def mark_entry_rejected(
+        self,
+        state: StrangleState,
+        leg_side: OptionType,
+    ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
+        """Close an entry leg rejected before receiving an order ID and unwind any open sibling."""
+        leg = state.ce_leg if leg_side is OptionType.CE else state.pe_leg
+        sibling = state.pe_leg if leg_side is OptionType.CE else state.ce_leg
+        if leg is None or leg.status is not LegStatus.ENTRY_PENDING:
+            return state, ()
+        return self._on_entry_failed(state, leg_side, leg, sibling)
+
     def request_entry(
         self,
         state: StrangleState,
@@ -712,26 +730,33 @@ class StrangleEngine:
     ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
         if leg.status is not LegStatus.ENTRY_PENDING:
             return state, ()
-        if update.status is OrderStatus.OPEN and update.filled_qty > leg.entry_filled_qty:
-            # Record incremental partial fill on entry while keeping ENTRY_PENDING active.
-            delta = update.filled_qty - leg.entry_filled_qty
-            if update.avg_price_paise > 0:
-                new_val = update.filled_qty * update.avg_price_paise
-                avg_px = new_val // update.filled_qty
-                buy_chg = compute_order_charges_paise(
-                    Side.BUY, delta * update.avg_price_paise, self._costs
-                )
-                updated_leg = replace(
-                    leg,
-                    entry_filled_qty=update.filled_qty,
-                    entry_filled_value_paise=new_val,
-                    entry_price_paise=avg_px,
-                    highest_ltp_paise=max(leg.highest_ltp_paise, avg_px),
-                )
-                return replace(
-                    self._with_leg(state, leg_side, updated_leg),
-                    charges_paise=state.charges_paise + buy_chg,
-                ), ()
+        if (
+            update.status is OrderStatus.OPEN
+            and update.filled_qty > leg.entry_filled_qty
+            and update.avg_price_paise > 0
+        ):
+            # Record cumulative partial fill on entry while keeping ENTRY_PENDING active.
+            new_val = update.filled_qty * update.avg_price_paise
+            val_delta = max(0, new_val - leg.entry_filled_value_paise)
+            avg_px = new_val // update.filled_qty
+            buy_chg = compute_order_charges_paise(
+                Side.BUY,
+                val_delta,
+                self._costs,
+                include_flat_brokerage=(leg.entry_filled_qty == 0),
+            )
+            updated_leg = replace(
+                leg,
+                entry_filled_qty=update.filled_qty,
+                entry_filled_value_paise=new_val,
+                entry_price_paise=avg_px,
+                highest_ltp_paise=max(leg.highest_ltp_paise, avg_px),
+                buy_order_count=max(1, leg.buy_order_count),
+            )
+            return replace(
+                self._with_leg(state, leg_side, updated_leg),
+                charges_paise=state.charges_paise + buy_chg,
+            ), ()
         if update.status is OrderStatus.COMPLETE:
             return self._on_entry_complete(state, leg_side, leg, update)
         if update.status in (OrderStatus.REJECTED, OrderStatus.CANCELLED):
@@ -753,8 +778,17 @@ class StrangleEngine:
             # Never construct a Rs 0.05 SL or book fake profit before broker reports fill price.
             return state, ()
         new_qty_delta = max(0, fill_qty - leg.entry_filled_qty)
+        new_val = fill_qty * entry_px
+        val_delta = (
+            max(0, new_val - leg.entry_filled_value_paise) if leg.entry_filled_qty > 0 else new_val
+        )
         buy_charges = (
-            compute_order_charges_paise(Side.BUY, new_qty_delta * entry_px, self._costs)
+            compute_order_charges_paise(
+                Side.BUY,
+                val_delta,
+                self._costs,
+                include_flat_brokerage=(leg.entry_filled_qty == 0),
+            )
             if new_qty_delta > 0
             else 0
         )
@@ -884,7 +918,7 @@ class StrangleEngine:
         if update.status is OrderStatus.OPEN:
             if update.filled_qty > 0:
                 next_state, updated_leg = self._apply_partial_exit_fill(
-                    state, leg_side, leg, update, increment_order_count=False
+                    state, leg_side, leg, update, increment_order_count=True
                 )
                 return self._with_leg(next_state, leg_side, updated_leg), ()
             return state, ()
@@ -908,14 +942,25 @@ class StrangleEngine:
     ) -> tuple[StrangleState, LegPosition]:
         is_sl = update.order_id == leg.sl_order_id
         already = leg.sl_filled_qty if is_sl else leg.exit_filled_qty
+        prev_val = leg.sl_filled_value_paise if is_sl else leg.exit_filled_value_paise
         cum_fill = update.filled_qty
+        exit_px = update.avg_price_paise
         delta_qty = max(0, cum_fill - already)
         partial_qty = min(delta_qty, leg.qty)
-        if partial_qty <= 0:
+        if partial_qty <= 0 or exit_px <= 0:
             return state, leg
-        exit_px = update.avg_price_paise
-        sell_charges = compute_order_charges_paise(Side.SELL, partial_qty * exit_px, self._costs)
-        gross_pnl = (exit_px - leg.entry_price_paise) * partial_qty
+        new_ord_qty = already + partial_qty
+        new_ord_val = (
+            cum_fill * exit_px if cum_fill == new_ord_qty else prev_val + partial_qty * exit_px
+        )
+        val_delta = max(0, new_ord_val - prev_val)
+        sell_charges = compute_order_charges_paise(
+            Side.SELL,
+            val_delta,
+            self._costs,
+            include_flat_brokerage=(already == 0),
+        )
+        gross_pnl = val_delta - partial_qty * leg.entry_price_paise
         next_state = replace(
             state,
             realized_pnl_paise=state.realized_pnl_paise + gross_pnl,
@@ -923,10 +968,12 @@ class StrangleEngine:
         )
         remaining = leg.qty - partial_qty
         cum_qty = leg.closed_exit_qty + partial_qty
-        cum_val = leg.closed_exit_value_paise + partial_qty * exit_px
-        new_sl_filled = (already + partial_qty) if is_sl else leg.sl_filled_qty
-        new_ex_filled = (already + partial_qty) if not is_sl else leg.exit_filled_qty
-        new_sell_cnt = leg.sell_order_count + (1 if increment_order_count else 0)
+        cum_val = leg.closed_exit_value_paise + val_delta
+        new_sl_filled = new_ord_qty if is_sl else leg.sl_filled_qty
+        new_sl_val = new_ord_val if is_sl else leg.sl_filled_value_paise
+        new_ex_filled = new_ord_qty if not is_sl else leg.exit_filled_qty
+        new_ex_val = new_ord_val if not is_sl else leg.exit_filled_value_paise
+        new_sell_cnt = leg.sell_order_count + (1 if (increment_order_count and already == 0) else 0)
         if remaining <= 0:
             reason = leg.exit_reason or (
                 ExitReason.TRAILING_SL if leg.trail_active else ExitReason.STOP_LOSS
@@ -944,9 +991,11 @@ class StrangleEngine:
                 closed_exit_value_paise=cum_val,
                 exit_order_is_limit=False,
                 sl_filled_qty=new_sl_filled,
+                sl_filled_value_paise=new_sl_val,
                 exit_filled_qty=new_ex_filled,
+                exit_filled_value_paise=new_ex_val,
                 pending_cancel_order_id=None,
-                sell_order_count=new_sell_cnt,
+                sell_order_count=leg.sell_order_count + (1 if already == 0 else 0),
             )
             next_state = self._with_leg(next_state, leg_side, closed_leg)
             return replace(
@@ -957,11 +1006,13 @@ class StrangleEngine:
         return next_state, replace(
             leg,
             qty=remaining,
-            exit_price_paise=exit_px,
+            exit_price_paise=cum_val // cum_qty if cum_qty > 0 else exit_px,
             closed_exit_qty=cum_qty,
             closed_exit_value_paise=cum_val,
             sl_filled_qty=new_sl_filled,
+            sl_filled_value_paise=new_sl_val,
             exit_filled_qty=new_ex_filled,
+            exit_filled_value_paise=new_ex_val,
             sell_order_count=new_sell_cnt,
         )
 
@@ -1031,23 +1082,37 @@ class StrangleEngine:
     ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
         is_sl = update.order_id == leg.sl_order_id
         already = leg.sl_filled_qty if is_sl else leg.exit_filled_qty
+        prev_val = leg.sl_filled_value_paise if is_sl else leg.exit_filled_value_paise
         exit_px = update.avg_price_paise
+        if exit_px <= 0:
+            # Never book a fake -100% loss on a transient zero averageprice snapshot.
+            return state, ()
         raw_delta = max(0, update.filled_qty - already) if update.filled_qty > 0 else leg.qty
         fill_qty = min(raw_delta, leg.qty)
         if fill_qty <= 0 and leg.qty > 0 and update.filled_qty < leg.qty:
             # Cumulative count still leaves shares open; wait for remaining fills.
             return state, ()
+        new_ord_qty = already + fill_qty
+        new_ord_val = (
+            update.filled_qty * exit_px
+            if (update.filled_qty > 0 and update.filled_qty == new_ord_qty)
+            else prev_val + fill_qty * exit_px
+        )
+        val_delta = max(0, new_ord_val - prev_val) if fill_qty > 0 else 0
         sell_charges = (
-            compute_order_charges_paise(Side.SELL, fill_qty * exit_px, self._costs)
+            compute_order_charges_paise(
+                Side.SELL, val_delta, self._costs, include_flat_brokerage=(already == 0)
+            )
             if fill_qty > 0
             else 0
         )
-        gross_pnl = (exit_px - leg.entry_price_paise) * fill_qty
+        gross_pnl = val_delta - fill_qty * leg.entry_price_paise
+        new_sell_cnt = leg.sell_order_count + (1 if (fill_qty > 0 and already == 0) else 0)
         reason = leg.exit_reason or (
             ExitReason.TRAILING_SL if leg.trail_active else ExitReason.STOP_LOSS
         )
         cum_qty = leg.closed_exit_qty + fill_qty
-        cum_val = leg.closed_exit_value_paise + fill_qty * exit_px
+        cum_val = leg.closed_exit_value_paise + val_delta
         avg_exit_px = cum_val // cum_qty if cum_qty > 0 else exit_px
         remaining = leg.qty - fill_qty
         if remaining > 0 and update.filled_qty > 0:
@@ -1059,10 +1124,12 @@ class StrangleEngine:
                 closed_exit_value_paise=cum_val,
                 sl_order_id=None if is_sl else leg.sl_order_id,
                 exit_order_id=None if not is_sl else leg.exit_order_id,
-                sl_filled_qty=(already + fill_qty) if is_sl else leg.sl_filled_qty,
-                exit_filled_qty=(already + fill_qty) if not is_sl else leg.exit_filled_qty,
+                sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
+                sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
+                exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
+                exit_filled_value_paise=new_ord_val if not is_sl else leg.exit_filled_value_paise,
                 pending_cancel_order_id=None,
-                sell_order_count=leg.sell_order_count + 1,
+                sell_order_count=new_sell_cnt,
             )
             return self._with_leg(
                 replace(
@@ -1085,10 +1152,12 @@ class StrangleEngine:
             closed_exit_qty=cum_qty,
             closed_exit_value_paise=cum_val,
             exit_order_is_limit=False,
-            sl_filled_qty=(already + fill_qty) if is_sl else leg.sl_filled_qty,
-            exit_filled_qty=(already + fill_qty) if not is_sl else leg.exit_filled_qty,
+            sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
+            sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
+            exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
+            exit_filled_value_paise=new_ord_val if not is_sl else leg.exit_filled_value_paise,
             pending_cancel_order_id=None,
-            sell_order_count=leg.sell_order_count + 1,
+            sell_order_count=new_sell_cnt,
         )
         next_state = self._with_leg(
             replace(

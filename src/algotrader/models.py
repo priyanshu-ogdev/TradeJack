@@ -148,7 +148,9 @@ class LegPosition:
     entry_filled_qty: int = 0
     entry_filled_value_paise: int = 0
     sl_filled_qty: int = 0
+    sl_filled_value_paise: int = 0
     exit_filled_qty: int = 0
+    exit_filled_value_paise: int = 0
     entry_tag: str = ""
     sl_tag: str = ""
     exit_tag: str = ""

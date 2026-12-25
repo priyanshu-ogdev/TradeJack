@@ -136,7 +136,7 @@ def fetch_public_ipv4(timeout_sec: float = 3.0) -> str:
                 return ip_text
         except (urllib.error.URLError, OSError, ValueError) as exc:
             last_err = exc
-    raise PermissionError(f"Failed to verify public IPv4 address: {last_err}")
+    raise ConnectionError(f"Failed to reach public IPv4 echo endpoints: {last_err}")
 
 
 def fetch_public_ipv6(timeout_sec: float = 3.0) -> str | None:
@@ -210,7 +210,11 @@ class DailyRiskGuard:
         self._kill_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             st = os.lstat(self._kill_path)
-            if stat.S_ISLNK(st.st_mode):
+            is_reparse = bool(
+                getattr(st, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+            )
+            if stat.S_ISLNK(st.st_mode) or is_reparse:
                 raise PermissionError(f"Refusing to follow symlink KILL_SWITCH: {self._kill_path}")
         except FileNotFoundError:
             pass

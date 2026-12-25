@@ -37,7 +37,14 @@ from algotrader.models import (
     StrangleState,
     Tick,
 )
-from algotrader.move_gate import Bar5m, LiveGateDecision, load_5m_bars_csv, score_live_day
+from algotrader.move_gate import (
+    Bar5m,
+    LiveGateDecision,
+    PreparedMoveGate,
+    load_5m_bars_csv,
+    prepare_live_move_gate,
+    score_prepared_gate,
+)
 from algotrader.reconcile import reconcile_full_broker_snapshot
 from algotrader.risk_guard import DailyRiskGuard
 from algotrader.runtime import (
@@ -47,15 +54,15 @@ from algotrader.runtime import (
     is_market_hours_ist,
 )
 from algotrader.scrip_master import SensexScripMaster
-from algotrader.sizing import allocate_strangle_lots
+from algotrader.sizing import allocate_strangle_lots, compute_total_buy_cost_paise
 from algotrader.state_store import JsonStateStore, reconcile_with_broker_snapshot
 from algotrader.strategy import StrangleEngine
 
 logger = logging.getLogger(__name__)
 _OR5_START_SEC = 9 * 3600 + 15 * 60
 _OR5_END_SEC = 9 * 3600 + 20 * 60
+_OR5_LATE_START_SEC = 9 * 3600 + 16 * 60
 _ONE_SEC_NS = 1_000_000_000
-_CANCEL_RECHECK_NS = 1_000_000_000
 _CANCEL_ALERT_NS = 5_000_000_000
 
 
@@ -96,6 +103,7 @@ class SessionConfig:
     enforce_market_hours: bool = True
     sizing: CapitalSizingConfig | None = None
     move_gate: MoveGateConfig | None = None
+    market_data_client: object | None = None
 
 
 class TradingSessionRunner:
@@ -133,6 +141,7 @@ class TradingSessionRunner:
         self._move_gate_cfg = session_config.move_gate
         self._master = scrip_master
         self._broker = broker
+        self._md_client = session_config.market_data_client or broker
         self._store = state_store
         self._ledger = ledger
         self._risk = DailyRiskGuard(session_config.risk)
@@ -144,18 +153,35 @@ class TradingSessionRunner:
         self._last_poll_ns = 0
         self._last_reconcile_ns = 0
         self._last_rest_poll_ns = 0
+        self._last_ist_sec = -1
         self._reconcile_needed = False
+        self._boot_nonce = f"{(time.time_ns() // 1_000_000) & 0xFFFF:04x}"
         self._tag_seq: dict[tuple[OptionType, OrderSlot], int] = {}
         self._or5_prices: list[float] = []
+        self._or5_ws_count = 0
+        self._or5_rest_count = 0
+        self._or5_first_sec = -1
         self._gate_decision: LiveGateDecision | None = None
         self._gate_history: list[Bar5m] | None = None
-        if self._move_gate_cfg is not None:
-            try:
-                self._gate_history = load_5m_bars_csv(self._move_gate_cfg.history_csv)
-            except (OSError, ValueError) as exc:
-                self._health.record_alert(f"MOVE_GATE_LOAD_FAILED: {exc}")
-                logger.warning("Move-gate CSV failed to load: %s", exc)
+        self._prepared_gate: PreparedMoveGate | None = None
+        self._init_move_gate()
         self._state = self._restore_and_reconcile()
+
+    def _init_move_gate(self) -> None:
+        if self._move_gate_cfg is None:
+            return
+        try:
+            self._gate_history = load_5m_bars_csv(self._move_gate_cfg.history_csv)
+            self._prepared_gate = prepare_live_move_gate(
+                self._gate_history,
+                self._trade_date,
+                threshold_bps=self._move_gate_cfg.threshold_bps,
+                cutoff=self._move_gate_cfg.cutoff,
+                skip_weekdays=self._move_gate_cfg.skip_weekdays,
+            )
+        except (OSError, ValueError) as exc:
+            self._health.record_alert(f"MOVE_GATE_LOAD_FAILED: {exc}")
+            logger.warning("Move-gate CSV failed to load: %s", exc)
 
     @property
     def state(self) -> StrangleState:
@@ -187,6 +213,27 @@ class TradingSessionRunner:
             self._broker, "fetch_positions"
         )
 
+    def _seed_tag_seq_from_state(self, state: StrangleState) -> None:
+        for side, leg in ((OptionType.CE, state.ce_leg), (OptionType.PE, state.pe_leg)):
+            if leg is None:
+                continue
+            for slot, tag in (
+                (OrderSlot.ENTRY, leg.entry_tag),
+                (OrderSlot.SL, leg.sl_tag),
+                (OrderSlot.EXIT, leg.exit_tag),
+            ):
+                if not tag:
+                    continue
+                digits = ""
+                for ch in reversed(tag):
+                    if ch.isdigit():
+                        digits = ch + digits
+                    else:
+                        break
+                if digits:
+                    key = (side, slot)
+                    self._tag_seq[key] = max(self._tag_seq.get(key, 0), int(digits))
+
     def _restore_and_reconcile(self) -> StrangleState:
         loaded = self._store.load() if self._store is not None else None
         is_same_day = loaded is not None and loaded.trade_date == self._trade_date.isoformat()
@@ -196,15 +243,23 @@ class TradingSessionRunner:
             and self._product_type == "CARRYFORWARD"
             and self._has_open_exposure(loaded)
         )
+        connected = bool(getattr(self._broker, "is_connected", True))
         if loaded is None or (not is_same_day and not carry_open):
             is_exp = self._is_trade_date_expiry()
             base_state = self._engine.initial_state(
                 self._trade_date.isoformat(), is_expiry_day=is_exp
             )
             if self._supports_full_reconcile():
-                base_state = self._reconcile_state_snapshot(base_state, allow_repairs=False)
+                if connected:
+                    base_state = self._reconcile_state_snapshot(base_state, allow_repairs=False)
+                else:
+                    self._reconcile_needed = True
             return base_state
 
+        self._seed_tag_seq_from_state(loaded)
+        if not connected:
+            self._reconcile_needed = True
+            return loaded
         reconciled = self._reconcile_state_snapshot(loaded, allow_repairs=True)
         if self._risk.is_kill_switch_active(force=True):
             reconciled, sq_intents = self._engine.force_squareoff(
@@ -326,7 +381,11 @@ class TradingSessionRunner:
         attempt = self._tag_seq.get(key, 0) + 1
         self._tag_seq[key] = attempt
         tag = intent.order_tag or build_order_tag(
-            self._trade_date.isoformat(), intent.leg_side, slot, attempt
+            self._trade_date.isoformat(),
+            intent.leg_side,
+            slot,
+            attempt,
+            boot_nonce=self._boot_nonce,
         )
         tagged_intent = replace(intent, order_tag=tag)
         leg = state.ce_leg if intent.leg_side is OptionType.CE else state.pe_leg
@@ -360,6 +419,9 @@ class TradingSessionRunner:
         for raw in intents:
             cur, t_int = self._tag_intent_and_state(cur, raw)
             tagged.append(t_int)
+        # Persist assigned order tags BEFORE any broker write for crash correlation.
+        if cur is not state:
+            self._save_state(cur)
 
         next_state, failures = dispatch_intents_safe(
             self._engine,
@@ -376,6 +438,42 @@ class TradingSessionRunner:
     def _enqueue_if_retryable(self, intent: OrderIntent, ts_ns: int) -> None:
         if self._pending.enqueue(intent, ts_ns):
             self._health.pending_retries_enqueued += 1
+
+    def _handle_rejected_order(self, intent: OrderIntent, ts_ns: int) -> None:
+        if intent.intent_type is IntentType.PLACE_SL:
+            self._state, ex_int = self._engine.force_squareoff(
+                self._state, ExitReason.SL_REJECTED_EXIT
+            )
+            if ex_int:
+                self._dispatch_resilient(self._state, ex_int, ts_ns)
+            return
+        if intent.intent_type is IntentType.PLACE_ENTRY:
+            self._state, sib_int = self._engine.mark_entry_rejected(self._state, intent.leg_side)
+            if sib_int:
+                self._dispatch_resilient(self._state, sib_int, ts_ns)
+            return
+        if intent.intent_type is IntentType.CANCEL_ORDER:
+            self._reconcile_needed = True
+            return
+        if intent.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND):
+            leg = self._state.ce_leg if intent.leg_side is OptionType.CE else self._state.pe_leg
+            if leg is None or leg.status is LegStatus.CLOSED:
+                return
+            if leg.exit_retries >= self._cfg.max_exit_retries:
+                self._health.record_alert("EXIT_ORDER_RETRIES_EXHAUSTED")
+                self._state = replace(
+                    self._state,
+                    phase=StranglePhase.HALTED,
+                    halt_reason="EXIT_ORDER_RETRIES_EXHAUSTED",
+                )
+                return
+            bumped = replace(leg, exit_retries=leg.exit_retries + 1)
+            self._state = (
+                replace(self._state, ce_leg=bumped)
+                if intent.leg_side is OptionType.CE
+                else replace(self._state, pe_leg=bumped)
+            )
+            self._enqueue_if_retryable(intent, ts_ns)
 
     def _handle_dispatch_failure(
         self,
@@ -416,12 +514,7 @@ class TradingSessionRunner:
         if isinstance(exc, BrokerRejectedError):
             self._health.record_alert(f"ORDER_REJECTED: {intent.intent_type} {exc}")
             logger.error("Broker rejected %s: %s", intent.intent_type, exc)
-            if intent.intent_type is IntentType.PLACE_SL:
-                self._state, ex_int = self._engine.force_squareoff(
-                    self._state, ExitReason.SL_REJECTED_EXIT
-                )
-                if ex_int:
-                    self._dispatch_resilient(self._state, ex_int, ts_ns)
+            self._handle_rejected_order(intent, ts_ns)
             return
         logger.error("Unexpected dispatch error for %s: %s", intent.intent_type, exc)
         if intent.intent_type in (
@@ -432,20 +525,30 @@ class TradingSessionRunner:
         ):
             self._enqueue_if_retryable(intent, ts_ns)
 
+    def _should_skip_pending_intent(self, leg: LegPosition, intent: OrderIntent) -> bool:
+        if leg.status is LegStatus.CLOSED:
+            return True
+        if intent.intent_type is IntentType.PLACE_ENTRY and leg.entry_order_id is not None:
+            return True
+        if intent.intent_type is IntentType.PLACE_SL and leg.sl_order_id is not None:
+            return True
+        if (
+            intent.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND)
+            and leg.exit_order_id is not None
+        ):
+            return True
+        if intent.intent_type is IntentType.CANCEL_ORDER:
+            active_ids = (leg.entry_order_id, leg.sl_order_id, leg.exit_order_id)
+            return intent.order_id is None or intent.order_id not in active_ids
+        return False
+
     def _drain_pending_intents(self, now_ns: int) -> None:
         due = self._pending.pop_due(now_ns)
         for item in due:
             leg = (
                 self._state.ce_leg if item.intent.leg_side is OptionType.CE else self._state.pe_leg
             )
-            if leg is None or leg.status is LegStatus.CLOSED:
-                continue
-            if item.intent.intent_type is IntentType.PLACE_SL and leg.sl_order_id is not None:
-                continue
-            if (
-                item.intent.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND)
-                and leg.exit_order_id is not None
-            ):
+            if leg is None or self._should_skip_pending_intent(leg, item.intent):
                 continue
             try:
                 next_state, failures = dispatch_intents_safe(
@@ -458,7 +561,23 @@ class TradingSessionRunner:
                 )
                 self._state = next_state
                 if not failures:
-                    self._health.pending_retries_succeeded += 1
+                    after_leg = (
+                        self._state.ce_leg
+                        if item.intent.leg_side is OptionType.CE
+                        else self._state.pe_leg
+                    )
+                    cancel_done = (
+                        item.intent.intent_type is not IntentType.CANCEL_ORDER
+                        or after_leg is None
+                        or item.intent.order_id
+                        not in (
+                            after_leg.entry_order_id,
+                            after_leg.sl_order_id,
+                            after_leg.exit_order_id,
+                        )
+                    )
+                    if cancel_done:
+                        self._health.pending_retries_succeeded += 1
                     continue
                 _, exc = failures[0]
                 if isinstance(exc, BrokerAmbiguousOrderError):
@@ -467,7 +586,9 @@ class TradingSessionRunner:
                 elif isinstance(exc, BrokerAuthError):
                     self._try_refresh_auth()
                     self._pending.enqueue(item.intent, now_ns, attempt=item.attempt + 1)
-                elif not isinstance(exc, BrokerRejectedError):
+                elif isinstance(exc, BrokerRejectedError):
+                    self._handle_rejected_order(item.intent, now_ns)
+                else:
                     self._pending.enqueue(item.intent, now_ns, attempt=item.attempt + 1)
             except Exception as exc:  # noqa: BLE001 — keep runner alive
                 self._health.broker_errors += 1
@@ -588,34 +709,44 @@ class TradingSessionRunner:
                 self._dispatch_resilient(self._state, (intent,), now_ns)
 
     def _check_ws_and_rest_fallback(self, now_ist_sec: int, now_ns: int) -> None:
-        consume_rc = getattr(self._broker, "consume_reconnected_flag", None)
+        md = self._md_client
+        rc_count = getattr(md, "ws_reconnect_count", None)
+        if isinstance(rc_count, int) and rc_count > self._health.ws_reconnects:
+            self._health.ws_reconnects = rc_count
+
+        consume_rc = getattr(md, "consume_reconnected_flag", None)
         if callable(consume_rc) and consume_rc():
             self._reconcile_needed = True
 
-        watchdog = getattr(self._broker, "check_ws_watchdog", None)
+        watchdog = getattr(md, "check_ws_watchdog", None)
         if callable(watchdog):
             watchdog(now_ist_sec, now_ns)
 
         if not is_market_hours_ist(now_ist_sec):
             return
-        last_ws_ns = getattr(self._broker, "ws_last_tick_ns", -1)
-        fetch_ltp = getattr(self._broker, "fetch_ltp_paise", None)
+        last_ws_ns = getattr(md, "ws_last_tick_ns", -1)
+        fetch_ltp = getattr(md, "fetch_ltp_paise", None)
         if last_ws_ns < 0 or not callable(fetch_ltp):
             return
         silent = last_ws_ns == 0 or (now_ns - last_ws_ns) >= self._rest_fallback_after_ns
         if not silent or (now_ns - self._last_rest_poll_ns) < self._rest_fallback_interval_ns:
             return
-        if not self._has_open_exposure(self._state) and not (
-            self._cfg.entry_start_sec <= now_ist_sec <= self._cfg.entry_end_sec
-        ):
+        need_or5 = (
+            self._move_gate_cfg is not None
+            and self._gate_decision is None
+            and _OR5_START_SEC <= now_ist_sec < _OR5_END_SEC
+        )
+        need_entry = self._cfg.entry_start_sec <= now_ist_sec <= self._cfg.entry_end_sec
+        if not self._has_open_exposure(self._state) and not need_entry and not need_or5:
             return
         self._last_rest_poll_ns = now_ns
         targets: list[tuple[str, str, str]] = [("BSE", "SENSEX", self._spot_token)]
-        targets.extend(
-            (leg.contract.exchange, leg.contract.symbol, leg.contract.token)
-            for leg in (self._state.ce_leg, self._state.pe_leg)
-            if leg is not None and leg.status is not LegStatus.CLOSED
-        )
+        if not (need_or5 and not self._has_open_exposure(self._state)):
+            targets.extend(
+                (leg.contract.exchange, leg.contract.symbol, leg.contract.token)
+                for leg in (self._state.ce_leg, self._state.pe_leg)
+                if leg is not None and leg.status is not LegStatus.CLOSED
+            )
         self._poll_rest_targets(targets, now_ist_sec)
 
     def _poll_rest_targets(
@@ -623,7 +754,7 @@ class TradingSessionRunner:
         targets: list[tuple[str, str, str]],
         now_ist_sec: int,
     ) -> None:
-        fetch_ltp = getattr(self._broker, "fetch_ltp_paise", None)
+        fetch_ltp = getattr(self._md_client, "fetch_ltp_paise", None)
         if not callable(fetch_ltp):
             return
         for exch, sym, tok in targets:
@@ -643,7 +774,14 @@ class TradingSessionRunner:
                         )
                     )
             except BrokerAuthError:
-                self._try_refresh_auth()
+                refresh = getattr(self._md_client, "refresh_session", None)
+                if callable(refresh):
+                    try:
+                        if refresh():
+                            self._health.auth_refreshes += 1
+                    except Exception as exc:  # noqa: BLE001 — keep runner alive
+                        self._health.broker_errors += 1
+                        logger.error("Market-data session refresh failed: %s", exc)
                 break
             except Exception as exc:  # noqa: BLE001 — fallback failure must never kill loop
                 self._health.broker_errors += 1
@@ -663,29 +801,35 @@ class TradingSessionRunner:
         prev_state = self._state
         now_ns = time.monotonic_ns()
         if now_ist_sec is not None:
+            self._last_ist_sec = now_ist_sec
             self._check_ws_and_rest_fallback(now_ist_sec, now_ns)
-        if self._risk.is_kill_switch_active(force=True):
+            now_ns = time.monotonic_ns()
+        kill_active = self._risk.is_kill_switch_active(force=True)
+        if kill_active:
             self._state, intents = self._engine.force_squareoff(self._state, ExitReason.KILL_SWITCH)
             if intents:
                 self._dispatch_resilient(self._state, intents, now_ns)
-            self._drain_pending_intents(now_ns)
-            self._persist_structural_change(prev_state)
-            return
-        if now_ist_sec is not None:
-            self._check_time_squareoff(now_ist_sec, now_ns, prev_state)
-        while True:
-            try:
-                tick = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            self.process_tick(tick)
-        self._state, gap_intents = self._engine.check_gap_escalation_timeouts(self._state, now_ns)
-        if gap_intents:
-            self._health.gap_escalations += 1
-            self._dispatch_resilient(self._state, gap_intents, now_ns)
-        self._check_mtm_daily_loss(now_ns)
+        else:
+            if now_ist_sec is not None:
+                self._check_time_squareoff(now_ist_sec, now_ns, prev_state)
+            while True:
+                try:
+                    tick = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                self.process_tick(tick)
+            now_ns = time.monotonic_ns()
+            self._state, gap_intents = self._engine.check_gap_escalation_timeouts(
+                self._state, now_ns
+            )
+            if gap_intents:
+                self._health.gap_escalations += 1
+                self._dispatch_resilient(self._state, gap_intents, now_ns)
+            self._check_mtm_daily_loss(now_ns)
         self._drain_pending_intents(now_ns)
+        now_ns = time.monotonic_ns()
         self._maybe_reconcile_periodic(now_ns)
+        now_ns = time.monotonic_ns()
         if self._last_poll_ns == 0 or (now_ns - self._last_poll_ns) >= self._order_poll_interval_ns:
             self._last_poll_ns = now_ns
             self.poll_open_orders(now_ns)
@@ -710,7 +854,7 @@ class TradingSessionRunner:
                 self._dispatch_resilient(self._state, intents, now_ns)
             self._persist_structural_change(prev_state)
 
-    def _compute_unrealized_pnl_paise(self) -> int:
+    def _compute_unrealized_pnl_paise(self, now_ns: int) -> int:
         unrealized = 0
         for leg in (self._state.ce_leg, self._state.pe_leg):
             if leg is None or leg.status is LegStatus.CLOSED:
@@ -724,7 +868,7 @@ class TradingSessionRunner:
             if qty <= 0 or leg.entry_price_paise <= 0:
                 continue
             quote = self._quotes.get(leg.contract.token)
-            if quote is None:
+            if quote is None or self._is_quote_stale(now_ns, quote.ts_ns):
                 continue
             mark_px = quote.bid_paise if quote.bid_paise > 0 else quote.ltp_paise
             if mark_px > 0:
@@ -736,7 +880,7 @@ class TradingSessionRunner:
         if self._state.phase in (StranglePhase.IDLE, StranglePhase.CLOSED, StranglePhase.HALTED):
             return
         net_realized = self._state.realized_pnl_paise - self._state.charges_paise
-        unrealized = self._compute_unrealized_pnl_paise()
+        unrealized = self._compute_unrealized_pnl_paise(ts_ns)
         if not self._risk.is_daily_loss_breached(net_realized, unrealized):
             return
         try:
@@ -750,53 +894,97 @@ class TradingSessionRunner:
         if breach_intents:
             self._dispatch_resilient(self._state, breach_intents, ts_ns)
 
+    def _missing_gate_decision(self, reason: str) -> LiveGateDecision:
+        cfg = self._move_gate_cfg
+        assert cfg is not None  # noqa: S101 — guarded by caller
+        return LiveGateDecision(
+            trade_date=self._trade_date,
+            threshold_bps=cfg.threshold_bps,
+            cutoff=cfg.cutoff,
+            p_move=0.0,
+            expected_excursion_bps=0.0,
+            allow_trade=cfg.fail_open,
+            train_days=0,
+            reason=reason,
+        )
+
+    def _evaluate_or5_decision(self) -> None:
+        assert self._move_gate_cfg is not None  # noqa: S101 — guarded by caller
+        if self._gate_history is None:
+            self._gate_decision = self._missing_gate_decision("NO_HISTORY_DATA")
+            return
+        if not self._or5_prices:
+            self._gate_decision = self._missing_gate_decision("NO_OR5_DATA")
+            return
+        if self._trade_date.weekday() in self._move_gate_cfg.skip_weekdays:
+            self._gate_decision = LiveGateDecision(
+                trade_date=self._trade_date,
+                threshold_bps=self._move_gate_cfg.threshold_bps,
+                cutoff=self._move_gate_cfg.cutoff,
+                p_move=0.0,
+                expected_excursion_bps=0.0,
+                allow_trade=False,
+                train_days=0,
+                reason="SKIPPED_WEEKDAY",
+            )
+            return
+        if self._prepared_gate is None:
+            self._gate_decision = self._missing_gate_decision("INSUFFICIENT_HISTORY")
+            return
+        if (
+            len(self._or5_prices) < 2
+            or self._or5_ws_count == 0
+            or self._or5_first_sec > _OR5_LATE_START_SEC
+        ):
+            logger.warning(
+                "OR5 quality degraded: ws=%d rest=%d first_sec=%d",
+                self._or5_ws_count,
+                self._or5_rest_count,
+                self._or5_first_sec,
+            )
+        bar = Bar5m(
+            ts_ist=datetime(
+                self._trade_date.year,
+                self._trade_date.month,
+                self._trade_date.day,
+                9,
+                15,
+                tzinfo=timezone(timedelta(hours=5, minutes=30)),
+            ),
+            open=self._or5_prices[0],
+            high=max(self._or5_prices),
+            low=min(self._or5_prices),
+            close=self._or5_prices[-1],
+        )
+        try:
+            self._gate_decision = score_prepared_gate(self._prepared_gate, bar)
+        except (ValueError, ZeroDivisionError, OverflowError) as exc:
+            self._health.record_alert(f"MOVE_GATE_SCORE_FAILED: {exc}")
+            logger.warning("Move-gate scoring failed: %s", exc)
+            self._gate_decision = self._missing_gate_decision("SCORE_FAILED")
+            return
+        logger.info(
+            "Move-gate decision: allow=%s p=%.3f exp=%.1fbps reason=%s",
+            self._gate_decision.allow_trade,
+            self._gate_decision.p_move,
+            self._gate_decision.expected_excursion_bps,
+            self._gate_decision.reason,
+        )
+
     def _record_spot_for_or5(self, tick: Tick) -> None:
         if self._move_gate_cfg is None or self._gate_decision is not None:
             return
         if _OR5_START_SEC <= tick.ist_sec_of_day < _OR5_END_SEC:
+            if self._or5_first_sec < 0:
+                self._or5_first_sec = tick.ist_sec_of_day
             self._or5_prices.append(tick.ltp_paise / 100.0)
-        elif tick.ist_sec_of_day >= _OR5_END_SEC:
-            if not self._or5_prices or self._gate_history is None:
-                self._gate_decision = LiveGateDecision(
-                    trade_date=self._trade_date,
-                    threshold_bps=self._move_gate_cfg.threshold_bps,
-                    cutoff=self._move_gate_cfg.cutoff,
-                    p_move=0.0,
-                    expected_excursion_bps=0.0,
-                    allow_trade=self._move_gate_cfg.fail_open,
-                    train_days=0,
-                    reason="NO_OR5_DATA",
-                )
-                return
-            bar = Bar5m(
-                ts_ist=datetime(
-                    self._trade_date.year,
-                    self._trade_date.month,
-                    self._trade_date.day,
-                    9,
-                    15,
-                    tzinfo=timezone(timedelta(hours=5, minutes=30)),
-                ),
-                open=self._or5_prices[0],
-                high=max(self._or5_prices),
-                low=min(self._or5_prices),
-                close=self._or5_prices[-1],
-            )
-            self._gate_decision = score_live_day(
-                self._gate_history,
-                self._trade_date,
-                bar,
-                threshold_bps=self._move_gate_cfg.threshold_bps,
-                cutoff=self._move_gate_cfg.cutoff,
-                skip_weekdays=self._move_gate_cfg.skip_weekdays,
-            )
-            logger.info(
-                "Move-gate decision: allow=%s p=%.3f exp=%.1fbps reason=%s",
-                self._gate_decision.allow_trade,
-                self._gate_decision.p_move,
-                self._gate_decision.expected_excursion_bps,
-                self._gate_decision.reason,
-            )
+            if tick.is_rest_fallback:
+                self._or5_rest_count += 1
+            else:
+                self._or5_ws_count += 1
+            return
+        if tick.ist_sec_of_day >= _OR5_END_SEC:
+            self._evaluate_or5_decision()
 
     def _snapshot_open_legs(self) -> dict[OptionType, LegPosition]:
         out: dict[OptionType, LegPosition] = {}
@@ -806,12 +994,29 @@ class TradingSessionRunner:
             out[OptionType.PE] = self._state.pe_leg
         return out
 
+    def _apply_option_tick(self, tick: Tick) -> None:
+        # Apply embedded 5-level depth on consumer thread BEFORE broker.on_tick (zero race).
+        # Always pass depth (even empty) to clear ghost books; clear on REST fallback too.
+        update_depth = getattr(self._broker, "update_depth", None)
+        if callable(update_depth):
+            if tick.is_rest_fallback:
+                update_depth(tick.token, (), ())
+            else:
+                update_depth(tick.token, tick.bids, tick.asks)
+        for upd in self._broker.on_tick(tick):
+            self._apply_order_update(upd)
+        prev_legs = self._snapshot_open_legs()
+        self._state, intents = self._engine.on_option_tick(self._state, tick)
+        if intents:
+            self._dispatch_resilient(self._state, intents, tick.ts_ns, prev_legs=prev_legs)
+
     def process_tick(self, tick: Tick) -> None:
         if tick.ltp_paise <= 0:
             return
         if self._enforce_market_hours and not is_market_hours_ist(tick.ist_sec_of_day):
             self._health.ticks_dropped_off_hours += 1
             return
+        self._last_ist_sec = tick.ist_sec_of_day
         self._health.ticks_processed += 1
         self._quotes[tick.token] = tick
         prev_state = self._state
@@ -831,16 +1036,7 @@ class TradingSessionRunner:
             else:
                 self._handle_spot_tick(tick)
         else:
-            # Apply embedded 5-level depth on consumer thread BEFORE broker.on_tick (zero race).
-            update_depth = getattr(self._broker, "update_depth", None)
-            if callable(update_depth) and not tick.is_rest_fallback and (tick.bids or tick.asks):
-                update_depth(tick.token, tick.bids, tick.asks)
-            for upd in self._broker.on_tick(tick):
-                self._apply_order_update(upd)
-            prev_legs = self._snapshot_open_legs()
-            self._state, intents = self._engine.on_option_tick(self._state, tick)
-            if intents:
-                self._dispatch_resilient(self._state, intents, tick.ts_ns, prev_legs=prev_legs)
+            self._apply_option_tick(tick)
 
         self._check_mtm_daily_loss(tick.ts_ns)
         self._persist_structural_change(prev_state)
@@ -856,7 +1052,9 @@ class TradingSessionRunner:
             return self._cfg.lots
         capital_paise = self._sizing.capital_paise
         if self._sizing.mode == "rms":
-            fetch_funds = getattr(self._broker, "fetch_funds", None)
+            fetch_funds = getattr(self._broker, "fetch_funds", None) or getattr(
+                self._md_client, "fetch_funds", None
+            )
             if callable(fetch_funds):
                 funds = fetch_funds()
                 capital_paise = int(funds.available_cash_paise)
@@ -876,7 +1074,9 @@ class TradingSessionRunner:
         if not alloc.can_enter:
             logger.warning("Capital sizing blocked entry: %s", alloc.reason)
             return 0
-        return min(alloc.ce_lots, alloc.pe_lots)
+        ce_max_lots = min(self._cfg.max_order_qty, ce_c.freeze_qty) // ce_c.lot_size
+        pe_max_lots = min(self._cfg.max_order_qty, pe_c.freeze_qty) // pe_c.lot_size
+        return min(alloc.ce_lots, alloc.pe_lots, ce_max_lots, pe_max_lots)
 
     def _entry_allowed(self, tick: Tick) -> bool:
         if self._state.phase not in (StranglePhase.IDLE, StranglePhase.CLOSED):
@@ -926,18 +1126,19 @@ class TradingSessionRunner:
             lots = self._resolve_entry_lots(ce, pe, ce_px, pe_px)
             if lots <= 0:
                 return
+            ce_prem, ce_chg = compute_total_buy_cost_paise(
+                lots * ce.lot_size, ce_px, ce.lot_size, ce.freeze_qty, self._costs
+            )
+            pe_prem, pe_chg = compute_total_buy_cost_paise(
+                lots * pe.lot_size, pe_px, pe.lot_size, pe.freeze_qty, self._costs
+            )
+            buy_est = ce_prem + ce_chg + pe_prem + pe_chg
+            net_pnl = self._state.realized_pnl_paise - self._state.charges_paise
+            if not self._risk.can_open_trade(net_pnl, self._state.trades_today, buy_est):
+                return
             if lots != self._cfg.lots:
                 self._cfg = replace(self._cfg, lots=lots)
-                self._engine = StrangleEngine(self._cfg, self._costs)
-            combined_premium = (ce_px * ce.lot_size + pe_px * pe.lot_size) * lots
-            buy_est = compute_order_charges_paise(
-                Side.BUY, ce_px * ce.lot_size * lots, self._costs
-            ) + compute_order_charges_paise(Side.BUY, pe_px * pe.lot_size * lots, self._costs)
-            net_pnl = self._state.realized_pnl_paise - self._state.charges_paise
-            if not self._risk.can_open_trade(
-                net_pnl, self._state.trades_today, combined_premium + buy_est
-            ):
-                return
+                self._engine.set_lots(lots)
 
             quotes = EntryQuotes(ce, pe, ce_q, pe_q, tick.ltp_paise)
             self._state, intents = self._engine.request_entry(self._state, quotes)
@@ -954,8 +1155,15 @@ class TradingSessionRunner:
         return (now_ns - quote_ts_ns) > self._risk_cfg.quote_max_age_ns
 
     def _apply_order_update(self, update: OrderUpdate) -> None:
+        prev_phase = self._state.phase
         prev_legs = self._snapshot_open_legs()
         self._state, followups = self._engine.on_order_update(self._state, update)
+        if (
+            self._state.phase is StranglePhase.CLOSED
+            and prev_phase is not StranglePhase.CLOSED
+            and self._last_ist_sec >= 0
+        ):
+            self._state = replace(self._state, last_closed_ist_sec=self._last_ist_sec)
         if followups:
             self._dispatch_resilient(self._state, followups, update.ts_ns, prev_legs=prev_legs)
 
@@ -991,9 +1199,12 @@ def _leg_sig(leg: LegPosition | None) -> tuple[object, ...]:
         leg.status,
         leg.qty,
         leg.entry_order_id,
+        leg.entry_tag,
         leg.sl_order_id,
+        leg.sl_tag,
         leg.sl_trigger_paise,
         leg.exit_order_id,
+        leg.exit_tag,
         leg.pending_cancel_order_id,
         leg.entry_filled_qty,
         leg.sl_filled_qty,

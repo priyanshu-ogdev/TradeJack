@@ -89,14 +89,13 @@ def classify_broker_exception(
         return exc
     if isinstance(exc, PermissionError):
         return BrokerStaticIpError(f"{context}: {exc}")
-    if isinstance(exc, ValueError):
-        return BrokerRejectedError(f"{context}: {exc}")
     msg = str(exc)
     lower = msg.lower()
     if any(k in lower for k in _RATE_KEYWORDS):
         return BrokerRateLimitError(f"{context}: {msg}")
     if any(k in lower for k in _AUTH_KEYWORDS):
         return BrokerAuthError(f"{context}: {msg}")
+    # Check JSONDecodeError BEFORE ValueError because JSONDecodeError subclasses ValueError.
     is_net = isinstance(
         exc,
         (
@@ -114,4 +113,10 @@ def classify_broker_exception(
                 f"{context} ambiguous after write transport error: {msg}"
             )
         return BrokerTransientError(f"{context} transport error: {msg}")
+    if isinstance(exc, ValueError):
+        return BrokerRejectedError(f"{context}: {exc}")
+    if is_write:
+        return BrokerAmbiguousOrderError(
+            f"{context} ambiguous after unexpected write error ({type(exc).__name__}): {msg}"
+        )
     return BrokerTransientError(f"{context} unexpected error ({type(exc).__name__}): {msg}")

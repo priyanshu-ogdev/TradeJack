@@ -365,7 +365,15 @@ def test_triple_source_reconcile_manual_close_untracked_and_short() -> None:
     closed_ce, intents = reconcile_full_broker_snapshot(
         active,
         [{"orderid": "SL_CE", "status": "trigger pending", "filledshares": "0"}],
-        [{"orderid": "M_EX", "fillsize": "20", "fillprice": "120.00"}],
+        [
+            {
+                "orderid": "M_EX",
+                "symboltoken": "802",
+                "transactiontype": "SELL",
+                "fillsize": "20",
+                "fillprice": "120.00",
+            }
+        ],
         [
             {"exchange": "BFO", "producttype": "INTRADAY", "symboltoken": "802", "netqty": "0"},
             {"exchange": "BFO", "producttype": "INTRADAY", "symboltoken": "803", "netqty": "20"},

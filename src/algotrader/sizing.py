@@ -60,17 +60,23 @@ def compute_total_buy_cost_paise(
     freeze_qty: int,
     cost_config: CostConfig,
 ) -> tuple[int, int]:
-    """Return (premium_paise, buy_charges_paise) including per-slice brokerage & GST."""
+    """Return (premium_paise, buy_charges_paise) in O(1) including per-slice brokerage & GST."""
     if qty <= 0:
         return 0, 0
     if price_paise <= 0:
         raise ValueError(f"price_paise must be > 0, got {price_paise}")
-    slices = compute_order_slices(qty, lot_size, freeze_qty)
+    if lot_size <= 0 or freeze_qty < lot_size or qty % lot_size != 0:
+        raise ValueError("Invalid qty, lot_size, or freeze_qty for slice cost calculation")
+    max_slice_qty = (freeze_qty // lot_size) * lot_size
+    full_slices, rem = divmod(qty, max_slice_qty)
     premium = qty * price_paise
-    total_charges = sum(
-        compute_order_charges_paise(Side.BUY, slice_qty * price_paise, cost_config)
-        for slice_qty in slices
-    )
+    total_charges = 0
+    if full_slices > 0:
+        total_charges += full_slices * compute_order_charges_paise(
+            Side.BUY, max_slice_qty * price_paise, cost_config
+        )
+    if rem > 0:
+        total_charges += compute_order_charges_paise(Side.BUY, rem * price_paise, cost_config)
     return premium, total_charges
 
 
@@ -82,24 +88,36 @@ def _max_affordable_lots(
     cost_config: CostConfig,
     lot_cap: int | None,
 ) -> tuple[int, int, int, int]:
-    """Return (lots, qty, premium_paise, buy_charges_paise) strictly fitting budget."""
+    """Return (lots, qty, premium_paise, buy_charges_paise) via O(log N) binary search."""
     if budget_paise <= 0 or max_price_paise <= 0 or lot_size <= 0:
         return 0, 0, 0, 0
     one_lot_prem = lot_size * max_price_paise
-    est_lots = budget_paise // one_lot_prem
+    hi = budget_paise // one_lot_prem
     if lot_cap is not None:
-        est_lots = min(est_lots, lot_cap)
-    if est_lots <= 0:
+        hi = min(hi, lot_cap)
+    if hi <= 0:
         return 0, 0, 0, 0
 
-    for lots in range(est_lots, 0, -1):
-        qty = lots * lot_size
+    lo = 1
+    best = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        qty = mid * lot_size
         prem, chg = compute_total_buy_cost_paise(
             qty, max_price_paise, lot_size, freeze_qty, cost_config
         )
         if prem + chg <= budget_paise:
-            return lots, qty, prem, chg
-    return 0, 0, 0, 0
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best <= 0:
+        return 0, 0, 0, 0
+    qty = best * lot_size
+    prem, chg = compute_total_buy_cost_paise(
+        qty, max_price_paise, lot_size, freeze_qty, cost_config
+    )
+    return best, qty, prem, chg
 
 
 def _empty_allocation(
@@ -257,6 +275,7 @@ def slice_intent(intent: OrderIntent) -> tuple[OrderIntent, ...]:
             trigger_paise=intent.trigger_paise,
             order_id=intent.order_id,
             reason=intent.reason,
+            order_tag=f"{intent.order_tag[:17]}S{idx}" if intent.order_tag else "",
         )
-        for sq in slices
+        for idx, sq in enumerate(slices, start=1)
     )

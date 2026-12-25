@@ -50,13 +50,15 @@ def build_order_tag(
     leg_side: OptionType,
     slot: OrderSlot,
     attempt: int = 1,
+    boot_nonce: str = "",
 ) -> str:
     """Build deterministic <= 20-char Angel One ordertag for timeout correlation."""
     day_part = trade_date_iso.replace("-", "")[-2:] if len(trade_date_iso) >= 2 else "00"
     leg_part = "C" if leg_side is OptionType.CE else "P"
     slot_part = "E" if slot is OrderSlot.ENTRY else ("S" if slot is OrderSlot.SL else "X")
     seq = max(1, attempt)
-    return f"TJ{day_part}{leg_part}{slot_part}{seq}"[:20]
+    nonce = "".join(ch for ch in boot_nonce if ch.isalnum())[:4]
+    return f"TJ{day_part}{nonce}{leg_part}{slot_part}{seq}"[:20]
 
 
 @contextlib.contextmanager

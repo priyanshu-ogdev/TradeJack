@@ -3,7 +3,7 @@ from __future__ import annotations
 import ipaddress
 import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import Literal
@@ -203,6 +203,11 @@ class CostConfig:
         """Return CostConfig with date-effective BSE transaction fee schedule."""
         txn_ppm = 355 if trade_date >= date(2027, 1, 1) else 325
         return cls(exchange_txn_ppm=txn_ppm)
+
+    def for_date(self, trade_date: date) -> CostConfig:
+        """Return copy with date-effective BSE txn fee, preserving custom overrides."""
+        txn_ppm = 355 if trade_date >= date(2027, 1, 1) else 325
+        return replace(self, exchange_txn_ppm=txn_ppm)
 
 
 @dataclass(frozen=True, slots=True)

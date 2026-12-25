@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import csv
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 
@@ -88,16 +88,16 @@ def _row_to_ticks(
         Tick(
             ce_token,
             row.ce_ltp_paise,
-            row.ce_bid_paise or row.ce_ltp_paise,
-            row.ce_ask_paise or row.ce_ltp_paise,
+            row.ce_bid_paise if row.ce_bid_paise > 0 else row.ce_ltp_paise,
+            row.ce_ask_paise if row.ce_ask_paise > 0 else row.ce_ltp_paise,
             ts_ns,
             ist_sec,
         ),
         Tick(
             pe_token,
             row.pe_ltp_paise,
-            row.pe_bid_paise or row.pe_ltp_paise,
-            row.pe_ask_paise or row.pe_ltp_paise,
+            row.pe_bid_paise if row.pe_bid_paise > 0 else row.pe_ltp_paise,
+            row.pe_ask_paise if row.pe_ask_paise > 0 else row.pe_ltp_paise,
             ts_ns,
             ist_sec,
         ),
@@ -118,28 +118,29 @@ class Backtester:
         self._master = scrip_master
 
     def run(self, rows: Iterable[HistoricalTickRow]) -> BacktestReport:
-        by_day: dict[str, list[HistoricalTickRow]] = {}
+        by_day: dict[date, list[HistoricalTickRow]] = {}
         for row in rows:
-            by_day.setdefault(row.trade_date, []).append(row)
+            d = date.fromisoformat(row.trade_date)
+            by_day.setdefault(d, []).append(row)
 
         results: list[DailyTradeResult] = []
-        for day_str in sorted(by_day.keys()):
-            ordered = sorted(by_day[day_str], key=lambda r: parse_ist_time_sec(r.ist_time))
-            day_result = self._run_day(day_str, ordered)
+        for trade_d in sorted(by_day.keys()):
+            ordered = sorted(by_day[trade_d], key=lambda r: parse_ist_time_sec(r.ist_time))
+            day_result = self._run_day(trade_d, ordered)
             if day_result is not None:
                 results.append(day_result)
         return self._summarize(results)
 
-    def _run_day(self, day_str: str, day_rows: list[HistoricalTickRow]) -> DailyTradeResult | None:
-        engine = StrangleEngine(self._cfg, self._costs)
-        broker = PaperBroker(self._costs)
-        trade_d = date.fromisoformat(day_str)
-        is_expiry_day = trade_d.weekday() == 3
+    def _run_day(self, trade_d: date, day_rows: list[HistoricalTickRow]) -> DailyTradeResult | None:
+        day_str = trade_d.isoformat()
+        day_costs = self._costs.for_date(trade_d)
+        engine = StrangleEngine(self._cfg, day_costs)
+        broker = PaperBroker(day_costs)
         try:
             exp = self._master.select_expiry(trade_d, self._cfg.min_dte, self._cfg.max_dte)
-            is_expiry_day = is_expiry_day or (exp == trade_d)
+            is_expiry_day = exp == trade_d
         except LookupError:
-            pass
+            is_expiry_day = trade_d.weekday() == 3
         state = engine.initial_state(day_str, is_expiry_day=is_expiry_day)
         ce_contract: OptionContract | None = None
         pe_contract: OptionContract | None = None
@@ -150,7 +151,9 @@ class Backtester:
             ts_ns = ist_sec * 1_000_000_000
             last_ts_ns = ts_ns
 
-            if state.phase is StranglePhase.IDLE:
+            if state.phase is StranglePhase.IDLE or (
+                state.phase is StranglePhase.CLOSED and self._cfg.allow_reentry
+            ):
                 state, ce_contract, pe_contract = self._try_day_entry(
                     engine, broker, state, trade_d, row, ist_sec, ts_ns
                 )
@@ -161,9 +164,12 @@ class Backtester:
 
             if ce_contract is None or pe_contract is None:
                 raise RuntimeError("Missing active contracts during backtest replay")
+            prev_phase = state.phase
             state = self._step_active_row(
                 engine, broker, state, row, ce_contract.token, pe_contract.token, ist_sec, ts_ns
             )
+            if state.phase is StranglePhase.CLOSED and prev_phase is not StranglePhase.CLOSED:
+                state = replace(state, last_closed_ist_sec=ist_sec)
 
         if state.trades_today == 0:
             return None
@@ -233,6 +239,10 @@ class Backtester:
             if tick_intents:
                 state = dispatch_intents(engine, broker, state, tick_intents, ts_ns)
 
+        state, gap_intents = engine.check_gap_escalation_timeouts(state, ts_ns)
+        if gap_intents:
+            state = dispatch_intents(engine, broker, state, gap_intents, ts_ns)
+
         spot_tick = Tick(
             "SENSEX_SPOT", row.spot_paise, row.spot_paise, row.spot_paise, ts_ns, ist_sec
         )
@@ -262,11 +272,13 @@ class Backtester:
                 wins += 1
                 gross_wins += r.net_pnl_paise
                 cur_streak = 0
-            else:
+            elif r.net_pnl_paise < 0:
                 losses += 1
                 gross_losses += -r.net_pnl_paise
                 cur_streak += 1
                 max_streak = max(max_streak, cur_streak)
+            else:
+                cur_streak = 0
 
         pf = (
             float(gross_wins) / float(gross_losses)

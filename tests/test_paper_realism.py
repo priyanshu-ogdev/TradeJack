@@ -24,10 +24,11 @@ def test_walk_order_book_vwap_partial_and_residual_sweep() -> None:
         DepthLevel(5_100, 20),
         DepthLevel(5_300, 20),
     )
-    # Market buy of 80: 20@50 + 20@51 + 20@53 + 20@(53 + 1% sweep = 53.53)
+    # Market buy of 80: 20@50 + 20@51 + 20@53 + 20@(53 + 1% sweep = 53.53); BUY ceiling-rounds.
     qty, vwap = walk_order_book(asks, 80, Side.BUY, limit_paise=0, residual_sweep_bps=100)
     assert qty == 80
-    assert vwap == (20 * 5000 + 20 * 5100 + 20 * 5300 + 20 * 5353) // 80
+    raw_val = 20 * 5000 + 20 * 5100 + 20 * 5300 + 20 * 5353
+    assert vwap == (raw_val + 80 - 1) // 80
 
     # Limit buy of 80 capped at 51.00 -> partial fill of ONLY 40 (20@50 + 20@51)
     p_qty, p_vwap = walk_order_book(asks, 80, Side.BUY, limit_paise=5_100)
@@ -214,12 +215,8 @@ def test_paper_stop_latency_pending_modify_depth_partial_and_gap_episodes() -> N
     # Price touches 44.50 at t=1.1s while SL placement is still in flight -> no trigger!
     assert pb.on_tick(Tick(ce.token, 4_450, 4_440, 4_460, 1_100_000_000, t0)) == []
 
-    # Gap below limit at t=1.4s and t=1.5s -> counts as ONE distinct gap episode
-    assert pb.on_tick(Tick(ce.token, 3_900, 3_890, 3_910, 1_400_000_000, t0 + 1)) == []
-    assert pb.on_tick(Tick(ce.token, 3_850, 3_840, 3_860, 1_500_000_000, t0 + 2)) == []
-    assert pb.stats.gap_skips == 1
-
-    # Modify SL upward to trigger=48.00/limit=42.00 at t=2.0s (lands at t=2.35s)
+    # Price rallies to 49.00 at t=1.9s, then modify untriggered SL up to 48.00/42.00 (lands 2.35s).
+    assert pb.on_tick(Tick(ce.token, 4_900, 4_890, 4_910, 1_900_000_000, t0 + 2)) == []
     pb.submit_intent(
         OrderIntent(
             IntentType.MODIFY_SL,
@@ -256,3 +253,23 @@ def test_paper_stop_latency_pending_modify_depth_partial_and_gap_episodes() -> N
     assert book[0]["filledshares"] == "40"
     assert book[0]["averageprice"] == "46.65"
     assert pb.stats.avg_latency_ms == 0.0  # Resting stop fills do not dilute RTT latency stats
+
+    # Separate stop tests consecutive gap ticks below limit counting as ONE distinct gap episode.
+    pb.submit_intent(
+        OrderIntent(
+            IntentType.PLACE_SL,
+            OptionType.CE,
+            ce,
+            Side.SELL,
+            OrderVariety.STOPLOSS,
+            OrderType.STOPLOSS_LIMIT,
+            20,
+            price_paise=4_000,
+            trigger_paise=4_500,
+        ),
+        ts_ns=3_000_000_000,
+    )
+    pb.update_depth(ce.token, (), ())
+    assert pb.on_tick(Tick(ce.token, 3_900, 3_890, 3_910, 3_400_000_000, t0 + 6)) == []
+    assert pb.on_tick(Tick(ce.token, 3_850, 3_840, 3_860, 3_500_000_000, t0 + 7)) == []
+    assert pb.stats.gap_skips == 1

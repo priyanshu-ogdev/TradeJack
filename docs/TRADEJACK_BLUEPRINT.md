@@ -10,12 +10,19 @@
 | `src/algotrader/scrip_master.py` | Dynamic Angel One `OpenAPIScripMaster` parser (`BFO` `SENSEX` `OPTIDX`), auto lot-size (`20 -> 25` from Jan 2027), premium-balanced strike selection |
 | `src/algotrader/strategy.py` | Zero-allocation neutral-tick state machine (`StrangleEngine`): SL-L, trailing SL, move-to-cost, fixed TP, gap escalation, Thursday/0-DTE 12:00 PM exit, early stagnation exit |
 | `src/algotrader/risk_guard.py` | Thread-safe `< 10 OPS` 1-second sliding-window limiter, proxy-bypassed IPv4/IPv6 checks, daily net/MTM loss breaker & disk `KILL_SWITCH` |
-| `src/algotrader/broker.py` | `PaperBroker`, `SmartAPIBroker` (`TOTP`, `placeOrder` with `producttype=INTRADAY` & `ordertag=TRADEJACK`, `modifyOrder`, `cancelOrder`, `orderBook`, `tradeBook`, `rmsLimit`, `position`, `holding`, `ltpData`, verified-TLS `SmartWebSocketV2`), `dispatch_intents` cancel-race guard |
-| `src/algotrader/state_store.py` | Atomic `fsync` + `os.replace` JSON state persistence & broker snapshot reconciliation |
+| `src/algotrader/broker_errors.py` | Typed SmartAPI error taxonomy separating transient, auth, rate-limit, static-IP, rejected, and ambiguous write failures |
+| `src/algotrader/broker.py` | `PaperBroker`, `SmartAPIBroker` (`TOTP`, `placeOrder` with `producttype=INTRADAY` & `TJ...` `ordertag`, `modifyOrder`, `cancelOrder`, `orderBook`, `tradeBook`, `rmsLimit`, `position`, `holding`, `ltpData`, verified-TLS `SmartWebSocketV2`), `dispatch_intents_safe` |
+| `src/algotrader/paper_sim.py` | Realistic paper simulation (RTT latency, 5-level depth VWAP, residual sweep, size impact, cancel-vs-SL race) |
+| `src/algotrader/sizing.py` | O(1)/O(log N) 50/50 capital-to-lot allocator & BFO `freeze_qty` order slicing |
+| `src/algotrader/dynamic_entry.py` | Standalone downward-ratcheting `BUY STOPLOSS_LIMIT` dip-trailing engine (not yet wired into `runner.py`) |
+| `src/algotrader/move_gate.py` | Causal 09:20 OR5 volatility gate & Ridge excursion model (`PreparedMoveGate` pre-fit for `<0.1ms` live scoring) |
+| `src/algotrader/runtime.py` | IST clock, sleep inhibitor, signal handlers, `build_order_tag`, `PendingIntentQueue`, `SessionHealthStats` |
+| `src/algotrader/reconcile.py` | Triple-source broker reconciliation (`orderBook` + `tradeBook` + `position`) |
+| `src/algotrader/state_store.py` | Atomic `fsync` + `os.replace` JSON state persistence & order-book reconciliation |
 | `src/algotrader/ledger.py` | Append-only JSONL audit & tax ledger (`TradeLedger`) with Indian FY grouping, ICAI F&O turnover, and CSV export |
-| `src/algotrader/runner.py` | Lock-free `SimpleQueue` orchestrator for live/paper sessions |
+| `src/algotrader/runner.py` | Lock-free `SimpleQueue` resilient `09:00-15:30 IST` orchestrator for live/paper sessions |
 | `src/algotrader/backtest.py` | Multi-day historical CSV replay engine sharing the live state machine |
-| `src/algotrader/cli.py` | `tradejack` / `algotrader` CLI (`status`, `paper-live`, `backtest`, `sweep`, `tax-report`) |
+| `src/algotrader/cli.py` | `tradejack` / `algotrader` CLI (`status`, `trade`, `paper-live`, `plan-allocation`, `move-gate`, `backtest`, `sweep`, `tax-report`) |
 
 ## 2. Strategy Rules Encoded
 

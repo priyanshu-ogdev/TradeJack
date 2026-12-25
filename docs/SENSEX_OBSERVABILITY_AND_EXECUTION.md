@@ -17,7 +17,7 @@ Everything verified live against **Angel One SmartAPI `v2`** (`https://apiconnec
   - `24DEC2026`, `31DEC2026` → **`20`** qty/lot
   - **`07JAN2027` onward** → **`25`** qty/lot *(auto-read dynamically from ScripMaster — never hardcode)*
 - **Tick Size:** **`5` paise (`₹0.05`)** across all Sensex option strikes.
-- **Freeze Quantity:** **`1000`** qty per single order (`50` lots at size 20; `40` lots at size 25). Larger orders must be sliced (planned before scaling up).
+- **Freeze Quantity:** **`1000`** qty per single order (`50` lots at size 20; `40` lots at size 25). Larger orders are sliced cleanly via `sizing.compute_order_slices()` / `SmartAPIBroker.submit_sliced_intent()`.
 
 ---
 
@@ -79,7 +79,7 @@ TradeJack subscribes in **`mode=3` (`SNAP_QUOTE`, 379-byte little-endian binary 
 **TradeJack Status:**
 - **Implemented:** `PLACE_ENTRY` (`MARKET` or `LIMIT` BUY), `PLACE_SL` (`SELL STOPLOSS_LIMIT`), `MODIFY_SL` (trailing SL / move-to-cost), `CANCEL_ORDER` (verified terminal via `orderBook` before exit), `EXIT_MARKET` / `EMERGENCY_UNWIND`.
 - **Validation ready (not yet wired into `StrategyConfig`):** `SmartAPIBroker._validate_order_intent()` now supports **both** `BUY STOPLOSS_LIMIT` (`price >= trigger`) and `SELL STOPLOSS_LIMIT` (`price <= trigger`). To automate trigger-buy breakout entries in `StrangleEngine`, add an `entry_trigger_paise` / `STOPLOSS_LIMIT` branch in `_build_entry_intent()`.
-- **Product Type:** Defaults to **`INTRADAY`** (`BrokerConfig.product_type`, configurable via `ANGEL_PRODUCT_TYPE=INTRADAY|CARRYFORWARD`), giving broker RMS auto-squareoff as a last-resort intraday backstop. Every order carries **`ordertag="TRADEJACK"`**.
+- **Product Type:** Defaults to **`INTRADAY`** (`BrokerConfig.product_type`, configurable via `ANGEL_PRODUCT_TYPE=INTRADAY|CARRYFORWARD`), giving broker RMS auto-squareoff as a last-resort intraday backstop. Every order carries a deterministic `<= 20`-char **`ordertag`** (`TJ{dd}{nonce}{C|P}{E|S|X}{n}` via `runtime.build_order_tag()`) for crash/timeout reconciliation.
 
 ---
 
@@ -97,7 +97,7 @@ Each strangle state (`StrangleState`) holds two independent legs — **`ce_leg`*
 `IDLE` → `ENTERING` → `ACTIVE_BOTH` → (`CE_STOPPED_PE_ACTIVE` | `PE_STOPPED_CE_ACTIVE`) → `EXITING` → `CLOSED` (or `HALTED` on kill switch / double-fill / retries exhausted).
 
 **Risk & Slot Allotments (`StrategyConfig` / `RiskConfig`):**
-- `lots` (multiplied by dynamic `lot_size` `20` or `25`), `max_combined_premium_paise` (default `₹20,000`), `max_trades_per_day` (default `2`), `max_daily_loss_paise` (default `₹5,000` **realized + unrealized MTM**), `max_ops <= 9` (strict 1-second sliding window below SEBI's 10 OPS cap), `quote_max_age_ns = 5s`.
+- `lots` (multiplied by dynamic `lot_size` `20` or `25`), `max_combined_premium_paise` (default `₹20,000`), `max_trades_per_day` (default `1`), `max_daily_loss_paise` (default `₹5,000` **realized + unrealized MTM**), `max_ops <= 9` (strict 1-second sliding window below SEBI's 10 OPS cap), `quote_max_age_ns = 5s`.
 - **Mandatory Time Exits:** `12:00:00 IST` on Thursday / 0-DTE expiry day; `15:10:00 IST` on non-expiry days.
 
 ---
@@ -109,7 +109,7 @@ All calculations use **exact integer paise** (`₹1 = 100 paise`) — zero float
 | Metric | Exact Formula in Code | Module |
 |---|---|---|
 | **Realized Gross P&L (per leg)** | `(exit_price_paise - entry_price_paise) * filled_qty` | `strategy.py`, `state_store.py`, `ledger.py` |
-| **Unrealized MTM P&L (live)** | `∑ (last_ltp_paise - entry_price_paise) * leg.qty` over `OPEN` legs *(note: uses LTP, not bid)* | `runner.py` |
+| **Unrealized MTM P&L (live)** | `∑ ((bid_or_ltp_paise - entry_price_paise) * qty - est_exit_chg)` over fresh open/partial-entry legs | `runner.py` |
 | **Net P&L** | `realized_pnl_paise - charges_paise` | `runner.py`, `backtest.py`, `ledger.py` |
 | **ICAI F&O Turnover** | `abs_pnl_turnover_paise = ∑ |gross_pnl|` *(revised ICAI note)*; `option_sell_premium_paise = ∑ (exit_px * qty)` also saved for CA | `ledger.py` |
 
@@ -119,7 +119,7 @@ All calculations use **exact integer paise** (`₹1 = 100 paise`) — zero float
 |---|---|---|
 | Brokerage | `₹20.00` / executed order (`2000` paise) | Matches Angel One `estimateCharges` (`₹40` round-trip) |
 | **STT** (sell side only) | **`0.15%` (`1500` ppm)** *(updated)* | Matches Budget 2026 (eff. 01-Apr-2026) & live `estimateCharges` (`₹150` on `₹1L` sell) |
-| **BSE Exchange Txn** | **`0.0325%` (`325` ppm)** | Scheduled BSE hike to **`0.0355%` (`355` ppm) on 01-Jan-2027**. *(Note: Angel One `estimateCharges` returned `0.005%` — verify against your first real contract note!)* |
+| **BSE Exchange Txn** | **`0.0325%` (`325` ppm)** (`355` ppm from `2027-01-01` via `CostConfig.for_trade_date`) | Scheduled BSE hike to **`0.0355%` (`355` ppm) on 01-Jan-2027**. *(Note: Angel One `estimateCharges` returned `0.005%` — verify against your first real contract note!)* |
 | SEBI Turnover Fee | `0.0001%` (`1` ppm = ₹10/cr) | Matches live `estimateCharges` (`₹0.10` per `₹1L`) |
 | Stamp Duty (buy side only) | `0.003%` (`30` ppm) | Matches live `estimateCharges` (`₹3.00` on `₹1L` buy) |
 | GST | `18%` (`1800` bps) on Brokerage + Exch + SEBI | Matches live `estimateCharges` formula |

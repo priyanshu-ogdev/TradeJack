@@ -79,11 +79,13 @@ def compute_order_charges_breakdown(
     side: Side,
     turnover_paise: int,
     config: CostConfig,
+    *,
+    include_flat_brokerage: bool = True,
 ) -> ChargeBreakdown:
     """Compute itemized integer BSE options charges (paise) for accounting & tax ledgers."""
     if turnover_paise <= 0:
         return ChargeBreakdown()
-    brokerage = config.brokerage_per_order_paise
+    brokerage = config.brokerage_per_order_paise if include_flat_brokerage else 0
     exchange_fee = (turnover_paise * config.exchange_txn_ppm) // 1_000_000
     sebi_fee = (turnover_paise * config.sebi_turnover_ppm) // 1_000_000
     stt = (turnover_paise * config.stt_sell_ppm) // 1_000_000 if side is Side.SELL else 0
@@ -103,9 +105,13 @@ def compute_order_charges_paise(
     side: Side,
     turnover_paise: int,
     config: CostConfig,
+    *,
+    include_flat_brokerage: bool = True,
 ) -> int:
     """Compute exact integer BSE options order charges (paise) including taxes and GST."""
-    return compute_order_charges_breakdown(side, turnover_paise, config).total_paise
+    return compute_order_charges_breakdown(
+        side, turnover_paise, config, include_flat_brokerage=include_flat_brokerage
+    ).total_paise
 
 
 def apply_slippage_paise(
