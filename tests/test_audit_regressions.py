@@ -221,7 +221,7 @@ def test_broker_orderbook_error_and_unconfirmed_cancel_refuses_blind_exit() -> N
     broker.connect()
 
     client.order_book_resp = {"status": False, "message": "gateway error", "data": None}
-    with pytest.raises(RuntimeError, match="orderBook failed"):
+    with pytest.raises(RuntimeError, match="orderBook"):
         broker.fetch_order_book()
 
     # Still trigger pending in orderBook -> must refuse blind EXIT_MARKET

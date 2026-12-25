@@ -637,3 +637,95 @@ def evaluate_walk_forward_variance(
         mae_rv20_baseline_bps=mae_rv,
         corr=corr,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class LiveGateDecision:
+    """Real-time causal move-gate decision computed at 09:20 IST from live OR5 bar."""
+
+    trade_date: date
+    threshold_bps: int
+    cutoff: float
+    p_move: float
+    expected_excursion_bps: float
+    allow_trade: bool
+    train_days: int
+    reason: str
+
+
+def score_live_day(
+    history_bars: Sequence[Bar5m],
+    trade_d: date,
+    or5_bar: Bar5m,
+    *,
+    threshold_bps: int = 50,
+    cutoff: float = 0.60,
+    skip_weekdays: tuple[int, ...] = (),
+    min_train_days: int = 250,
+    l2_reg: float = 10.0,
+) -> LiveGateDecision:
+    """Score today's 09:15-09:20 OR5 bar strictly against completed prior days."""
+    if trade_d.weekday() in skip_weekdays:
+        return LiveGateDecision(
+            trade_date=trade_d,
+            threshold_bps=threshold_bps,
+            cutoff=cutoff,
+            p_move=0.0,
+            expected_excursion_bps=0.0,
+            allow_trade=False,
+            train_days=0,
+            reason="SKIPPED_WEEKDAY",
+        )
+    prior_bars = [b for b in history_bars if b.ts_ist.date() < trade_d]
+    samples = build_daily_samples(prior_bars, skip_weekdays=skip_weekdays)
+    if len(samples) < min_train_days:
+        return LiveGateDecision(
+            trade_date=trade_d,
+            threshold_bps=threshold_bps,
+            cutoff=cutoff,
+            p_move=0.0,
+            expected_excursion_bps=0.0,
+            allow_trade=False,
+            train_days=len(samples),
+            reason="INSUFFICIENT_HISTORY",
+        )
+    by_day: dict[date, list[Bar5m]] = {}
+    for b in prior_bars:
+        by_day.setdefault(b.ts_ist.date(), []).append(b)
+    sorted_days = sorted(by_day.keys())
+    if len(sorted_days) < 20:
+        return LiveGateDecision(
+            trade_date=trade_d,
+            threshold_bps=threshold_bps,
+            cutoff=cutoff,
+            p_move=0.0,
+            expected_excursion_bps=0.0,
+            allow_trade=False,
+            train_days=len(samples),
+            reason="INSUFFICIENT_RECENT_DAYS",
+        )
+    day_hist = [_day_summary(by_day[d]) for d in sorted_days[-20:]]
+    feat_today = _build_features(trade_d, or5_bar, day_hist)
+
+    x_tr_raw = [s.features for s in samples]
+    y_cls = [1 if s.max_excursion_bps >= threshold_bps else 0 for s in samples]
+    y_reg = [math.log(max(s.max_excursion_bps, 1.0)) for s in samples]
+    means, stds = _fit_scaler(x_tr_raw)
+    x_tr = _transform(x_tr_raw, means, stds)
+    x_te = _transform([feat_today], means, stds)[0]
+
+    bias_c, w_c = fit_logistic_l2(x_tr, y_cls, l2_reg=l2_reg)
+    p_move = _sigmoid(bias_c + sum(w_c[j] * x_te[j] for j in range(len(w_c))))
+    bias_r, w_r = fit_ridge(x_tr, y_reg, l2_reg=20.0)
+    exp_bps = math.exp(bias_r + sum(w_r[j] * x_te[j] for j in range(len(w_r))))
+    allow = p_move >= cutoff
+    return LiveGateDecision(
+        trade_date=trade_d,
+        threshold_bps=threshold_bps,
+        cutoff=cutoff,
+        p_move=p_move,
+        expected_excursion_bps=exp_bps,
+        allow_trade=allow,
+        train_days=len(samples),
+        reason="GATE_PASS" if allow else "GATE_BELOW_CUTOFF",
+    )

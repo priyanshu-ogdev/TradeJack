@@ -153,11 +153,13 @@ def allocate_strangle_lots(
     if target_lots is not None and target_lots < 1:
         raise ValueError(f"target_lots must be >= 1 when set, got {target_lots}")
 
-    effective_cap = (
-        min(total_capital_paise, max_combined_premium_paise)
-        if max_combined_premium_paise is not None and max_combined_premium_paise > 0
-        else total_capital_paise
-    )
+    effective_cap = total_capital_paise
+    if max_combined_premium_paise is not None:
+        if max_combined_premium_paise <= 0:
+            raise ValueError(
+                f"max_combined_premium_paise must be > 0 when set, got {max_combined_premium_paise}"
+            )
+        effective_cap = min(total_capital_paise, max_combined_premium_paise)
     usable = (effective_cap * (10_000 - safety_buffer_bps)) // 10_000
     per_leg = usable // 2
 
@@ -238,6 +240,10 @@ def slice_intent(intent: OrderIntent) -> tuple[OrderIntent, ...]:
     slices = compute_order_slices(intent.qty, intent.contract.lot_size, intent.contract.freeze_qty)
     if len(slices) == 1:
         return (intent,)
+    if intent.order_id is not None:
+        raise ValueError(
+            "Cannot slice an intent bound to an existing order_id; modify/cancel per child order"
+        )
     return tuple(
         OrderIntent(
             intent_type=intent.intent_type,

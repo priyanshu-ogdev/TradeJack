@@ -2,15 +2,45 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import ssl
+import stat
 import threading
 import time
 import urllib.error
 import urllib.request
 from collections import deque
 from collections.abc import Callable
+from email.message import Message
 from pathlib import Path
 
 from algotrader.config import RiskConfig
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects so HTTPS IP-echo calls cannot downgrade or hijack."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> None:
+        del req, fp, headers
+        raise urllib.error.HTTPError(newurl, code, f"Redirect blocked: {msg}", Message(), None)
+
+
+def _make_direct_https_opener() -> urllib.request.OpenerDirector:
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+        _NoRedirectHandler(),
+    )
+
 
 _ONE_SEC_NS = 1_000_000_000
 _KILL_STAT_INTERVAL_NS = 10_000_000
@@ -93,8 +123,8 @@ def verify_static_ip(
 
 
 def fetch_public_ipv4(timeout_sec: float = 3.0) -> str:
-    """Query direct (proxy-bypassed) IPv4 echo endpoints with bounded read."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    """Query direct (proxy-bypassed, no-redirect, TLSv1.2+) IPv4 echo endpoints."""
+    opener = _make_direct_https_opener()
     last_err: Exception | None = None
     for url in _IP_ECHO_URLS:
         try:
@@ -110,8 +140,8 @@ def fetch_public_ipv4(timeout_sec: float = 3.0) -> str:
 
 
 def fetch_public_ipv6(timeout_sec: float = 3.0) -> str | None:
-    """Query direct IPv6 echo endpoints; returns None if IPv6 egress is unavailable."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    """Query direct TLSv1.2+ no-redirect IPv6 echo endpoints; returns None if unavailable."""
+    opener = _make_direct_https_opener()
     for url in _IPV6_ECHO_URLS:
         try:
             with opener.open(url, timeout=timeout_sec) as resp:
@@ -167,7 +197,9 @@ class DailyRiskGuard:
     ) -> None:
         self._config = config
         self._clock_ns = clock_ns or time.monotonic_ns
-        self._kill_path = Path(config.kill_switch_file).resolve()
+        raw_path = Path(config.kill_switch_file)
+        # Preserve symlink path itself so lstat() catches symlink attacks.
+        self._kill_path = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
         self._manual_halt = False
         self._last_stat_ns = -_KILL_STAT_INTERVAL_NS
         self._last_stat_val = False
@@ -176,7 +208,26 @@ class DailyRiskGuard:
         self._manual_halt = True
         self._last_stat_val = True
         self._kill_path.parent.mkdir(parents=True, exist_ok=True)
-        self._kill_path.write_text("STOP\n", encoding="utf-8")
+        try:
+            st = os.lstat(self._kill_path)
+            if stat.S_ISLNK(st.st_mode):
+                raise PermissionError(f"Refusing to follow symlink KILL_SWITCH: {self._kill_path}")
+        except FileNotFoundError:
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self._kill_path, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("STOP\n")
+
+    def _stat_kill_switch_fail_closed(self) -> bool:
+        try:
+            os.lstat(self._kill_path)
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            # Fail closed if filesystem state cannot be verified cleanly.
+            return True
 
     def is_kill_switch_active(self, *, force: bool = False) -> bool:
         if self._manual_halt or self._last_stat_val:
@@ -184,7 +235,7 @@ class DailyRiskGuard:
         ts = self._clock_ns()
         if force or (ts - self._last_stat_ns >= _KILL_STAT_INTERVAL_NS):
             self._last_stat_ns = ts
-            self._last_stat_val = os.path.exists(self._kill_path)
+            self._last_stat_val = self._stat_kill_switch_fail_closed()
         return self._last_stat_val
 
     def is_daily_loss_breached(

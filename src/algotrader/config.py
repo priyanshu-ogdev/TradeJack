@@ -4,6 +4,7 @@ import ipaddress
 import math
 import os
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Literal
 
@@ -44,7 +45,11 @@ class StrategyConfig:
     trail_activate_pct: float | None = None
     trail_distance_pct: float = 0.25
     trail_step_ticks: int = 4
+    trail_modify_cooldown_ns: int = 500_000_000
     move_winner_sl_to_cost: bool = True
+    allow_reentry: bool = False
+    reentry_cooldown_sec: int = 300
+    max_order_qty: int = 1000
     min_option_premium_paise: int = 500
     max_bid_ask_spread_bps: int = 1000
     require_bid_ask_quotes: bool = False
@@ -147,6 +152,9 @@ class StrategyConfig:
             not math.isfinite(self.tp_multiplier) or self.tp_multiplier <= 1.0
         ):
             raise ValueError(f"tp_multiplier must be finite > 1.0, got {self.tp_multiplier}")
+        self._validate_trail_and_exit_bounds()
+
+    def _validate_trail_and_exit_bounds(self) -> None:
         if self.trail_activate_pct is not None and (
             not math.isfinite(self.trail_activate_pct) or self.trail_activate_pct <= 0.0
         ):
@@ -155,6 +163,10 @@ class StrategyConfig:
             raise ValueError("trail_distance_pct must be in (0, 1)")
         if self.trail_step_ticks < 1 or self.max_exit_retries < 1:
             raise ValueError("trail_step_ticks >= 1 and max_exit_retries >= 1 required")
+        if self.trail_modify_cooldown_ns < 0:
+            raise ValueError("trail_modify_cooldown_ns must be >= 0")
+        if self.reentry_cooldown_sec < 0 or self.max_order_qty <= 0:
+            raise ValueError("reentry_cooldown_sec >= 0 and max_order_qty > 0 required")
         if self.exit_order_type not in ("MARKET", "LIMIT") or self.exit_limit_slippage_bps < 0:
             raise ValueError(f"Invalid exit order settings: {self.exit_order_type}")
 
@@ -186,12 +198,18 @@ class CostConfig:
             if val < 0:
                 raise ValueError("CostConfig rates and fees must be non-negative")
 
+    @classmethod
+    def for_trade_date(cls, trade_date: date) -> CostConfig:
+        """Return CostConfig with date-effective BSE transaction fee schedule."""
+        txn_ppm = 355 if trade_date >= date(2027, 1, 1) else 325
+        return cls(exchange_txn_ppm=txn_ppm)
+
 
 @dataclass(frozen=True, slots=True)
 class RiskConfig:
     max_ops: int = 8  # Must stay strictly below exchange 10 OPS retail cap
     max_daily_loss_paise: int = 500_000  # Rs 5,000 daily loss halt
-    max_trades_per_day: int = 2
+    max_trades_per_day: int = 1
     max_combined_premium_paise: int = 2_000_000
     expected_static_ipv4: str | None = None
     expected_static_ipv6: str | None = None
@@ -228,7 +246,10 @@ class BrokerConfig:
     state_db_path: str = "data/algotrader_state.json"
     ws_reconnect_base_sec: float = 1.0
     ws_reconnect_max_sec: float = 30.0
-    ip_recheck_interval_sec: float = 300.0
+    ws_ping_timeout_sec: float = 5.0
+    ws_stale_timeout_sec: float = 15.0
+    rest_fallback_after_sec: float = 5.0
+    ip_recheck_interval_sec: float = 60.0
     use_ipv6_endpoint: bool = False
     product_type: Literal["INTRADAY", "CARRYFORWARD"] = "INTRADAY"
 
@@ -237,6 +258,12 @@ class BrokerConfig:
             raise ValueError("ws_reconnect_base_sec must be > 0")
         if self.ws_reconnect_max_sec < self.ws_reconnect_base_sec:
             raise ValueError("ws_reconnect_max_sec must be >= ws_reconnect_base_sec")
+        if (
+            self.ws_ping_timeout_sec <= 0
+            or self.ws_stale_timeout_sec <= 0
+            or self.rest_fallback_after_sec <= 0
+        ):
+            raise ValueError("WebSocket timeout and REST fallback thresholds must be > 0")
         if self.ip_recheck_interval_sec <= 0:
             raise ValueError("ip_recheck_interval_sec must be > 0")
         if self.product_type not in ("INTRADAY", "CARRYFORWARD"):
@@ -305,6 +332,16 @@ def load_static_ips_from_env(
 ) -> tuple[str | None, str | None]:
     """Load (ANGEL_STATIC_IPV4, ANGEL_STATIC_IPV6) from OS env or .env file."""
     file_vars = _parse_env_file(Path(env_file)) if env_file is not None else {}
-    v4 = (os.environ.get("ANGEL_STATIC_IPV4") or file_vars.get("ANGEL_STATIC_IPV4", "")).strip()
-    v6 = (os.environ.get("ANGEL_STATIC_IPV6") or file_vars.get("ANGEL_STATIC_IPV6", "")).strip()
+    v4_raw = (
+        os.environ["ANGEL_STATIC_IPV4"]
+        if "ANGEL_STATIC_IPV4" in os.environ
+        else file_vars.get("ANGEL_STATIC_IPV4", "")
+    )
+    v6_raw = (
+        os.environ["ANGEL_STATIC_IPV6"]
+        if "ANGEL_STATIC_IPV6" in os.environ
+        else file_vars.get("ANGEL_STATIC_IPV6", "")
+    )
+    v4 = v4_raw.strip()
+    v6 = v6_raw.strip()
     return (v4 or None), (v6 or None)

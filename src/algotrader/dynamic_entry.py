@@ -100,7 +100,8 @@ def compute_buy_stop_prices(
     limit = round_to_tick(raw_limit, tick_size_paise, mode="up")
     if cfg.max_entry_price_paise > 0 and limit > cfg.max_entry_price_paise:
         clamped = round_to_tick(cfg.max_entry_price_paise, tick_size_paise, mode="down")
-        if clamped < trigger:
+        min_required = trigger + cfg.buy_limit_min_ticks * tick_size_paise
+        if clamped < min_required:
             return None
         limit = clamped
     return trigger, limit
@@ -233,10 +234,9 @@ class DynamicBuyWatchEngine:
             )
 
         step_paise = self._cfg.step_ticks * watch.contract.tick_size_paise
-        cooled_down = (
-            watch.last_modify_ts_ns < 0
-            or ts_ns < watch.last_modify_ts_ns
-            or (ts_ns - watch.last_modify_ts_ns) >= self._cfg.modify_cooldown_ns
+        cooled_down = watch.last_modify_ts_ns < 0 or (
+            ts_ns >= watch.last_modify_ts_ns
+            and (ts_ns - watch.last_modify_ts_ns) >= self._cfg.modify_cooldown_ns
         )
         if new_trigger <= watch.trigger_paise - step_paise and cooled_down and watch.order_id:
             intent = OrderIntent(

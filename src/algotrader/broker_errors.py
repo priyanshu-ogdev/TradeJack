@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+import json
+import ssl
+import urllib.error
+from collections.abc import Mapping
+
+_AUTH_CODES = frozenset({"AG8001", "AG8002", "AB1010", "AG8003"})
+_RATE_CODES = frozenset({"AB1004", "AB1003"})
+_AUTH_KEYWORDS = (
+    "invalid token",
+    "token expired",
+    "session expired",
+    "unauthorized",
+    "jwt",
+    "login required",
+)
+_RATE_KEYWORDS = ("exceeding access rate", "rate limit", "too many requests", "429")
+_TRANSIENT_KEYWORDS = (
+    "timed out",
+    "timeout",
+    "temporarily unavailable",
+    "connection reset",
+    "connection aborted",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "502",
+    "503",
+    "504",
+    "network is unreachable",
+    "name or service not known",
+    "getaddrinfo failed",
+)
+
+
+class BrokerError(RuntimeError):
+    """Base error for normalized SmartAPI / network failures."""
+
+
+class BrokerTransientError(BrokerError):
+    """Retryable transport, DNS, TLS, 5xx, or JSON decode failure."""
+
+
+class BrokerRateLimitError(BrokerError):
+    """Retryable rate-limit / OPS ceiling failure."""
+
+
+class BrokerAuthError(BrokerError):
+    """Expired, invalid, or revoked JWT/feed session requiring re-login."""
+
+
+class BrokerAmbiguousOrderError(BrokerError):
+    """Write call failed ambiguously after dispatch; reconcile before any retry."""
+
+
+class BrokerRejectedError(BrokerError):
+    """Terminal broker rejection (RMS margin, trigger vs LTP, freeze qty, etc.)."""
+
+
+class BrokerStaticIpError(BrokerError, PermissionError):
+    """Egress IP failed static IPv4/IPv6 verification."""
+
+
+def classify_smartapi_response(resp: object, context: str) -> BrokerError:
+    """Classify a non-success SmartAPI mapping payload into a typed BrokerError."""
+    if not isinstance(resp, Mapping):
+        return BrokerTransientError(f"{context}: invalid non-mapping response")
+    code = str(resp.get("errorcode") or resp.get("errorCode") or "").strip().upper()
+    msg = str(resp.get("message") or resp.get("text") or "unknown").strip()
+    lower = msg.lower()
+    if code in _AUTH_CODES or any(k in lower for k in _AUTH_KEYWORDS):
+        return BrokerAuthError(f"{context} auth error ({code or 'AUTH'}): {msg}")
+    if code in _RATE_CODES or any(k in lower for k in _RATE_KEYWORDS):
+        return BrokerRateLimitError(f"{context} rate limited ({code or 'RATE'}): {msg}")
+    if any(k in lower for k in _TRANSIENT_KEYWORDS):
+        return BrokerTransientError(f"{context} transient error ({code or 'NET'}): {msg}")
+    return BrokerRejectedError(f"{context} rejected ({code or 'REJECT'}): {msg}")
+
+
+def classify_broker_exception(
+    exc: Exception,
+    context: str,
+    *,
+    is_write: bool = False,
+) -> BrokerError:
+    """Normalize arbitrary SDK, requests, urllib, TLS, or limiter exceptions."""
+    if isinstance(exc, BrokerError):
+        return exc
+    if isinstance(exc, PermissionError):
+        return BrokerStaticIpError(f"{context}: {exc}")
+    if isinstance(exc, ValueError):
+        return BrokerRejectedError(f"{context}: {exc}")
+    msg = str(exc)
+    lower = msg.lower()
+    if any(k in lower for k in _RATE_KEYWORDS):
+        return BrokerRateLimitError(f"{context}: {msg}")
+    if any(k in lower for k in _AUTH_KEYWORDS):
+        return BrokerAuthError(f"{context}: {msg}")
+    is_net = isinstance(
+        exc,
+        (
+            OSError,
+            TimeoutError,
+            ConnectionError,
+            urllib.error.URLError,
+            ssl.SSLError,
+            json.JSONDecodeError,
+        ),
+    ) or any(k in lower for k in _TRANSIENT_KEYWORDS)
+    if is_net:
+        if is_write:
+            return BrokerAmbiguousOrderError(
+                f"{context} ambiguous after write transport error: {msg}"
+            )
+        return BrokerTransientError(f"{context} transport error: {msg}")
+    return BrokerTransientError(f"{context} unexpected error ({type(exc).__name__}): {msg}")

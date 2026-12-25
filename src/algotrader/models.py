@@ -95,6 +95,14 @@ class OptionContract:
 
 
 @dataclass(frozen=True, slots=True)
+class DepthLevel:
+    """Single bid/ask level from SmartWebSocketV2 mode=3 best-5 depth."""
+
+    price_paise: int
+    qty: int
+
+
+@dataclass(frozen=True, slots=True)
 class Tick:
     token: str
     ltp_paise: int
@@ -102,6 +110,10 @@ class Tick:
     ask_paise: int
     ts_ns: int
     ist_sec_of_day: int
+    bids: tuple[DepthLevel, ...] = ()
+    asks: tuple[DepthLevel, ...] = ()
+    is_rest_fallback: bool = False
+    exchange_ts_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +145,19 @@ class LegPosition:
     closed_exit_qty: int = 0
     closed_exit_value_paise: int = 0
     exit_order_is_limit: bool = False
+    entry_filled_qty: int = 0
+    entry_filled_value_paise: int = 0
+    sl_filled_qty: int = 0
+    exit_filled_qty: int = 0
+    entry_tag: str = ""
+    sl_tag: str = ""
+    exit_tag: str = ""
+    pending_cancel_order_id: str | None = None
+    pending_cancel_sent_ns: int = -1
+    pending_cancel_reason: ExitReason | None = None
+    buy_order_count: int = 0
+    sell_order_count: int = 0
+    accrued_charges_paise: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +173,7 @@ class OrderIntent:
     trigger_paise: int = 0
     order_id: str | None = None
     reason: str = ""
+    order_tag: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,3 +202,6 @@ class StrangleState:
     halt_reason: str = ""
     is_expiry_day: bool = False
     max_spot_move_bps: int = 0
+    entry_epoch_ms: int = 0
+    last_closed_ist_sec: int = -1
+    last_exit_reason: ExitReason | None = None

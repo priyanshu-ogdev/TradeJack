@@ -3,15 +3,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from algotrader.models import Side
+from algotrader.models import DepthLevel, Side
 
-
-@dataclass(frozen=True, slots=True)
-class DepthLevel:
-    """Single bid/ask level from SmartWebSocketV2 mode=3 best-5 depth."""
-
-    price_paise: int
-    qty: int
+__all__ = [
+    "DepthLevel",
+    "PaperExecutionStats",
+    "PaperSimConfig",
+    "apply_size_impact_paise",
+    "walk_order_book",
+]
 
 
 @dataclass(frozen=True, slots=True)

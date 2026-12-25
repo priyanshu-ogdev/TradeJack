@@ -5,6 +5,7 @@ import contextlib
 import csv
 import importlib
 import os
+import tempfile
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -48,12 +49,19 @@ def _fetch_chunk(
                 backoff *= 2.0
                 continue
             raise
-        if isinstance(resp, dict) and isinstance(resp.get("data"), list):
+        if (
+            isinstance(resp, dict)
+            and resp.get("status") is True
+            and isinstance(resp.get("data"), list)
+        ):
             return list(resp["data"])
         msg = resp.get("message", "") if isinstance(resp, dict) else str(resp)
+        code = resp.get("errorcode", "") if isinstance(resp, dict) else ""
         if "rate" in str(msg).lower() and attempt < 3:
             backoff *= 2.0
             continue
+        if isinstance(resp, dict) and (resp.get("status") is False or code):
+            raise RuntimeError(f"SmartAPI candle error {code} on {start_d}..{end_d}: {msg}")
         return []
     return []
 
@@ -76,6 +84,7 @@ def fetch_sensex_history(
     )
     smart_mod = importlib.import_module("SmartApi")
     pyotp_mod = importlib.import_module("pyotp")
+    _harden_logzero()
     client = smart_mod.SmartConnect(api_key=b_cfg.api_key, root=root_url)
     _harden_logzero()
     totp = pyotp_mod.TOTP(b_cfg.totp_secret).now()
@@ -99,16 +108,25 @@ def fetch_sensex_history(
             client.terminateSession(b_cfg.client_code)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    with tmp_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["timestamp", "open", "high", "low", "close", "volume"])
-        for ts in sorted(rows_by_ts.keys()):
-            o, h, lo, c, v = rows_by_ts[ts]
-            writer.writerow([ts, o, h, lo, c, v])
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp_path, out_path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=out_path.parent,
+        prefix=f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["timestamp", "open", "high", "low", "close", "volume"])
+            for ts in sorted(rows_by_ts.keys()):
+                o, h, lo, c, v = rows_by_ts[ts]
+                writer.writerow([ts, o, h, lo, c, v])
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return len(rows_by_ts)
 
 

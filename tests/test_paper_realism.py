@@ -177,7 +177,7 @@ def test_paper_realistic_bfo_validation_queue_priority_and_partial_depth() -> No
     # Another 20 qty shows up at 49.90 -> completes remaining 20!
     pb.update_depth(ce.token, (), (DepthLevel(4_990, 20),))
     done = pb.on_tick(Tick(ce.token, 4_990, 4_980, 4_990, 4_000, t0 + 2))
-    assert len(done) == 1 and done[0].status is OrderStatus.COMPLETE and done[0].filled_qty == 20
+    assert len(done) == 1 and done[0].status is OrderStatus.COMPLETE and done[0].filled_qty == 40
 
     # Order book upserts a single cumulative row (no duplicate partial rows)
     rows = pb.fetch_order_book()
@@ -249,7 +249,7 @@ def test_paper_stop_latency_pending_modify_depth_partial_and_gap_episodes() -> N
     # Remaining 20 fills at 46.50 -> complete cumulative row (40 @ avg 46.65)
     pb.update_depth(ce.token, (DepthLevel(4_650, 40),), ())
     done = pb.on_tick(Tick(ce.token, 4_660, 4_650, 4_670, 2_500_000_000, t0 + 5))
-    assert len(done) == 1 and done[0].status is OrderStatus.COMPLETE and done[0].filled_qty == 20
+    assert len(done) == 1 and done[0].status is OrderStatus.COMPLETE and done[0].filled_qty == 40
     book = pb.fetch_order_book()
     assert len(book) == 1
     assert book[0]["status"] == "complete"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 
 from algotrader.config import CostConfig, StrategyConfig
@@ -57,6 +58,8 @@ def _validate_entry_quote(tick: Tick, cfg: StrategyConfig) -> None:
             f"Option LTP {tick.ltp_paise} paise below min_option_premium_paise "
             f"{cfg.min_option_premium_paise}"
         )
+    if tick.bid_paise > 0 and tick.ask_paise > 0 and tick.ask_paise < tick.bid_paise:
+        raise ValueError(f"Crossed option book ({tick.bid_paise}, {tick.ask_paise})")
     if cfg.require_bid_ask_quotes and (tick.bid_paise <= 0 or tick.ask_paise < tick.bid_paise):
         raise ValueError(f"Invalid live bid/ask quote ({tick.bid_paise}, {tick.ask_paise})")
     if tick.bid_paise > 0 and tick.ask_paise >= tick.bid_paise:
@@ -77,6 +80,7 @@ class StrangleEngine:
         "_costs",
         "_expiry_squareoff_sec",
         "_last_ltp_by_token",
+        "_last_trail_mod_ns_by_token",
         "_sl_bps",
         "_sl_grace_ns",
         "_squareoff_sec",
@@ -84,12 +88,14 @@ class StrangleEngine:
         "_tp_bps",
         "_trail_activate_bps",
         "_trail_distance_bps",
+        "_trail_mod_cooldown_ns",
     )
 
     def __init__(self, strategy_config: StrategyConfig, cost_config: CostConfig) -> None:
         self._cfg = strategy_config
         self._costs = cost_config
         self._last_ltp_by_token: dict[str, int] = {}
+        self._last_trail_mod_ns_by_token: dict[str, int] = {}
         self._squareoff_sec = strategy_config.squareoff_sec
         self._expiry_squareoff_sec = strategy_config.expiry_day_squareoff_sec
         self._stagnation_ns = (
@@ -101,6 +107,7 @@ class StrangleEngine:
         self._tp_bps = strategy_config.tp_bps
         self._trail_activate_bps = strategy_config.trail_activate_bps
         self._trail_distance_bps = strategy_config.trail_distance_bps
+        self._trail_mod_cooldown_ns = strategy_config.trail_modify_cooldown_ns
         self._sl_grace_ns = strategy_config.sl_fill_grace_ns
 
     def initial_state(self, trade_date: str, *, is_expiry_day: bool = False) -> StrangleState:
@@ -118,6 +125,20 @@ class StrangleEngine:
         ist_sec = max(quotes.ce_tick.ist_sec_of_day, quotes.pe_tick.ist_sec_of_day)
         if not (self._cfg.entry_start_sec <= ist_sec <= self._cfg.entry_end_sec):
             raise ValueError("Current IST time is outside configured entry window")
+        if state.trades_today > 0:
+            if not self._cfg.allow_reentry:
+                raise ValueError("Re-entry disabled after first trade of the day")
+            if state.last_exit_reason in (
+                ExitReason.ORPHAN_UNWIND,
+                ExitReason.SL_REJECTED_EXIT,
+                ExitReason.KILL_SWITCH,
+            ):
+                raise ValueError(f"Re-entry blocked after {state.last_exit_reason}")
+            if (
+                state.last_closed_ist_sec >= 0
+                and (ist_sec - state.last_closed_ist_sec) < self._cfg.reentry_cooldown_sec
+            ):
+                raise ValueError("Re-entry cooldown window still active")
 
         ce, pe = quotes.ce_contract, quotes.pe_contract
         if ce.option_type is not OptionType.CE or pe.option_type is not OptionType.PE:
@@ -130,6 +151,12 @@ class StrangleEngine:
 
         ce_qty = self._cfg.lots * ce.lot_size
         pe_qty = self._cfg.lots * pe.lot_size
+        max_ce = min(self._cfg.max_order_qty, ce.freeze_qty)
+        max_pe = min(self._cfg.max_order_qty, pe.freeze_qty)
+        if ce_qty > max_ce or pe_qty > max_pe:
+            raise ValueError(
+                f"Order qty ({ce_qty}, {pe_qty}) exceeds single-order ceiling ({max_ce}, {max_pe})"
+            )
         self._last_ltp_by_token[ce.token] = quotes.ce_tick.ltp_paise
         self._last_ltp_by_token[pe.token] = quotes.pe_tick.ltp_paise
 
@@ -141,10 +168,21 @@ class StrangleEngine:
         next_state = replace(
             state,
             phase=StranglePhase.ENTERING,
-            ce_leg=LegPosition(contract=ce, qty=ce_qty, status=LegStatus.ENTRY_PENDING),
-            pe_leg=LegPosition(contract=pe, qty=pe_qty, status=LegStatus.ENTRY_PENDING),
+            ce_leg=LegPosition(
+                contract=ce,
+                qty=ce_qty,
+                status=LegStatus.ENTRY_PENDING,
+                entry_tag=ce_intent.order_tag,
+            ),
+            pe_leg=LegPosition(
+                contract=pe,
+                qty=pe_qty,
+                status=LegStatus.ENTRY_PENDING,
+                entry_tag=pe_intent.order_tag,
+            ),
             spot_at_entry_paise=quotes.spot_paise,
             entry_ts_ns=quotes.ce_tick.ts_ns,
+            entry_epoch_ms=time.time_ns() // 1_000_000,
             trades_today=state.trades_today + 1,
             max_spot_move_bps=0,
         )
@@ -190,12 +228,60 @@ class StrangleEngine:
         if slot is OrderSlot.SL:
             updated = replace(leg, sl_order_id=order_id)
         elif slot is OrderSlot.EXIT:
-            updated = replace(leg, exit_order_id=order_id)
+            updated = replace(leg, exit_order_id=order_id, pending_cancel_order_id=None)
         elif slot is OrderSlot.ENTRY:
             updated = replace(leg, entry_order_id=order_id)
         else:
             raise ValueError(f"Invalid OrderSlot: {slot}")
         return self._with_leg(state, leg_side, updated)
+
+    def rollback_modify_sl(
+        self,
+        state: StrangleState,
+        leg_side: OptionType,
+        prev_leg: LegPosition,
+    ) -> StrangleState:
+        """Restore ONLY target leg SL fields after a failed MODIFY_SL (preserves sibling P&L)."""
+        cur = state.ce_leg if leg_side is OptionType.CE else state.pe_leg
+        if cur is None or cur.status is not LegStatus.OPEN:
+            return state
+        reverted = replace(
+            cur,
+            sl_trigger_paise=prev_leg.sl_trigger_paise,
+            sl_limit_paise=prev_leg.sl_limit_paise,
+            trail_active=prev_leg.trail_active,
+            sl_breached_ts_ns=prev_leg.sl_breached_ts_ns,
+        )
+        return self._with_leg(state, leg_side, reverted)
+
+    def check_gap_escalation_timeouts(
+        self,
+        state: StrangleState,
+        now_ns: int,
+    ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
+        """Escalate armed SL-gap breaches even when ticks stall after a crash print."""
+        if state.phase in (StranglePhase.IDLE, StranglePhase.CLOSED, StranglePhase.HALTED):
+            return state, ()
+        cur = state
+        intents: list[OrderIntent] = []
+        for leg_side in (OptionType.CE, OptionType.PE):
+            leg = cur.ce_leg if leg_side is OptionType.CE else cur.pe_leg
+            if (
+                leg is None
+                or leg.status is not LegStatus.OPEN
+                or leg.sl_breached_ts_ns < 0
+                or now_ns < leg.sl_breached_ts_ns
+            ):
+                continue
+            if (now_ns - leg.sl_breached_ts_ns) >= self._sl_grace_ns:
+                unwound, leg_intents = self._close_leg_market(
+                    leg, ExitReason.GAP_ESCALATION, force_market=True
+                )
+                cur = self._with_leg(cur, leg_side, unwound)
+                intents.extend(leg_intents)
+        if not intents:
+            return state, ()
+        return replace(cur, phase=_compute_phase(cur.phase, cur.ce_leg, cur.pe_leg)), tuple(intents)
 
     def force_squareoff(
         self,
@@ -242,11 +328,19 @@ class StrangleEngine:
             ExitReason.KILL_SWITCH,
             ExitReason.TIME_SQUAREOFF,
             ExitReason.STAGNATION_EXIT,
+            ExitReason.GAP_ESCALATION,
+            ExitReason.TARGET_PROFIT,
         )
         if leg.status is LegStatus.EXIT_PENDING:
             if leg.exit_order_id is not None:
                 # Escalate a resting LIMIT exit once when an urgent exit fires.
-                if urgent and leg.exit_order_is_limit and leg.exit_reason is not reason:
+                # Keep exit_order_id populated until the cancel update confirms terminal state.
+                if (
+                    urgent
+                    and leg.exit_order_is_limit
+                    and leg.exit_reason is not reason
+                    and leg.pending_cancel_order_id != leg.exit_order_id
+                ):
                     cancel_exit = OrderIntent(
                         intent_type=IntentType.CANCEL_ORDER,
                         leg_side=leg.contract.option_type,
@@ -259,12 +353,14 @@ class StrangleEngine:
                         reason=reason,
                     )
                     unwound, exit_intents = self._close_leg_market(
-                        replace(leg, exit_order_id=None, exit_order_is_limit=False),
+                        replace(leg, exit_order_is_limit=False),
                         reason,
                         force_market=True,
                         emergency=reason is ExitReason.KILL_SWITCH,
                     )
                     return unwound, (cancel_exit, *exit_intents)
+                return leg, ()
+            if leg.pending_cancel_order_id is not None:
                 return leg, ()
             return self._close_leg_market(
                 leg,
@@ -352,11 +448,18 @@ class StrangleEngine:
         if (
             self._stagnation_ns > 0
             and phase is StranglePhase.ACTIVE_BOTH
-            and tick.ts_ns >= cur_state.entry_ts_ns
-            and (tick.ts_ns - cur_state.entry_ts_ns) >= self._stagnation_ns
             and cur_state.max_spot_move_bps < self._cfg.stagnation_min_spot_move_bps
         ):
-            return self._maybe_stagnation_exit(cur_state)
+            if tick.ts_ns >= cur_state.entry_ts_ns and cur_state.entry_ts_ns > 0:
+                elapsed_ns = tick.ts_ns - cur_state.entry_ts_ns
+            elif cur_state.entry_epoch_ms > 0:
+                elapsed_ns = (
+                    max(0, (time.time_ns() // 1_000_000 - cur_state.entry_epoch_ms)) * 1_000_000
+                )
+            else:
+                elapsed_ns = 0
+            if elapsed_ns >= self._stagnation_ns:
+                return self._maybe_stagnation_exit(cur_state)
         return cur_state, ()
 
     def _maybe_stagnation_exit(
@@ -389,7 +492,7 @@ class StrangleEngine:
     ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
         if leg.status is not LegStatus.OPEN:
             return state, ()
-        new_leg, intents = self._evaluate_open_leg(leg, tick.ltp_paise, tick.ts_ns)
+        new_leg, intents = self._evaluate_open_leg(leg, tick.ltp_paise, tick.bid_paise, tick.ts_ns)
         if new_leg is leg and not intents:
             return state, ()
         ce_leg = new_leg if side is OptionType.CE else sibling
@@ -405,28 +508,42 @@ class StrangleEngine:
         self,
         leg: LegPosition,
         ltp_paise: int,
+        bid_paise: int,
         ts_ns: int,
     ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
         tp_bps = self._tp_bps
         if tp_bps > 0 and ltp_paise >= (leg.entry_price_paise * tp_bps) // 10_000:
             return self._close_leg_market(leg, ExitReason.TARGET_PROFIT)
 
-        if leg.sl_limit_paise > 0 and ltp_paise <= leg.sl_limit_paise:
-            if leg.sl_breached_ts_ns < 0 or ts_ns < leg.sl_breached_ts_ns:
+        breached = leg.sl_limit_paise > 0 and (
+            ltp_paise <= leg.sl_limit_paise or (0 < bid_paise <= leg.sl_limit_paise)
+        )
+        if breached:
+            if leg.sl_breached_ts_ns < 0:
+                if self._sl_grace_ns == 0:
+                    return self._close_leg_market(
+                        replace(leg, sl_breached_ts_ns=ts_ns),
+                        ExitReason.GAP_ESCALATION,
+                        force_market=True,
+                    )
                 return replace(leg, sl_breached_ts_ns=ts_ns), ()
+            if ts_ns < leg.sl_breached_ts_ns:
+                return leg, ()
             if ts_ns - leg.sl_breached_ts_ns >= self._sl_grace_ns:
-                return self._close_leg_market(leg, ExitReason.GAP_ESCALATION)
+                return self._close_leg_market(leg, ExitReason.GAP_ESCALATION, force_market=True)
             return leg, ()
 
         # Clear any armed gap-breach timer once price recovers above trigger.
         cleared = (
             replace(leg, sl_breached_ts_ns=-1)
-            if leg.sl_breached_ts_ns >= 0 and ltp_paise > leg.sl_trigger_paise
+            if leg.sl_breached_ts_ns >= 0
+            and ltp_paise > leg.sl_trigger_paise
+            and (bid_paise <= 0 or bid_paise > leg.sl_limit_paise)
             else leg
         )
 
         if self._trail_activate_bps > 0 and ltp_paise > cleared.highest_ltp_paise:
-            return self._maybe_advance_trail(cleared, ltp_paise)
+            return self._maybe_advance_trail(cleared, ltp_paise, ts_ns)
 
         return cleared, ()
 
@@ -434,6 +551,7 @@ class StrangleEngine:
         self,
         leg: LegPosition,
         ltp_paise: int,
+        ts_ns: int,
     ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
         tick = leg.contract.tick_size_paise
         activate_paise = (leg.entry_price_paise * (10_000 + self._trail_activate_bps)) // 10_000
@@ -444,7 +562,18 @@ class StrangleEngine:
         new_trigger = round_to_tick(raw_trigger, tick, mode="down")
         step_paise = self._cfg.trail_step_ticks * tick
 
-        if leg.sl_order_id is not None and new_trigger >= leg.sl_trigger_paise + step_paise:
+        last_mod = self._last_trail_mod_ns_by_token.get(leg.contract.token, -1)
+        cooled = (
+            last_mod < 0
+            or self._trail_mod_cooldown_ns == 0
+            or (ts_ns >= last_mod and (ts_ns - last_mod) >= self._trail_mod_cooldown_ns)
+        )
+        if (
+            leg.sl_order_id is not None
+            and new_trigger >= leg.sl_trigger_paise + step_paise
+            and cooled
+        ):
+            self._last_trail_mod_ns_by_token[leg.contract.token] = ts_ns
             new_limit = compute_sl_limit_paise(
                 new_trigger,
                 self._cfg.sl_limit_buffer_bps,
@@ -583,6 +712,26 @@ class StrangleEngine:
     ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
         if leg.status is not LegStatus.ENTRY_PENDING:
             return state, ()
+        if update.status is OrderStatus.OPEN and update.filled_qty > leg.entry_filled_qty:
+            # Record incremental partial fill on entry while keeping ENTRY_PENDING active.
+            delta = update.filled_qty - leg.entry_filled_qty
+            if update.avg_price_paise > 0:
+                new_val = update.filled_qty * update.avg_price_paise
+                avg_px = new_val // update.filled_qty
+                buy_chg = compute_order_charges_paise(
+                    Side.BUY, delta * update.avg_price_paise, self._costs
+                )
+                updated_leg = replace(
+                    leg,
+                    entry_filled_qty=update.filled_qty,
+                    entry_filled_value_paise=new_val,
+                    entry_price_paise=avg_px,
+                    highest_ltp_paise=max(leg.highest_ltp_paise, avg_px),
+                )
+                return replace(
+                    self._with_leg(state, leg_side, updated_leg),
+                    charges_paise=state.charges_paise + buy_chg,
+                ), ()
         if update.status is OrderStatus.COMPLETE:
             return self._on_entry_complete(state, leg_side, leg, update)
         if update.status in (OrderStatus.REJECTED, OrderStatus.CANCELLED):
@@ -600,7 +749,15 @@ class StrangleEngine:
     ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
         fill_qty = update.filled_qty if update.filled_qty > 0 else leg.qty
         entry_px = update.avg_price_paise
-        buy_charges = compute_order_charges_paise(Side.BUY, fill_qty * entry_px, self._costs)
+        if entry_px <= 0:
+            # Never construct a Rs 0.05 SL or book fake profit before broker reports fill price.
+            return state, ()
+        new_qty_delta = max(0, fill_qty - leg.entry_filled_qty)
+        buy_charges = (
+            compute_order_charges_paise(Side.BUY, new_qty_delta * entry_px, self._costs)
+            if new_qty_delta > 0
+            else 0
+        )
         base_state = replace(state, charges_paise=state.charges_paise + buy_charges)
 
         if (
@@ -618,6 +775,9 @@ class StrangleEngine:
                 entry_price_paise=entry_px,
                 highest_ltp_paise=entry_px,
                 status=LegStatus.OPEN,
+                entry_filled_qty=fill_qty,
+                entry_filled_value_paise=fill_qty * entry_px,
+                buy_order_count=max(1, leg.buy_order_count),
             )
             unwound, intents = self._close_leg_market(
                 filled_leg, reason, force_market=True, emergency=True
@@ -641,7 +801,20 @@ class StrangleEngine:
             status=LegStatus.OPEN,
             sl_trigger_paise=sl_trigger,
             sl_limit_paise=sl_limit,
+            entry_filled_qty=fill_qty,
+            entry_filled_value_paise=fill_qty * entry_px,
+            buy_order_count=max(1, leg.buy_order_count),
         )
+        live_ltp = self._last_ltp_by_token.get(leg.contract.token, 0)
+        if 0 < live_ltp <= sl_trigger:
+            unwound, intents = self._close_leg_market(
+                open_leg, ExitReason.SL_REJECTED_EXIT, force_market=True
+            )
+            next_state = self._with_leg(base_state, leg_side, unwound)
+            return replace(
+                next_state,
+                phase=_compute_phase(state.phase, next_state.ce_leg, next_state.pe_leg),
+            ), intents
         sl_intent = OrderIntent(
             intent_type=IntentType.PLACE_SL,
             leg_side=leg_side,
@@ -708,6 +881,14 @@ class StrangleEngine:
         if leg.status is LegStatus.CLOSED:
             return state, ()
 
+        if update.status is OrderStatus.OPEN:
+            if update.filled_qty > 0:
+                next_state, updated_leg = self._apply_partial_exit_fill(
+                    state, leg_side, leg, update, increment_order_count=False
+                )
+                return self._with_leg(next_state, leg_side, updated_leg), ()
+            return state, ()
+
         if update.status in (OrderStatus.REJECTED, OrderStatus.CANCELLED):
             return self._on_exit_order_failed(state, leg_side, leg, update)
 
@@ -722,8 +903,14 @@ class StrangleEngine:
         leg_side: OptionType,
         leg: LegPosition,
         update: OrderUpdate,
+        *,
+        increment_order_count: bool = True,
     ) -> tuple[StrangleState, LegPosition]:
-        partial_qty = min(update.filled_qty, leg.qty)
+        is_sl = update.order_id == leg.sl_order_id
+        already = leg.sl_filled_qty if is_sl else leg.exit_filled_qty
+        cum_fill = update.filled_qty
+        delta_qty = max(0, cum_fill - already)
+        partial_qty = min(delta_qty, leg.qty)
         if partial_qty <= 0:
             return state, leg
         exit_px = update.avg_price_paise
@@ -737,6 +924,9 @@ class StrangleEngine:
         remaining = leg.qty - partial_qty
         cum_qty = leg.closed_exit_qty + partial_qty
         cum_val = leg.closed_exit_value_paise + partial_qty * exit_px
+        new_sl_filled = (already + partial_qty) if is_sl else leg.sl_filled_qty
+        new_ex_filled = (already + partial_qty) if not is_sl else leg.exit_filled_qty
+        new_sell_cnt = leg.sell_order_count + (1 if increment_order_count else 0)
         if remaining <= 0:
             reason = leg.exit_reason or (
                 ExitReason.TRAILING_SL if leg.trail_active else ExitReason.STOP_LOSS
@@ -753,11 +943,16 @@ class StrangleEngine:
                 closed_exit_qty=cum_qty,
                 closed_exit_value_paise=cum_val,
                 exit_order_is_limit=False,
+                sl_filled_qty=new_sl_filled,
+                exit_filled_qty=new_ex_filled,
+                pending_cancel_order_id=None,
+                sell_order_count=new_sell_cnt,
             )
             next_state = self._with_leg(next_state, leg_side, closed_leg)
             return replace(
                 next_state,
                 phase=_compute_phase(next_state.phase, next_state.ce_leg, next_state.pe_leg),
+                last_exit_reason=reason,
             ), closed_leg
         return next_state, replace(
             leg,
@@ -765,6 +960,9 @@ class StrangleEngine:
             exit_price_paise=exit_px,
             closed_exit_qty=cum_qty,
             closed_exit_value_paise=cum_val,
+            sl_filled_qty=new_sl_filled,
+            exit_filled_qty=new_ex_filled,
+            sell_order_count=new_sell_cnt,
         )
 
     def _on_exit_order_failed(
@@ -780,7 +978,7 @@ class StrangleEngine:
                 return state, ()
 
         if update.order_id == leg.sl_order_id:
-            cleared = replace(leg, sl_order_id=None)
+            cleared = replace(leg, sl_order_id=None, pending_cancel_order_id=None)
             need_exit = leg.status is LegStatus.OPEN or (
                 leg.status is LegStatus.EXIT_PENDING and leg.exit_order_id is None
             )
@@ -801,14 +999,19 @@ class StrangleEngine:
         if update.order_id == leg.exit_order_id and leg.status is LegStatus.EXIT_PENDING:
             if leg.exit_retries < self._cfg.max_exit_retries:
                 reason = leg.exit_reason or ExitReason.MANUAL
-                retried = replace(leg, exit_order_id=None, exit_retries=leg.exit_retries + 1)
+                retried = replace(
+                    leg,
+                    exit_order_id=None,
+                    pending_cancel_order_id=None,
+                    exit_retries=leg.exit_retries + 1,
+                )
                 retried, intents = self._close_leg_market(retried, reason, force_market=True)
                 next_state = self._with_leg(state, leg_side, retried)
                 return replace(
                     next_state,
                     phase=_compute_phase(state.phase, next_state.ce_leg, next_state.pe_leg),
                 ), intents
-            halted = replace(leg, exit_order_id=None)
+            halted = replace(leg, exit_order_id=None, pending_cancel_order_id=None)
             next_state = self._with_leg(state, leg_side, halted)
             return replace(
                 next_state,
@@ -826,9 +1029,19 @@ class StrangleEngine:
         sibling: LegPosition | None,
         update: OrderUpdate,
     ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
+        is_sl = update.order_id == leg.sl_order_id
+        already = leg.sl_filled_qty if is_sl else leg.exit_filled_qty
         exit_px = update.avg_price_paise
-        fill_qty = min(update.filled_qty, leg.qty) if update.filled_qty > 0 else leg.qty
-        sell_charges = compute_order_charges_paise(Side.SELL, fill_qty * exit_px, self._costs)
+        raw_delta = max(0, update.filled_qty - already) if update.filled_qty > 0 else leg.qty
+        fill_qty = min(raw_delta, leg.qty)
+        if fill_qty <= 0 and leg.qty > 0 and update.filled_qty < leg.qty:
+            # Cumulative count still leaves shares open; wait for remaining fills.
+            return state, ()
+        sell_charges = (
+            compute_order_charges_paise(Side.SELL, fill_qty * exit_px, self._costs)
+            if fill_qty > 0
+            else 0
+        )
         gross_pnl = (exit_px - leg.entry_price_paise) * fill_qty
         reason = leg.exit_reason or (
             ExitReason.TRAILING_SL if leg.trail_active else ExitReason.STOP_LOSS
@@ -836,6 +1049,30 @@ class StrangleEngine:
         cum_qty = leg.closed_exit_qty + fill_qty
         cum_val = leg.closed_exit_value_paise + fill_qty * exit_px
         avg_exit_px = cum_val // cum_qty if cum_qty > 0 else exit_px
+        remaining = leg.qty - fill_qty
+        if remaining > 0 and update.filled_qty > 0:
+            partial_leg = replace(
+                leg,
+                qty=remaining,
+                exit_price_paise=avg_exit_px,
+                closed_exit_qty=cum_qty,
+                closed_exit_value_paise=cum_val,
+                sl_order_id=None if is_sl else leg.sl_order_id,
+                exit_order_id=None if not is_sl else leg.exit_order_id,
+                sl_filled_qty=(already + fill_qty) if is_sl else leg.sl_filled_qty,
+                exit_filled_qty=(already + fill_qty) if not is_sl else leg.exit_filled_qty,
+                pending_cancel_order_id=None,
+                sell_order_count=leg.sell_order_count + 1,
+            )
+            return self._with_leg(
+                replace(
+                    state,
+                    realized_pnl_paise=state.realized_pnl_paise + gross_pnl,
+                    charges_paise=state.charges_paise + sell_charges,
+                ),
+                leg_side,
+                partial_leg,
+            ), ()
 
         closed_leg = replace(
             leg,
@@ -848,12 +1085,17 @@ class StrangleEngine:
             closed_exit_qty=cum_qty,
             closed_exit_value_paise=cum_val,
             exit_order_is_limit=False,
+            sl_filled_qty=(already + fill_qty) if is_sl else leg.sl_filled_qty,
+            exit_filled_qty=(already + fill_qty) if not is_sl else leg.exit_filled_qty,
+            pending_cancel_order_id=None,
+            sell_order_count=leg.sell_order_count + 1,
         )
         next_state = self._with_leg(
             replace(
                 state,
                 realized_pnl_paise=state.realized_pnl_paise + gross_pnl,
                 charges_paise=state.charges_paise + sell_charges,
+                last_exit_reason=reason,
             ),
             leg_side,
             closed_leg,
@@ -883,8 +1125,8 @@ class StrangleEngine:
     ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
         tick = sibling.contract.tick_size_paise
         cost_trigger = round_to_tick(sibling.entry_price_paise, tick, mode="nearest")
-        last_ltp = self._last_ltp_by_token.get(sibling.contract.token, sibling.highest_ltp_paise)
-        if cost_trigger <= sibling.sl_trigger_paise or last_ltp <= cost_trigger:
+        last_ltp = self._last_ltp_by_token.get(sibling.contract.token, 0)
+        if last_ltp <= 0 or cost_trigger <= sibling.sl_trigger_paise or last_ltp <= cost_trigger:
             return sibling, ()
 
         new_limit = compute_sl_limit_paise(

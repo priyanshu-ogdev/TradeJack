@@ -42,7 +42,26 @@ try {
         Write-Warning "ScripMaster not found at $scripPath."
     }
 
-    python -m algotrader.cli status --env-file $envPath
+    $tz = (Get-TimeZone).Id
+    if ($tz -ne "India Standard Time") {
+        Write-Warning "System timezone is '$tz' (expected 'India Standard Time' for IST scheduling)."
+    } else {
+        Write-Host "[OK] Timezone: $tz" -ForegroundColor Green
+    }
+
+    $battery = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue
+    if ($null -ne $battery -and $battery.BatteryStatus -eq 1) {
+        Write-Warning "Laptop is on BATTERY! Plug in AC power before 09:00-15:30 IST live session."
+    } else {
+        Write-Host "[OK] Power status ready (AC / desktop)." -ForegroundColor Green
+    }
+
+    $venvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+    if (Test-Path $venvPy) {
+        & $venvPy -m algotrader.cli status --env-file $envPath
+    } else {
+        python -m algotrader.cli status --env-file $envPath
+    }
     exit $LASTEXITCODE
 } finally {
     Pop-Location

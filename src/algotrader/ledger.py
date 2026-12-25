@@ -4,6 +4,8 @@ import csv
 import json
 import logging
 import os
+import tempfile
+import time
 from dataclasses import asdict, dataclass, fields
 from datetime import date
 from pathlib import Path
@@ -15,13 +17,17 @@ from algotrader.models import LegPosition, LegStatus, Side, StrangleState
 
 logger = logging.getLogger(__name__)
 LedgerMode = Literal["LIVE", "PAPER", "BACKTEST"]
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
 def _sanitize_csv_value(value: object) -> object:
-    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+    if isinstance(value, str) and value.lstrip(" ").startswith(_CSV_FORMULA_PREFIXES):
         return "'" + value
     return value
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Invalid non-finite JSON constant in ledger: {token}")
 
 
 def _entry_dedup_key(entry: LedgerEntry) -> tuple[str, str, str, str, str, str]:
@@ -103,13 +109,16 @@ def _leg_to_entry(
     sell_turnover = leg.qty * leg.exit_price_paise
     buy_bd = compute_order_charges_breakdown(Side.BUY, buy_turnover, costs)
     sell_bd = compute_order_charges_breakdown(Side.SELL, sell_turnover, costs)
+    extra_orders = max(0, leg.buy_order_count - 1) + max(0, leg.sell_order_count - 1)
+    extra_brok = extra_orders * costs.brokerage_per_order_paise
+    extra_gst = (extra_brok * costs.gst_bps) // 10_000
 
-    brokerage = buy_bd.brokerage_paise + sell_bd.brokerage_paise
+    brokerage = buy_bd.brokerage_paise + sell_bd.brokerage_paise + extra_brok
     stt = buy_bd.stt_paise + sell_bd.stt_paise
     exch = buy_bd.exchange_fee_paise + sell_bd.exchange_fee_paise
     sebi = buy_bd.sebi_fee_paise + sell_bd.sebi_fee_paise
     stamp = buy_bd.stamp_duty_paise + sell_bd.stamp_duty_paise
-    gst = buy_bd.gst_paise + sell_bd.gst_paise
+    gst = buy_bd.gst_paise + sell_bd.gst_paise + extra_gst
     total_charges = brokerage + stt + exch + sebi + stamp + gst
     gross_pnl = sell_turnover - buy_turnover
 
@@ -206,7 +215,7 @@ class TradeLedger:
             if not raw_line.strip():
                 continue
             try:
-                data = json.loads(raw_line)
+                data = json.loads(raw_line, parse_constant=_reject_json_constant)
                 entry = LedgerEntry(**data)
             except (json.JSONDecodeError, TypeError, ValueError) as exc:
                 logger.warning(
@@ -254,10 +263,26 @@ class TradeLedger:
         target = Path(dest_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         col_names = [f.name for f in fields(LedgerEntry)]
-        with target.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=col_names)
-            writer.writeheader()
-            for entry in entries:
-                row = {k: _sanitize_csv_value(v) for k, v in asdict(entry).items()}
-                writer.writerow(row)
+        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=col_names)
+                writer.writeheader()
+                for entry in entries:
+                    row = {k: _sanitize_csv_value(v) for k, v in asdict(entry).items()}
+                    writer.writerow(row)
+                handle.flush()
+                os.fsync(handle.fileno())
+            for attempt in range(3):
+                try:
+                    os.replace(tmp_path, target)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return target

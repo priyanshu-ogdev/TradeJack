@@ -2,23 +2,33 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import logging
 import sys
+import threading
 import time
 from collections.abc import Sequence
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from algotrader.backtest import Backtester, BacktestReport, load_historical_csv
-from algotrader.broker import PaperBroker, SmartAPIBroker, download_scrip_master
+from algotrader.broker import (
+    PaperBroker,
+    SmartAPIBroker,
+    _attach_redactor,
+    _harden_logzero,
+    download_scrip_master,
+)
 from algotrader.config import (
     CostConfig,
     RiskConfig,
     StrategyConfig,
     load_broker_config_from_env,
     load_static_ips_from_env,
+    parse_ist_time_sec,
 )
 from algotrader.ledger import TradeLedger, indian_financial_year
-from algotrader.models import OptionContract, OptionType
+from algotrader.models import ExitReason, LegStatus, OptionContract, OptionType, StranglePhase
 from algotrader.move_gate import (
     audit_recent_window,
     build_daily_samples,
@@ -34,18 +44,146 @@ from algotrader.risk_guard import (
     fetch_public_ipv4,
     fetch_public_ipv6,
 )
-from algotrader.runner import SessionConfig, TradingSessionRunner
+from algotrader.runner import (
+    CapitalSizingConfig,
+    MoveGateConfig,
+    SessionConfig,
+    TradingSessionRunner,
+)
+from algotrader.runtime import (
+    install_signal_handlers,
+    now_ist_datetime,
+    now_ist_sec,
+    prevent_windows_sleep,
+)
 from algotrader.scrip_master import SensexScripMaster
 from algotrader.sizing import allocate_strangle_lots
 from algotrader.state_store import JsonStateStore
 
-_IST = timezone(timedelta(hours=5, minutes=30))
 _SENSEX_BSE_CM_TOKEN = "99919000"  # noqa: S105
+_LIVE_CONFIRM_TOKEN = "I_UNDERSTAND_LIVE_ORDERS"  # noqa: S105
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_MARKET_PREOPEN_CONNECT_SEC = 9 * 3600 + 14 * 60 + 30
+logger = logging.getLogger(__name__)
 
 
 def _now_ist_sec() -> int:
-    now = datetime.now(_IST)
-    return now.hour * 3600 + now.minute * 60 + now.second
+    return now_ist_sec()
+
+
+def _mask_client_code(code: str) -> str:
+    if not code:
+        return "UNSET"
+    if len(code) <= 3:
+        return "***"
+    return f"{code[:2]}***{code[-2:]}"
+
+
+def _configure_session_logging(log_path: str | Path) -> None:
+    target = Path(log_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    if not any(isinstance(h, RotatingFileHandler) for h in root.handlers):
+        fh = RotatingFileHandler(target, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        root.addHandler(fh)
+    _attach_redactor(root)
+    _harden_logzero()
+
+
+def _add_session_args(cmd: argparse.ArgumentParser, *, include_mode: bool) -> None:
+    _add_strategy_args(cmd)
+    if include_mode:
+        cmd.add_argument("--mode", choices=("paper", "live"), default="paper")
+        cmd.add_argument(
+            "--confirm-live",
+            default="",
+            help=f"Required verbatim value for --mode live: {_LIVE_CONFIRM_TOKEN}",
+        )
+    cmd.add_argument("--env-file", default=".env", help="Path to .env with ANGEL_* credentials")
+    cmd.add_argument("--refresh-scrip-master", action="store_true")
+    cmd.add_argument("--ledger", default="data/tradejack_ledger.jsonl", help="Path to JSONL ledger")
+    cmd.add_argument(
+        "--state-path",
+        default=None,
+        help="State file path (defaults: data/paper_state.json or data/live_state.json)",
+    )
+    cmd.add_argument(
+        "--kill-switch-file",
+        default=str(_REPO_ROOT / "KILL_SWITCH"),
+        help="Absolute path to KILL_SWITCH sentinel file",
+    )
+    cmd.add_argument(
+        "--log-file",
+        default=str(_REPO_ROOT / "logs" / "tradejack.log"),
+        help="Rotating session log file path",
+    )
+    cmd.add_argument(
+        "--ws-band-pts",
+        type=int,
+        default=3000,
+        help="WebSocket strike band around spot in index points (default 3000)",
+    )
+    cmd.add_argument("--duration-sec", type=int, default=0, help="0 runs until auto-exit/Ctrl+C")
+    cmd.add_argument(
+        "--auto-exit-ist",
+        default="15:32:00",
+        help="Auto-exit after post-close reconcile at HH:MM:SS IST (default 15:32:00)",
+    )
+    cmd.add_argument("--export-eod-csv", default=None, help="Optional EOD CA-ready CSV path")
+    cmd.add_argument(
+        "--squareoff-on-exit",
+        action="store_true",
+        help="Square off open legs on Ctrl+C/SIGTERM (default leaves exchange SL intact)",
+    )
+    cmd.add_argument(
+        "--capital-inr",
+        type=float,
+        default=0.0,
+        help="Optional fixed 50/50 capital sizing budget in INR (0 uses --lots)",
+    )
+    cmd.add_argument(
+        "--use-rms-cash",
+        action="store_true",
+        help="Use live Angel One available cash for 50/50 lot sizing",
+    )
+    cmd.add_argument(
+        "--move-gate-csv",
+        default=None,
+        help="Optional 5m Sensex CSV enabling real-time 09:20 OR5 move-gate filter",
+    )
+    cmd.add_argument("--move-gate-threshold-bps", type=int, default=50)
+    cmd.add_argument("--move-gate-cutoff", type=float, default=0.60)
+    cmd.add_argument("--move-gate-fail-open", action="store_true")
+    cmd.add_argument(
+        "--latency-ms",
+        type=int,
+        default=350,
+        help="Simulated order RTT latency in ms (paper mode default 350)",
+    )
+    cmd.add_argument(
+        "--ideal-paper",
+        action="store_true",
+        help="Disable latency/depth/impact simulation (legacy zero-latency paper mode)",
+    )
+    cmd.add_argument(
+        "--require-bid-ask",
+        action="store_true",
+        help="Require live bid/ask quotes before paper entry (always forced in live mode)",
+    )
+    cmd.add_argument(
+        "--max-trades",
+        type=int,
+        default=1,
+        help="Max trades per day (default 1; prevents immediate re-entry loops)",
+    )
+    cmd.add_argument(
+        "--max-daily-loss-inr",
+        type=float,
+        default=5000.0,
+        help="Daily MTM loss kill-switch threshold in INR (default 5000)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -77,39 +215,11 @@ def build_parser() -> argparse.ArgumentParser:
     sw.add_argument("--sl-pcts", default="0.35,0.50", help="Comma-separated SL fractions")
     sw.add_argument("--stagnation-secs", default="0,1800,2700", help="0 disables stagnation exit")
 
-    pl = sub.add_parser("paper-live", help="Stream live SmartAPI ticks into PaperBroker")
-    _add_strategy_args(pl)
-    pl.add_argument("--env-file", default=".env", help="Path to .env with ANGEL_* credentials")
-    pl.add_argument("--refresh-scrip-master", action="store_true")
-    pl.add_argument("--ledger", default="data/tradejack_ledger.jsonl", help="Path to JSONL ledger")
-    pl.add_argument(
-        "--state-path",
-        default="data/paper_state.json",
-        help="Isolated state file for paper mode (keeps live state clean)",
-    )
-    pl.add_argument(
-        "--ws-band-pts",
-        type=int,
-        default=3000,
-        help="WebSocket strike band around spot in index points (default 3000)",
-    )
-    pl.add_argument("--duration-sec", type=int, default=0, help="0 runs until Ctrl+C")
-    pl.add_argument(
-        "--latency-ms",
-        type=int,
-        default=350,
-        help="Simulated order RTT latency in ms (default 350 matching SmartAPI v2)",
-    )
-    pl.add_argument(
-        "--ideal-paper",
-        action="store_true",
-        help="Disable latency/depth/impact simulation (legacy zero-latency mode)",
-    )
-    pl.add_argument(
-        "--require-bid-ask",
-        action="store_true",
-        help="Require live bid/ask quotes before paper entry (matches live mode)",
-    )
+    tr = sub.add_parser("trade", help="Run full 09:00-15:30 IST resilient session (paper or live)")
+    _add_session_args(tr, include_mode=True)
+
+    pl = sub.add_parser("paper-live", help="Alias for `trade --mode paper` (live ticks -> paper)")
+    _add_session_args(pl, include_mode=False)
 
     pa = sub.add_parser(
         "plan-allocation",
@@ -203,16 +313,77 @@ def _canonical_ip_match(expected: str | None, actual: str | None, *, ipv6: bool)
         return False
 
 
-def _run_paper_live(args: argparse.Namespace) -> int:
-    b_cfg, _ = load_broker_config_from_env(args.env_file)
-    static_v4, static_v6 = load_static_ips_from_env(args.env_file)
-    scrip_path = Path(b_cfg.scrip_master_cache_path)
-    if args.refresh_scrip_master or not scrip_path.exists():
-        download_scrip_master(scrip_path)
-    master = SensexScripMaster.from_json_file(scrip_path)
+def _connect_with_retry(
+    broker: SmartAPIBroker,
+    stop_event: threading.Event,
+    *,
+    max_attempts: int = 8,
+) -> None:
+    backoff = 1.0
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        if stop_event.is_set():
+            raise RuntimeError("Interrupted before broker connect completed")
+        try:
+            broker.connect()
+            return
+        except Exception as exc:  # noqa: BLE001 — retry transient login/network blips
+            last_exc = exc
+            logger.warning("Connect attempt %d/%d failed: %s", attempt, max_attempts, exc)
+            if attempt == max_attempts:
+                break
+            stop_event.wait(backoff)
+            backoff = min(30.0, backoff * 2.0)
+    raise RuntimeError(f"Broker connect failed after {max_attempts} attempts: {last_exc}")
 
-    today = datetime.now(_IST).date()
-    exp = master.select_expiry(today, min_dte=0, max_dte=7)
+
+def _build_ws_token_list(
+    master: SensexScripMaster,
+    expiry: date,
+    spot_paise: int,
+    args: argparse.Namespace,
+    runner: TradingSessionRunner,
+) -> list[str]:
+    band_paise = max(50_000, args.ws_band_pts * 100)
+    tokens = master.tokens_near_spot(expiry, spot_paise, band_paise=band_paise)
+    ce, pe = master.select_balanced_strangle_contracts(
+        expiry,
+        spot_paise,
+        args.offset_mode,
+        args.offset_value,
+        ltp_by_token={},
+    )
+    for tok in (ce.token, pe.token):
+        if tok not in tokens:
+            tokens.append(tok)
+    # Always re-subscribe any restored open/pending legs even if spot drifted outside ws_band_pts.
+    for leg in (runner.state.ce_leg, runner.state.pe_leg):
+        if (
+            leg is not None
+            and leg.status is not LegStatus.CLOSED
+            and leg.contract.token not in tokens
+        ):
+            tokens.append(leg.contract.token)
+    return tokens
+
+
+def _wait_pre_open(stop_event: threading.Event, runner: TradingSessionRunner) -> None:
+    while not stop_event.is_set():
+        now_s = _now_ist_sec()
+        if now_s >= _MARKET_PREOPEN_CONNECT_SEC:
+            return
+        if runner.state.phase is StranglePhase.HALTED:
+            return
+        stop_event.wait(1.0)
+
+
+def _build_session_configs(
+    args: argparse.Namespace,
+    *,
+    is_live: bool,
+    static_v4: str | None,
+    static_v6: str | None,
+) -> tuple[StrategyConfig, RiskConfig, CapitalSizingConfig | None, MoveGateConfig | None]:
     s_cfg = StrategyConfig(
         lots=args.lots,
         otm_offset_mode=args.offset_mode,
@@ -222,75 +393,195 @@ def _run_paper_live(args: argparse.Namespace) -> int:
         expiry_day_squareoff_ist=args.expiry_squareoff,
         squareoff_ist=args.squareoff,
         stagnation_check_sec=args.stagnation_sec,
-        require_bid_ask_quotes=args.require_bid_ask,
+        require_bid_ask_quotes=True if is_live else args.require_bid_ask,
     )
     risk_cfg = RiskConfig(
         expected_static_ipv4=static_v4,
         expected_static_ipv6=static_v6,
-        require_static_ip_for_live=False,
+        require_static_ip_for_live=is_live,
+        max_trades_per_day=max(1, args.max_trades),
+        max_daily_loss_paise=max(100, round(args.max_daily_loss_inr * 100)),
+        kill_switch_file=args.kill_switch_file,
     )
+    sizing_cfg: CapitalSizingConfig | None = None
+    if args.use_rms_cash:
+        sizing_cfg = CapitalSizingConfig(mode="rms")
+    elif args.capital_inr > 0:
+        sizing_cfg = CapitalSizingConfig(
+            mode="capital", capital_paise=round(args.capital_inr * 100)
+        )
+    mg_cfg = (
+        MoveGateConfig(
+            history_csv=args.move_gate_csv,
+            threshold_bps=args.move_gate_threshold_bps,
+            cutoff=args.move_gate_cutoff,
+            fail_open=args.move_gate_fail_open,
+        )
+        if args.move_gate_csv
+        else None
+    )
+    return s_cfg, risk_cfg, sizing_cfg, mg_cfg
+
+
+def _run_session_loop(
+    args: argparse.Namespace,
+    live_feed: SmartAPIBroker,
+    master: SensexScripMaster,
+    exp: date,
+    runner: TradingSessionRunner,
+    stop_event: threading.Event,
+    *,
+    is_live: bool,
+    auto_exit_sec: int,
+) -> None:
+    _connect_with_retry(live_feed, stop_event)
+    if is_live:
+        runner.run_reconcile()
+    if args.duration_sec <= 0 and _now_ist_sec() < _MARKET_PREOPEN_CONNECT_SEC:
+        logger.info("Waiting until 09:14:30 IST pre-open connect...")
+        _wait_pre_open(stop_event, runner)
+    if stop_event.is_set():
+        return
+    spot_paise = live_feed.fetch_ltp_paise("BSE", "SENSEX", _SENSEX_BSE_CM_TOKEN)
+    bfo_tokens = _build_ws_token_list(master, exp, spot_paise, args, runner)
+    # Depth travels inside Tick for race-free consumer-thread paper matching.
+    live_feed.start_websocket(bfo_tokens, runner.tick_queue, _now_ist_sec, _SENSEX_BSE_CM_TOKEN)
+    deadline = time.monotonic() + args.duration_sec if args.duration_sec > 0 else None
+    while not stop_event.is_set() and (deadline is None or time.monotonic() < deadline):
+        now_s = _now_ist_sec()
+        runner.drain_queue(now_ist_sec=now_s)
+        if args.duration_sec <= 0 and now_s >= auto_exit_sec:
+            logger.info("Reached auto-exit %s IST; running EOD finalize", args.auto_exit_ist)
+            break
+        stop_event.wait(0.05)
+    if args.squareoff_on_exit:
+        sq_state, sq_int = runner._engine.force_squareoff(runner.state, ExitReason.MANUAL)
+        if sq_int:
+            runner._dispatch_resilient(sq_state, sq_int, time.monotonic_ns())
+    if is_live:
+        runner.run_reconcile()
+
+
+def _print_session_summary(
+    ledger_mode: str,
+    runner: TradingSessionRunner,
+    paper: PaperBroker | None,
+) -> None:
+    net_inr = (runner.state.realized_pnl_paise - runner.state.charges_paise) / 100
+    h = runner.health
+    print(
+        f"mode={ledger_mode} phase={runner.state.phase} net_inr={net_inr:.2f} "
+        f"ticks={h.ticks_processed} ws_reconnects={h.ws_reconnects} "
+        f"rest_polls={h.rest_fallback_polls} reconciles={h.reconciles} "
+        f"retries={h.pending_retries_enqueued}/{h.pending_retries_succeeded} "
+        f"errors={h.broker_errors} gap_esc={h.gap_escalations}"
+    )
+    if paper is not None:
+        st = paper.stats
+        print(
+            f"paper_realism orders={st.orders_submitted} fills={st.fills} "
+            f"partials={st.partial_fills} cancel_races_lost={st.cancel_races_lost} "
+            f"gap_skips={st.gap_skips} avg_lat_ms={st.avg_latency_ms:.1f} "
+            f"avg_impact_bps={st.avg_impact_bps:.1f} "
+            f"slippage_inr={st.total_slippage_paise / 100:.2f}"
+        )
+
+
+def _run_session(args: argparse.Namespace, *, mode: str) -> int:
+    is_live = mode == "live"
+    if is_live and args.confirm_live != _LIVE_CONFIRM_TOKEN:
+        print(
+            f"Refusing live mode: pass --confirm-live {_LIVE_CONFIRM_TOKEN} explicitly.",
+            file=sys.stderr,
+        )
+        return 2
+
+    _configure_session_logging(args.log_file)
+    b_cfg, _ = load_broker_config_from_env(args.env_file)
+    static_v4, static_v6 = load_static_ips_from_env(args.env_file)
+    scrip_path = Path(b_cfg.scrip_master_cache_path)
+    age_hours = (
+        (time.time() - scrip_path.stat().st_mtime) / 3600.0 if scrip_path.exists() else 9999.0
+    )
+    if args.refresh_scrip_master or not scrip_path.exists() or age_hours > 24.0:
+        download_scrip_master(scrip_path)
+    master = SensexScripMaster.from_json_file(scrip_path)
+
+    today = now_ist_datetime().date()
+    exp = master.select_expiry(today, min_dte=0, max_dte=7)
+    costs = CostConfig.for_trade_date(today)
+    s_cfg, risk_cfg, sizing_cfg, mg_cfg = _build_session_configs(
+        args, is_live=is_live, static_v4=static_v4, static_v6=static_v6
+    )
+    auto_exit_sec = parse_ist_time_sec(args.auto_exit_ist)
+    state_path = args.state_path or ("data/live_state.json" if is_live else "data/paper_state.json")
+
     live_feed = SmartAPIBroker(b_cfg, risk_cfg, TokenBucketRateLimiter(risk_cfg.max_ops))
-    run_tag = datetime.now(_IST).strftime("S%H%M%S_")
-    sim_cfg = (
-        PaperSimConfig(id_prefix=run_tag)
-        if args.ideal_paper
-        else PaperSimConfig.realistic_live(latency_ms=args.latency_ms, id_prefix=run_tag)
-    )
-    paper = PaperBroker(CostConfig(), sim_config=sim_cfg)
+    paper: PaperBroker | None = None
+    if is_live:
+        exec_broker: PaperBroker | SmartAPIBroker = live_feed
+        ledger_mode = "LIVE"
+    else:
+        run_tag = now_ist_datetime().strftime("S%H%M%S_")
+        sim_cfg = (
+            PaperSimConfig(id_prefix=run_tag)
+            if args.ideal_paper
+            else PaperSimConfig.realistic_live(latency_ms=args.latency_ms, id_prefix=run_tag)
+        )
+        paper = PaperBroker(costs, sim_config=sim_cfg)
+        exec_broker = paper
+        ledger_mode = "PAPER"
+
+    stop_event = threading.Event()
+    restore_signals = install_signal_handlers(stop_event)
     ledger = TradeLedger(args.ledger)
     runner = TradingSessionRunner(
         SessionConfig(
             today,
             s_cfg,
-            CostConfig(),
+            costs,
             risk_cfg,
             spot_token=_SENSEX_BSE_CM_TOKEN,
-            ledger_mode="PAPER",
+            product_type=b_cfg.product_type,
+            ledger_mode=ledger_mode,
+            sizing=sizing_cfg,
+            move_gate=mg_cfg,
         ),
         master,
-        paper,
-        JsonStateStore(args.state_path),
+        exec_broker,
+        JsonStateStore(state_path),
         ledger=ledger,
     )
 
-    live_feed.connect()
     try:
-        spot_paise = live_feed.fetch_ltp_paise("BSE", "SENSEX", _SENSEX_BSE_CM_TOKEN)
-        band_paise = max(50_000, args.ws_band_pts * 100)
-        bfo_tokens = master.tokens_near_spot(exp, spot_paise, band_paise=band_paise)
-        ce, pe = master.select_strangle_contracts(
-            exp, spot_paise, args.offset_mode, args.offset_value
-        )
-        for tok in (ce.token, pe.token):
-            if tok not in bfo_tokens:
-                bfo_tokens.append(tok)
-        live_feed.start_websocket(
-            bfo_tokens,
-            runner.tick_queue,
-            _now_ist_sec,
-            _SENSEX_BSE_CM_TOKEN,
-            depth_callback=paper.update_depth,
-        )
-        deadline = time.monotonic() + args.duration_sec if args.duration_sec > 0 else None
-        while deadline is None or time.monotonic() < deadline:
-            runner.drain_queue(now_ist_sec=_now_ist_sec())
-            time.sleep(0.05)
-    except KeyboardInterrupt:
-        pass
+        with prevent_windows_sleep():
+            _run_session_loop(
+                args,
+                live_feed,
+                master,
+                exp,
+                runner,
+                stop_event,
+                is_live=is_live,
+                auto_exit_sec=auto_exit_sec,
+            )
     finally:
+        restore_signals()
         live_feed.disconnect()
-    ledger.record_strangle_state(runner.state, CostConfig(), mode="PAPER")
-    net_inr = (runner.state.realized_pnl_paise - runner.state.charges_paise) / 100
-    st = paper.stats
-    print(f"paper_phase={runner.state.phase} net_inr={net_inr:.2f}")
-    print(
-        f"paper_realism orders={st.orders_submitted} fills={st.fills} "
-        f"partials={st.partial_fills} cancel_races_lost={st.cancel_races_lost} "
-        f"gap_skips={st.gap_skips} avg_lat_ms={st.avg_latency_ms:.1f} "
-        f"avg_impact_bps={st.avg_impact_bps:.1f} "
-        f"slippage_inr={st.total_slippage_paise / 100:.2f}"
+        ledger.record_strangle_state(runner.state, costs, mode=ledger_mode)
+        if args.export_eod_csv:
+            ledger.export_csv(args.export_eod_csv, mode=ledger_mode)
+
+    has_open = any(
+        leg is not None and leg.status is not LegStatus.CLOSED
+        for leg in (runner.state.ce_leg, runner.state.pe_leg)
     )
-    return 0
+    _print_session_summary(ledger_mode, runner, paper)
+    return 2 if (is_live and (has_open or runner.state.phase is StranglePhase.HALTED)) else 0
+
+
+def _run_paper_live(args: argparse.Namespace) -> int:
+    return _run_session(args, mode="paper")
 
 
 def _run_status(args: argparse.Namespace) -> int:
@@ -313,7 +604,7 @@ def _run_status(args: argparse.Namespace) -> int:
         if not val
     ]
     endpoint = "v2(IPv6)" if b_cfg.use_ipv6_endpoint else "v1(IPv4)"
-    print(f"brand=TradeJack client={b_cfg.client_code or 'UNSET'} endpoint={endpoint}")
+    print(f"brand=TradeJack client={_mask_client_code(b_cfg.client_code)} endpoint={endpoint}")
     v4_match = _canonical_ip_match(static_v4, current_v4, ipv6=False)
     v6_match = _canonical_ip_match(static_v6, current_v6, ipv6=True)
     print(f"ipv4={current_v4 or 'NONE'} cfg={static_v4 or 'UNSET'} match={v4_match}")
@@ -465,7 +756,7 @@ def _run_move_gate(args: argparse.Namespace) -> int:
 
 
 def _run_tax_report(args: argparse.Namespace) -> int:
-    fy = args.fy or indian_financial_year(datetime.now(_IST).date().isoformat())
+    fy = args.fy or indian_financial_year(now_ist_datetime().date().isoformat())
     ledger = TradeLedger(args.ledger)
     summary = ledger.summarize_fy(fy, mode=args.mode)
     if args.export_csv:
@@ -481,54 +772,60 @@ def _run_tax_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_backtest_cmd(args: argparse.Namespace) -> int:
+    master = SensexScripMaster.from_json_file(args.scrip_master)
+    rows = load_historical_csv(args.csv)
+    cfg = StrategyConfig(
+        lots=args.lots,
+        otm_offset_mode=args.offset_mode,
+        otm_offset_value=args.offset_value,
+        sl_pct=args.sl_pct,
+        tp_multiplier=args.tp_multiplier,
+        expiry_day_squareoff_ist=args.expiry_squareoff,
+        squareoff_ist=args.squareoff,
+        stagnation_check_sec=args.stagnation_sec,
+    )
+    report = Backtester(cfg, CostConfig(), master).run(rows)
+    print(
+        f"trades={report.total_trades} win_rate={report.win_rate:.1%} "
+        f"net_inr={report.net_pnl_paise / 100:.2f} "
+        f"charges_inr={report.total_charges_paise / 100:.2f} "
+        f"max_dd_inr={report.max_drawdown_paise / 100:.2f}"
+    )
+    return 0
+
+
+def _run_sweep_cmd(args: argparse.Namespace) -> int:
+    offsets = [float(x) for x in args.offsets.split(",")]
+    sls = [float(x) for x in args.sl_pcts.split(",")]
+    stags = [int(x) for x in args.stagnation_secs.split(",")]
+    for off, sl, stag, rep in run_parameter_sweep(args.csv, args.scrip_master, offsets, sls, stags):
+        print(
+            f"offset={off:g} sl={sl:.2f} stag_s={stag} | "
+            f"net_inr={rep.net_pnl_paise / 100:.2f} win={rep.win_rate:.1%} "
+            f"max_dd_inr={rep.max_drawdown_paise / 100:.2f}"
+        )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for TradeJack commands."""
     args = build_parser().parse_args(argv)
+    handlers = {
+        "status": _run_status,
+        "plan-allocation": _run_plan_allocation,
+        "move-gate": _run_move_gate,
+        "tax-report": _run_tax_report,
+        "backtest": _run_backtest_cmd,
+        "sweep": _run_sweep_cmd,
+        "paper-live": _run_paper_live,
+    }
     try:
-        if args.command == "status":
-            return _run_status(args)
-        if args.command == "plan-allocation":
-            return _run_plan_allocation(args)
-        if args.command == "move-gate":
-            return _run_move_gate(args)
-        if args.command == "tax-report":
-            return _run_tax_report(args)
-        if args.command == "backtest":
-            master = SensexScripMaster.from_json_file(args.scrip_master)
-            rows = load_historical_csv(args.csv)
-            cfg = StrategyConfig(
-                lots=args.lots,
-                otm_offset_mode=args.offset_mode,
-                otm_offset_value=args.offset_value,
-                sl_pct=args.sl_pct,
-                tp_multiplier=args.tp_multiplier,
-                expiry_day_squareoff_ist=args.expiry_squareoff,
-                squareoff_ist=args.squareoff,
-                stagnation_check_sec=args.stagnation_sec,
-            )
-            report = Backtester(cfg, CostConfig(), master).run(rows)
-            print(
-                f"trades={report.total_trades} win_rate={report.win_rate:.1%} "
-                f"net_inr={report.net_pnl_paise / 100:.2f} "
-                f"charges_inr={report.total_charges_paise / 100:.2f} "
-                f"max_dd_inr={report.max_drawdown_paise / 100:.2f}"
-            )
-            return 0
-        if args.command == "sweep":
-            offsets = [float(x) for x in args.offsets.split(",")]
-            sls = [float(x) for x in args.sl_pcts.split(",")]
-            stags = [int(x) for x in args.stagnation_secs.split(",")]
-            for off, sl, stag, rep in run_parameter_sweep(
-                args.csv, args.scrip_master, offsets, sls, stags
-            ):
-                print(
-                    f"offset={off:g} sl={sl:.2f} stag_s={stag} | "
-                    f"net_inr={rep.net_pnl_paise / 100:.2f} win={rep.win_rate:.1%} "
-                    f"max_dd_inr={rep.max_drawdown_paise / 100:.2f}"
-                )
-            return 0
-        if args.command == "paper-live":
-            return _run_paper_live(args)
+        if args.command == "trade":
+            return _run_session(args, mode=args.mode)
+        fn = handlers.get(args.command)
+        if fn is not None:
+            return fn(args)
     except (OSError, ValueError, KeyError, LookupError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
