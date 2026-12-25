@@ -28,6 +28,7 @@ from algotrader.move_gate import (
     evaluate_walk_forward_variance,
     load_5m_bars_csv,
 )
+from algotrader.paper_sim import PaperSimConfig
 from algotrader.risk_guard import (
     TokenBucketRateLimiter,
     fetch_public_ipv4,
@@ -93,6 +94,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="WebSocket strike band around spot in index points (default 3000)",
     )
     pl.add_argument("--duration-sec", type=int, default=0, help="0 runs until Ctrl+C")
+    pl.add_argument(
+        "--latency-ms",
+        type=int,
+        default=350,
+        help="Simulated order RTT latency in ms (default 350 matching SmartAPI v2)",
+    )
+    pl.add_argument(
+        "--ideal-paper",
+        action="store_true",
+        help="Disable latency/depth/impact simulation (legacy zero-latency mode)",
+    )
+    pl.add_argument(
+        "--require-bid-ask",
+        action="store_true",
+        help="Require live bid/ask quotes before paper entry (matches live mode)",
+    )
 
     pa = sub.add_parser(
         "plan-allocation",
@@ -205,7 +222,7 @@ def _run_paper_live(args: argparse.Namespace) -> int:
         expiry_day_squareoff_ist=args.expiry_squareoff,
         squareoff_ist=args.squareoff,
         stagnation_check_sec=args.stagnation_sec,
-        require_bid_ask_quotes=False,
+        require_bid_ask_quotes=args.require_bid_ask,
     )
     risk_cfg = RiskConfig(
         expected_static_ipv4=static_v4,
@@ -213,7 +230,13 @@ def _run_paper_live(args: argparse.Namespace) -> int:
         require_static_ip_for_live=False,
     )
     live_feed = SmartAPIBroker(b_cfg, risk_cfg, TokenBucketRateLimiter(risk_cfg.max_ops))
-    paper = PaperBroker(CostConfig())
+    run_tag = datetime.now(_IST).strftime("S%H%M%S_")
+    sim_cfg = (
+        PaperSimConfig(id_prefix=run_tag)
+        if args.ideal_paper
+        else PaperSimConfig.realistic_live(latency_ms=args.latency_ms, id_prefix=run_tag)
+    )
+    paper = PaperBroker(CostConfig(), sim_config=sim_cfg)
     ledger = TradeLedger(args.ledger)
     runner = TradingSessionRunner(
         SessionConfig(
@@ -241,7 +264,13 @@ def _run_paper_live(args: argparse.Namespace) -> int:
         for tok in (ce.token, pe.token):
             if tok not in bfo_tokens:
                 bfo_tokens.append(tok)
-        live_feed.start_websocket(bfo_tokens, runner.tick_queue, _now_ist_sec, _SENSEX_BSE_CM_TOKEN)
+        live_feed.start_websocket(
+            bfo_tokens,
+            runner.tick_queue,
+            _now_ist_sec,
+            _SENSEX_BSE_CM_TOKEN,
+            depth_callback=paper.update_depth,
+        )
         deadline = time.monotonic() + args.duration_sec if args.duration_sec > 0 else None
         while deadline is None or time.monotonic() < deadline:
             runner.drain_queue(now_ist_sec=_now_ist_sec())
@@ -252,7 +281,15 @@ def _run_paper_live(args: argparse.Namespace) -> int:
         live_feed.disconnect()
     ledger.record_strangle_state(runner.state, CostConfig(), mode="PAPER")
     net_inr = (runner.state.realized_pnl_paise - runner.state.charges_paise) / 100
+    st = paper.stats
     print(f"paper_phase={runner.state.phase} net_inr={net_inr:.2f}")
+    print(
+        f"paper_realism orders={st.orders_submitted} fills={st.fills} "
+        f"partials={st.partial_fills} cancel_races_lost={st.cancel_races_lost} "
+        f"gap_skips={st.gap_skips} avg_lat_ms={st.avg_latency_ms:.1f} "
+        f"avg_impact_bps={st.avg_impact_bps:.1f} "
+        f"slippage_inr={st.total_slippage_paise / 100:.2f}"
+    )
     return 0
 
 

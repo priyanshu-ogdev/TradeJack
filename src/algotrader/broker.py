@@ -32,6 +32,13 @@ from algotrader.models import (
     StrangleState,
     Tick,
 )
+from algotrader.paper_sim import (
+    DepthLevel,
+    PaperExecutionStats,
+    PaperSimConfig,
+    apply_size_impact_paise,
+    walk_order_book,
+)
 from algotrader.risk_guard import (
     TokenBucketRateLimiter,
     fetch_public_ipv4,
@@ -268,6 +275,67 @@ def parse_ws_quote(
     )
 
 
+def _extract_depth_levels(depth_list: object) -> tuple[DepthLevel, ...]:
+    if not isinstance(depth_list, list) or not depth_list:
+        return ()
+    levels: list[DepthLevel] = []
+    for item in depth_list:
+        if not isinstance(item, Mapping):
+            continue
+        px = _parse_price_paise(item.get("price"))
+        qty_raw = item.get("quantity")
+        if px is None or qty_raw is None or isinstance(qty_raw, bool):
+            continue
+        qty = round(float(str(qty_raw)))
+        if qty > 0:
+            levels.append(DepthLevel(price_paise=px, qty=qty))
+    return tuple(levels)
+
+
+def extract_ws_depth(
+    message: Mapping[str, object],
+) -> tuple[str, tuple[DepthLevel, ...], tuple[DepthLevel, ...]] | None:
+    """Extract (token, bids, asks) full 5-level depth from SmartWebSocketV2 mode=3."""
+    token = message.get("token") or message.get("tk")
+    if token is None:
+        return None
+    bids = _extract_depth_levels(message.get("best_5_buy_data"))
+    asks = _extract_depth_levels(message.get("best_5_sell_data"))
+    if not bids and not asks:
+        return None
+    return str(token), bids, asks
+
+
+def validate_bfo_order_intent(intent: OrderIntent) -> None:
+    """Shared BFO pre-flight order validator enforced identically in live and realistic paper."""
+    if intent.contract.exchange != "BFO":
+        raise ValueError(f"Expected BFO exchange, got {intent.contract.exchange!r}")
+    if intent.qty <= 0 or intent.qty % intent.contract.lot_size != 0:
+        raise ValueError(f"Invalid order qty {intent.qty} for lot_size {intent.contract.lot_size}")
+    if intent.contract.freeze_qty > 0 and intent.qty > intent.contract.freeze_qty:
+        raise ValueError(
+            f"Order qty {intent.qty} exceeds BFO freeze_qty {intent.contract.freeze_qty}; "
+            "slice order before submitting"
+        )
+    tick = intent.contract.tick_size_paise
+    if intent.order_type is OrderType.LIMIT:
+        if intent.price_paise <= 0 or intent.price_paise % tick != 0:
+            raise ValueError(f"Invalid LIMIT price {intent.price_paise} (tick={tick})")
+    elif intent.order_type is OrderType.STOPLOSS_LIMIT:
+        bad_ticks = intent.trigger_paise % tick != 0 or intent.price_paise % tick != 0
+        bad_bounds = intent.trigger_paise <= 0 or intent.price_paise <= 0
+        bad_order = (
+            intent.price_paise > intent.trigger_paise
+            if intent.transaction_type is Side.SELL
+            else intent.price_paise < intent.trigger_paise
+        )
+        if bad_bounds or bad_ticks or bad_order:
+            raise ValueError(
+                f"Invalid STOPLOSS_LIMIT side={intent.transaction_type.value} "
+                f"price={intent.price_paise} trigger={intent.trigger_paise} (tick={tick})"
+            )
+
+
 class BrokerAdapter(Protocol):
     @property
     def last_order_id(self) -> str | None: ...
@@ -290,32 +358,110 @@ class _PaperStopOrder:
     order_id: str
     token: str
     qty: int
+    remaining_qty: int
+    lot_size: int
+    tick_size_paise: int
     trigger_paise: int
     limit_paise: int
+    submit_ts_ns: int = 0
+    activate_ts_ns: int = 0
+    gap_active: bool = False
+    pending_mod: tuple[int, int, int] | None = None
 
 
 @dataclass(slots=True)
 class _PaperLimitOrder:
     order_id: str
     intent: OrderIntent
+    remaining_qty: int
+    submit_ts_ns: int = 0
+    activate_ts_ns: int = 0
+
+
+@dataclass(slots=True)
+class _InFlightCancel:
+    order_id: str
+    token: str
+    variety: OrderVariety
+    effective_ts_ns: int
+
+
+@dataclass(slots=True)
+class _OrderBookAccum:
+    filled_qty: int = 0
+    filled_value_paise: int = 0
+    status: str = "open"
 
 
 class PaperBroker:
-    """Realistic tick-driven paper simulator with slippage and SL-L gap-skip behavior."""
+    """Tick-driven paper simulator supporting latency, 5-level depth, impact & BFO rules."""
 
-    def __init__(self, cost_config: CostConfig) -> None:
+    def __init__(
+        self,
+        cost_config: CostConfig,
+        sim_config: PaperSimConfig | None = None,
+    ) -> None:
         self._costs = cost_config
+        self._sim = sim_config or PaperSimConfig()
+        self._limiter = (
+            TokenBucketRateLimiter(self._sim.max_ops) if self._sim.max_ops is not None else None
+        )
         self._seq = 0
         self._last_order_id: str | None = None
         self._last_ticks: dict[str, Tick] = {}
+        self._depth_bids: dict[str, tuple[DepthLevel, ...]] = {}
+        self._depth_asks: dict[str, tuple[DepthLevel, ...]] = {}
         self._open_stops: dict[str, _PaperStopOrder] = {}
         self._open_buy_stops: dict[str, _PaperStopOrder] = {}
         self._open_limits: dict[str, _PaperLimitOrder] = {}
+        self._in_flight_cancels: list[_InFlightCancel] = []
         self._order_book: list[OrderBookRow] = []
+        self._order_book_index: dict[str, int] = {}
+        self._order_book_accum: dict[str, _OrderBookAccum] = {}
+        self._orders_submitted = 0
+        self._fills = 0
+        self._latency_fills = 0
+        self._partial_fills = 0
+        self._cancel_races_lost = 0
+        self._gap_skips = 0
+        self._total_latency_ns = 0
+        self._total_impact_bps = 0
+        self._total_slippage_paise = 0
 
     @property
     def last_order_id(self) -> str | None:
         return self._last_order_id
+
+    @property
+    def stats(self) -> PaperExecutionStats:
+        avg_lat_ms = (
+            (self._total_latency_ns / self._latency_fills) / 1_000_000.0
+            if self._latency_fills > 0
+            else 0.0
+        )
+        avg_imp = self._total_impact_bps / self._fills if self._fills > 0 else 0.0
+        return PaperExecutionStats(
+            orders_submitted=self._orders_submitted,
+            fills=self._fills,
+            partial_fills=self._partial_fills,
+            cancel_races_lost=self._cancel_races_lost,
+            gap_skips=self._gap_skips,
+            avg_latency_ms=avg_lat_ms,
+            avg_impact_bps=avg_imp,
+            total_slippage_paise=self._total_slippage_paise,
+        )
+
+    def update_depth(
+        self,
+        token: str,
+        bids: tuple[DepthLevel, ...],
+        asks: tuple[DepthLevel, ...],
+    ) -> None:
+        """Cache latest 5-level bid/ask depth snapshot for VWAP & partial-fill matching."""
+        if bids:
+            self._depth_bids[token] = bids
+        if asks:
+            self._depth_asks[token] = asks
 
     def connect(self) -> None:
         return None
@@ -332,135 +478,305 @@ class PaperBroker:
 
     def _next_id(self, prefix: str) -> str:
         self._seq += 1
-        oid = f"{prefix}_{self._seq}"
+        tag = f"{self._sim.id_prefix}{prefix}" if self._sim.id_prefix else prefix
+        oid = f"{tag}_{self._seq}"
         self._last_order_id = oid
         return oid
 
-    def _fill_price(self, intent: OrderIntent) -> int | None:
-        tick = self._last_ticks.get(intent.contract.token)
+    def _reference_price(self, tick: Tick | None, intent: OrderIntent) -> int:
         if tick is None:
             if intent.price_paise <= 0:
                 raise RuntimeError(f"No market tick cached for token {intent.contract.token}")
-            base = intent.price_paise
-        elif intent.transaction_type is Side.BUY:
-            base = tick.ask_paise if tick.ask_paise > 0 else tick.ltp_paise
-        else:
-            base = tick.bid_paise if tick.bid_paise > 0 else tick.ltp_paise
+            return intent.price_paise
+        if intent.transaction_type is Side.BUY:
+            if tick.ask_paise > 0:
+                return tick.ask_paise
+            adj = (tick.ltp_paise * self._sim.half_spread_fallback_bps) // 10_000
+            return tick.ltp_paise + adj
+        if tick.bid_paise > 0:
+            return tick.bid_paise
+        adj = (tick.ltp_paise * self._sim.half_spread_fallback_bps) // 10_000
+        return max(intent.contract.tick_size_paise, tick.ltp_paise - adj)
 
-        if intent.order_type is OrderType.LIMIT and intent.price_paise > 0:
-            if intent.transaction_type is Side.BUY and base > intent.price_paise:
-                return None
-            if intent.transaction_type is Side.SELL and base < intent.price_paise:
-                return None
-            return base
+    def _limit_crossed(self, side: Side, ref_px: int, lim_cap: int) -> bool:
+        if self._sim.require_trade_through_for_limit:
+            return ref_px < lim_cap if side is Side.BUY else ref_px > lim_cap
+        return ref_px <= lim_cap if side is Side.BUY else ref_px >= lim_cap
 
-        return apply_slippage_paise(
-            base,
+    def _match_from_depth(
+        self,
+        intent: OrderIntent,
+        qty: int,
+        ref_px: int,
+        lim_cap: int,
+    ) -> tuple[int, int, int] | None:
+        if not self._sim.depth_book_enabled:
+            return None
+        levels = (
+            self._depth_asks.get(intent.contract.token, ())
+            if intent.transaction_type is Side.BUY
+            else self._depth_bids.get(intent.contract.token, ())
+        )
+        if not levels:
+            return None
+        d_qty, d_vwap = walk_order_book(
+            levels,
+            qty,
+            intent.transaction_type,
+            limit_paise=lim_cap,
+            residual_sweep_bps=self._sim.residual_sweep_bps,
+        )
+        if d_qty <= 0:
+            return 0, 0, 0
+        fill_px = d_vwap
+        if lim_cap == 0:
+            fill_px = apply_size_impact_paise(
+                fill_px,
+                d_qty,
+                intent.contract.lot_size,
+                intent.transaction_type,
+                self._sim.impact_bps_per_lot,
+                intent.contract.tick_size_paise,
+            )
+        slip = (
+            (fill_px - ref_px) * d_qty
+            if intent.transaction_type is Side.BUY
+            else (ref_px - fill_px) * d_qty
+        )
+        return d_qty, fill_px, max(0, slip)
+
+    def _match_qty_and_price(
+        self,
+        intent: OrderIntent,
+        qty: int,
+    ) -> tuple[int, int, int, int]:
+        """Return (filled_qty, avg_fill_paise, slippage_paise, ref_px)."""
+        tick = self._last_ticks.get(intent.contract.token)
+        ref_px = self._reference_price(tick, intent)
+        is_limit = intent.order_type is OrderType.LIMIT and intent.price_paise > 0
+        lim_cap = intent.price_paise if is_limit else 0
+
+        if is_limit and not self._limit_crossed(intent.transaction_type, ref_px, lim_cap):
+            return 0, 0, 0, ref_px
+
+        depth_match = self._match_from_depth(intent, qty, ref_px, lim_cap)
+        if depth_match is not None:
+            return depth_match[0], depth_match[1], depth_match[2], ref_px
+
+        if is_limit:
+            return qty, ref_px, 0, ref_px
+        base = apply_slippage_paise(
+            ref_px,
             intent.transaction_type,
             self._costs.slippage_bps,
             self._costs.slippage_ticks,
             intent.contract.tick_size_paise,
         )
+        fill_px = apply_size_impact_paise(
+            base,
+            qty,
+            intent.contract.lot_size,
+            intent.transaction_type,
+            self._sim.impact_bps_per_lot,
+            intent.contract.tick_size_paise,
+        )
+        slip = (
+            (fill_px - ref_px) * qty
+            if intent.transaction_type is Side.BUY
+            else (ref_px - fill_px) * qty
+        )
+        return qty, fill_px, max(0, slip), ref_px
+
+    def _record_stats(
+        self,
+        filled_qty: int,
+        requested_qty: int,
+        latency_ns: int | None,
+        slip_paise: int,
+        ref_px: int,
+    ) -> None:
+        self._fills += 1
+        if filled_qty < requested_qty:
+            self._partial_fills += 1
+        if latency_ns is not None:
+            self._latency_fills += 1
+            self._total_latency_ns += max(0, latency_ns)
+        self._total_slippage_paise += max(0, slip_paise)
+        if ref_px > 0 and filled_qty > 0:
+            self._total_impact_bps += (slip_paise * 10_000) // (ref_px * filled_qty)
+
+    def _make_stop_order(self, prefix: str, intent: OrderIntent, ts_ns: int) -> _PaperStopOrder:
+        oid = self._next_id(prefix)
+        return _PaperStopOrder(
+            order_id=oid,
+            token=intent.contract.token,
+            qty=intent.qty,
+            remaining_qty=intent.qty,
+            lot_size=intent.contract.lot_size,
+            tick_size_paise=intent.contract.tick_size_paise,
+            trigger_paise=intent.trigger_paise,
+            limit_paise=intent.price_paise,
+            submit_ts_ns=ts_ns,
+            activate_ts_ns=ts_ns + self._sim.order_latency_ns,
+        )
+
+    def _modify_stop_order(
+        self,
+        store: dict[str, _PaperStopOrder],
+        order_id: str,
+        intent: OrderIntent,
+        ts_ns: int,
+    ) -> None:
+        existing = store.get(order_id)
+        if existing is not None:
+            if self._sim.order_latency_ns > 0:
+                existing.pending_mod = (
+                    ts_ns + self._sim.order_latency_ns,
+                    intent.trigger_paise,
+                    intent.price_paise,
+                )
+            else:
+                existing.trigger_paise = intent.trigger_paise
+                existing.limit_paise = intent.price_paise
+        self._last_order_id = order_id
+
+    def _submit_cancel(self, order_id: str, intent: OrderIntent, ts_ns: int) -> list[OrderUpdate]:
+        self._last_order_id = order_id
+        if self._sim.cancel_latency_ns > 0:
+            self._in_flight_cancels.append(
+                _InFlightCancel(
+                    order_id=order_id,
+                    token=intent.contract.token,
+                    variety=intent.variety,
+                    effective_ts_ns=ts_ns + self._sim.cancel_latency_ns,
+                )
+            )
+            return []
+        return self._apply_cancel(order_id, intent.variety, ts_ns)
 
     def submit_intent(self, intent: OrderIntent, ts_ns: int) -> list[OrderUpdate]:
         self._last_order_id = None
-        if (
-            intent.intent_type is IntentType.PLACE_ENTRY
+        if self._sim.validate_bfo_rules and intent.intent_type is not IntentType.CANCEL_ORDER:
+            validate_bfo_order_intent(intent)
+        if self._limiter is not None:
+            self._limiter.acquire_or_raise(max_wait_sec=0.0)
+        self._orders_submitted += 1
+        return self._route_intent(intent, ts_ns)
+
+    def _route_intent(self, intent: OrderIntent, ts_ns: int) -> list[OrderUpdate]:
+        it = intent.intent_type
+        is_buy_sll = (
+            it is IntentType.PLACE_ENTRY
             and intent.order_type is OrderType.STOPLOSS_LIMIT
             and intent.transaction_type is Side.BUY
-        ):
-            oid = self._next_id("PBSL")
-            self._open_buy_stops[oid] = _PaperStopOrder(
-                order_id=oid,
-                token=intent.contract.token,
-                qty=intent.qty,
-                trigger_paise=intent.trigger_paise,
-                limit_paise=intent.price_paise,
-            )
+        )
+        if is_buy_sll:
+            stop = self._make_stop_order("PBSL", intent, ts_ns)
+            self._open_buy_stops[stop.order_id] = stop
             return []
-        if intent.intent_type in (
-            IntentType.PLACE_ENTRY,
-            IntentType.EXIT_MARKET,
-            IntentType.EMERGENCY_UNWIND,
-        ):
+        if it in (IntentType.PLACE_ENTRY, IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND):
             return self._submit_immediate(intent, ts_ns)
-        if intent.intent_type is IntentType.MODIFY_ENTRY and intent.order_id:
-            existing_buy = self._open_buy_stops.get(intent.order_id)
-            if existing_buy is not None:
-                existing_buy.trigger_paise = intent.trigger_paise
-                existing_buy.limit_paise = intent.price_paise
-            self._last_order_id = intent.order_id
+        if it is IntentType.PLACE_SL:
+            stop = self._make_stop_order("PSL", intent, ts_ns)
+            self._open_stops[stop.order_id] = stop
             return []
-        if intent.intent_type is IntentType.PLACE_SL:
-            oid = self._next_id("PSL")
-            self._open_stops[oid] = _PaperStopOrder(
-                order_id=oid,
-                token=intent.contract.token,
-                qty=intent.qty,
-                trigger_paise=intent.trigger_paise,
-                limit_paise=intent.price_paise,
-            )
+        if it is IntentType.MODIFY_ENTRY and intent.order_id:
+            self._modify_stop_order(self._open_buy_stops, intent.order_id, intent, ts_ns)
             return []
-        if intent.intent_type is IntentType.MODIFY_SL and intent.order_id:
-            existing = self._open_stops.get(intent.order_id)
-            if existing is not None:
-                existing.trigger_paise = intent.trigger_paise
-                existing.limit_paise = intent.price_paise
-            self._last_order_id = intent.order_id
+        if it is IntentType.MODIFY_SL and intent.order_id:
+            self._modify_stop_order(self._open_stops, intent.order_id, intent, ts_ns)
             return []
-        if intent.intent_type is IntentType.CANCEL_ORDER and intent.order_id:
-            self._open_stops.pop(intent.order_id, None)
-            cancelled_buy = self._open_buy_stops.pop(intent.order_id, None)
-            cancelled_lim = self._open_limits.pop(intent.order_id, None)
-            self._last_order_id = intent.order_id
-            cancelled_tok = (
+        if it is IntentType.CANCEL_ORDER and intent.order_id:
+            return self._submit_cancel(intent.order_id, intent, ts_ns)
+        return []
+
+    def _apply_cancel(
+        self,
+        oid: str,
+        variety: OrderVariety,
+        ts_ns: int,
+    ) -> list[OrderUpdate]:
+        cancelled_stop = self._open_stops.pop(oid, None)
+        cancelled_buy = self._open_buy_stops.pop(oid, None)
+        cancelled_lim = self._open_limits.pop(oid, None)
+        tok = (
+            cancelled_stop.token
+            if cancelled_stop is not None
+            else (
                 cancelled_buy.token
                 if cancelled_buy is not None
                 else (cancelled_lim.intent.contract.token if cancelled_lim is not None else None)
             )
-            if cancelled_tok is not None:
-                self._order_book.append(
-                    OrderBookRow(
-                        orderid=intent.order_id,
-                        status="cancelled",
-                        filledshares="0",
-                        averageprice="0.00",
-                    )
-                )
-                return [
-                    OrderUpdate(
-                        order_id=intent.order_id,
-                        token=cancelled_tok,
-                        status=OrderStatus.CANCELLED,
-                        filled_qty=0,
-                        avg_price_paise=0,
-                        ts_ns=ts_ns,
-                        variety=intent.variety,
-                    )
-                ]
-        return []
+        )
+        if tok is None:
+            return []
+        acc = self._order_book_accum.get(oid)
+        if acc is not None:
+            acc.status = "cancelled"
+            self._upsert_order_book_row(oid, acc)
+        else:
+            self._upsert_order_book_row(oid, _OrderBookAccum(status="cancelled"))
+        return [
+            OrderUpdate(
+                order_id=oid,
+                token=tok,
+                status=OrderStatus.CANCELLED,
+                filled_qty=acc.filled_qty if acc is not None else 0,
+                avg_price_paise=(
+                    acc.filled_value_paise // acc.filled_qty
+                    if acc is not None and acc.filled_qty > 0
+                    else 0
+                ),
+                ts_ns=ts_ns,
+                variety=variety,
+            )
+        ]
 
     def _submit_immediate(self, intent: OrderIntent, ts_ns: int) -> list[OrderUpdate]:
         oid = self._next_id("PAPER")
-        fill_px = self._fill_price(intent)
-        if fill_px is None:
-            if intent.order_type is OrderType.LIMIT:
-                self._open_limits[oid] = _PaperLimitOrder(order_id=oid, intent=intent)
-            return []
-        self._order_book.append(
-            OrderBookRow(
-                orderid=oid,
-                status="complete",
-                filledshares=str(intent.qty),
-                averageprice=_paise_to_rupee_str(fill_px),
+        if self._sim.order_latency_ns > 0:
+            self._open_limits[oid] = _PaperLimitOrder(
+                order_id=oid,
+                intent=intent,
+                remaining_qty=intent.qty,
+                submit_ts_ns=ts_ns,
+                activate_ts_ns=ts_ns + self._sim.order_latency_ns,
             )
-        )
+            return []
+        f_qty, fill_px, slip, ref_px = self._match_qty_and_price(intent, intent.qty)
+        if f_qty <= 0:
+            if intent.order_type is OrderType.LIMIT:
+                self._open_limits[oid] = _PaperLimitOrder(
+                    order_id=oid, intent=intent, remaining_qty=intent.qty, submit_ts_ns=ts_ns
+                )
+            return []
+        self._record_stats(f_qty, intent.qty, 0, slip, ref_px)
+        is_complete = f_qty >= intent.qty
+        self._record_fill(oid, f_qty, fill_px, complete=is_complete)
+        if not is_complete:
+            self._open_limits[oid] = _PaperLimitOrder(
+                order_id=oid,
+                intent=intent,
+                remaining_qty=intent.qty - f_qty,
+                submit_ts_ns=ts_ns,
+            )
+            return [
+                OrderUpdate(
+                    order_id=oid,
+                    token=intent.contract.token,
+                    status=OrderStatus.OPEN,
+                    filled_qty=f_qty,
+                    avg_price_paise=fill_px,
+                    ts_ns=ts_ns,
+                    variety=intent.variety,
+                )
+            ]
         return [
             OrderUpdate(
                 order_id=oid,
                 token=intent.contract.token,
                 status=OrderStatus.COMPLETE,
-                filled_qty=intent.qty,
+                filled_qty=f_qty,
                 avg_price_paise=fill_px,
                 ts_ns=ts_ns,
                 variety=intent.variety,
@@ -471,56 +787,194 @@ class PaperBroker:
         if tick.ltp_paise <= 0:
             return []
         self._last_ticks[tick.token] = tick
-        if not self._open_stops and not self._open_limits and not self._open_buy_stops:
+        if (
+            not self._open_stops
+            and not self._open_limits
+            and not self._open_buy_stops
+            and not self._in_flight_cancels
+        ):
             return []
-        updates = self._match_open_limits(tick)
-        updates.extend(self._match_open_buy_stops(tick))
+        # Stops match BEFORE delayed cancels mature -> captures real cancel-vs-SL races!
+        updates = self._match_open_buy_stops(tick)
         updates.extend(self._match_open_stops(tick))
+        updates.extend(self._drain_matured_cancels(tick.ts_ns))
+        updates.extend(self._match_open_limits(tick))
         return updates
 
-    def _match_open_buy_stops(self, tick: Tick) -> list[OrderUpdate]:
+    def _drain_matured_cancels(self, now_ns: int) -> list[OrderUpdate]:
+        if not self._in_flight_cancels:
+            return []
+        out: list[OrderUpdate] = []
+        still_pending: list[_InFlightCancel] = []
+        for req in self._in_flight_cancels:
+            if now_ns < req.effective_ts_ns:
+                still_pending.append(req)
+                continue
+            cancelled = self._apply_cancel(req.order_id, req.variety, now_ns)
+            if cancelled:
+                out.extend(cancelled)
+            else:
+                self._cancel_races_lost += 1
+        self._in_flight_cancels = still_pending
+        return out
+
+    def _apply_pending_mod(self, stop: _PaperStopOrder, now_ns: int) -> None:
+        if stop.pending_mod is not None and now_ns >= stop.pending_mod[0]:
+            stop.trigger_paise = stop.pending_mod[1]
+            stop.limit_paise = stop.pending_mod[2]
+            stop.pending_mod = None
+
+    def _fill_stop_from_book_or_quote(
+        self,
+        stop: _PaperStopOrder,
+        tick: Tick,
+        side: Side,
+    ) -> tuple[int, int]:
+        """Return (filled_qty, fill_px_paise) for a triggered SL-L order."""
+        if self._sim.depth_book_enabled:
+            levels = (
+                self._depth_asks.get(stop.token, ())
+                if side is Side.BUY
+                else self._depth_bids.get(stop.token, ())
+            )
+            if levels:
+                d_qty, d_vwap = walk_order_book(
+                    levels, stop.remaining_qty, side, limit_paise=stop.limit_paise
+                )
+                return d_qty, d_vwap
+
+        if side is Side.BUY:
+            if tick.ask_paise > 0:
+                exec_px = tick.ask_paise
+            else:
+                adj = (tick.ltp_paise * self._sim.half_spread_fallback_bps) // 10_000
+                exec_px = tick.ltp_paise + adj
+            slip_px = exec_px + self._sim.post_trigger_slippage_ticks * stop.tick_size_paise
+            slip_px = apply_size_impact_paise(
+                slip_px,
+                stop.remaining_qty,
+                stop.lot_size,
+                Side.BUY,
+                self._sim.impact_bps_per_lot,
+                stop.tick_size_paise,
+            )
+            if slip_px > stop.limit_paise:
+                return 0, 0
+            return stop.remaining_qty, min(stop.limit_paise, max(slip_px, stop.trigger_paise))
+
+        if tick.bid_paise > 0:
+            exec_px = tick.bid_paise
+        else:
+            adj = (tick.ltp_paise * self._sim.half_spread_fallback_bps) // 10_000
+            exec_px = max(stop.tick_size_paise, tick.ltp_paise - adj)
+        if exec_px < stop.limit_paise:
+            return 0, 0
+        raw_fill = max(
+            stop.limit_paise,
+            exec_px - self._sim.post_trigger_slippage_ticks * stop.tick_size_paise,
+        )
+        fill_px = apply_size_impact_paise(
+            raw_fill,
+            stop.remaining_qty,
+            stop.lot_size,
+            Side.SELL,
+            self._sim.impact_bps_per_lot,
+            stop.tick_size_paise,
+        )
+        return stop.remaining_qty, min(stop.trigger_paise, max(stop.limit_paise, fill_px))
+
+    def _match_stops_for_side(
+        self,
+        store: dict[str, _PaperStopOrder],
+        tick: Tick,
+        side: Side,
+    ) -> list[OrderUpdate]:
         triggered: list[OrderUpdate] = []
         to_remove: list[str] = []
-        for oid, stop in self._open_buy_stops.items():
-            if stop.token != tick.token:
+        for oid, stop in store.items():
+            if stop.token != tick.token or tick.ts_ns < stop.activate_ts_ns:
                 continue
-            exec_px = tick.ask_paise if tick.ask_paise > 0 else tick.ltp_paise
-            if tick.ltp_paise >= stop.trigger_paise and exec_px <= stop.limit_paise:
-                fill_px = max(exec_px, stop.trigger_paise)
+            self._apply_pending_mod(stop, tick.ts_ns)
+            hit = (
+                tick.ltp_paise >= stop.trigger_paise
+                if side is Side.BUY
+                else tick.ltp_paise <= stop.trigger_paise
+            )
+            if not hit:
+                continue
+            f_qty, fill_px = self._fill_stop_from_book_or_quote(stop, tick, side)
+            if f_qty <= 0:
+                if not stop.gap_active:
+                    self._gap_skips += 1
+                    stop.gap_active = True
+                continue
+            stop.gap_active = False
+            req_qty = stop.remaining_qty
+            is_complete = f_qty >= req_qty
+            slip_px = (
+                max(0, fill_px - stop.trigger_paise)
+                if side is Side.BUY
+                else max(0, stop.trigger_paise - fill_px)
+            )
+            self._record_stats(f_qty, req_qty, None, slip_px * f_qty, stop.trigger_paise)
+            self._record_fill(oid, f_qty, fill_px, complete=is_complete)
+            if is_complete:
                 to_remove.append(oid)
-                self._record_fill(oid, stop.qty, fill_px)
-                triggered.append(
-                    OrderUpdate(
-                        order_id=oid,
-                        token=stop.token,
-                        status=OrderStatus.COMPLETE,
-                        filled_qty=stop.qty,
-                        avg_price_paise=fill_px,
-                        ts_ns=tick.ts_ns,
-                        variety=OrderVariety.STOPLOSS,
-                    )
+            else:
+                stop.remaining_qty -= f_qty
+            triggered.append(
+                OrderUpdate(
+                    order_id=oid,
+                    token=stop.token,
+                    status=OrderStatus.COMPLETE if is_complete else OrderStatus.OPEN,
+                    filled_qty=f_qty,
+                    avg_price_paise=fill_px,
+                    ts_ns=tick.ts_ns,
+                    variety=OrderVariety.STOPLOSS,
                 )
+            )
         for oid in to_remove:
-            self._open_buy_stops.pop(oid, None)
+            store.pop(oid, None)
         return triggered
+
+    def _match_open_buy_stops(self, tick: Tick) -> list[OrderUpdate]:
+        return self._match_stops_for_side(self._open_buy_stops, tick, Side.BUY)
 
     def _match_open_limits(self, tick: Tick) -> list[OrderUpdate]:
         triggered: list[OrderUpdate] = []
         to_remove: list[str] = []
         for oid, lim in self._open_limits.items():
-            if lim.intent.contract.token != tick.token:
+            if lim.intent.contract.token != tick.token or tick.ts_ns < lim.activate_ts_ns:
                 continue
-            fill_px = self._fill_price(lim.intent)
-            if fill_px is None:
+            f_qty, fill_px, slip, ref_px = self._match_qty_and_price(lim.intent, lim.remaining_qty)
+            if f_qty <= 0:
+                continue
+            is_complete = f_qty >= lim.remaining_qty
+            self._record_stats(
+                f_qty, lim.remaining_qty, tick.ts_ns - lim.submit_ts_ns, slip, ref_px
+            )
+            self._record_fill(oid, f_qty, fill_px, complete=is_complete)
+            if not is_complete:
+                lim.remaining_qty -= f_qty
+                triggered.append(
+                    OrderUpdate(
+                        order_id=oid,
+                        token=tick.token,
+                        status=OrderStatus.OPEN,
+                        filled_qty=f_qty,
+                        avg_price_paise=fill_px,
+                        ts_ns=tick.ts_ns,
+                        variety=lim.intent.variety,
+                    )
+                )
                 continue
             to_remove.append(oid)
-            self._record_fill(oid, lim.intent.qty, fill_px)
             triggered.append(
                 OrderUpdate(
                     order_id=oid,
                     token=tick.token,
                     status=OrderStatus.COMPLETE,
-                    filled_qty=lim.intent.qty,
+                    filled_qty=f_qty,
                     avg_price_paise=fill_px,
                     ts_ns=tick.ts_ns,
                     variety=lim.intent.variety,
@@ -531,40 +985,32 @@ class PaperBroker:
         return triggered
 
     def _match_open_stops(self, tick: Tick) -> list[OrderUpdate]:
-        triggered: list[OrderUpdate] = []
-        to_remove: list[str] = []
-        for oid, stop in self._open_stops.items():
-            if stop.token != tick.token:
-                continue
-            exec_px = tick.bid_paise if tick.bid_paise > 0 else tick.ltp_paise
-            if tick.ltp_paise <= stop.trigger_paise and exec_px >= stop.limit_paise:
-                fill_px = min(exec_px, stop.trigger_paise)
-                to_remove.append(oid)
-                self._record_fill(oid, stop.qty, fill_px)
-                triggered.append(
-                    OrderUpdate(
-                        order_id=oid,
-                        token=stop.token,
-                        status=OrderStatus.COMPLETE,
-                        filled_qty=stop.qty,
-                        avg_price_paise=fill_px,
-                        ts_ns=tick.ts_ns,
-                        variety=OrderVariety.STOPLOSS,
-                    )
-                )
-        for oid in to_remove:
-            self._open_stops.pop(oid, None)
-        return triggered
+        return self._match_stops_for_side(self._open_stops, tick, Side.SELL)
 
-    def _record_fill(self, oid: str, qty: int, fill_px: int) -> None:
-        self._order_book.append(
-            OrderBookRow(
-                orderid=oid,
-                status="complete",
-                filledshares=str(qty),
-                averageprice=_paise_to_rupee_str(fill_px),
-            )
+    def _upsert_order_book_row(self, oid: str, acc: _OrderBookAccum) -> None:
+        avg_px = acc.filled_value_paise // acc.filled_qty if acc.filled_qty > 0 else 0
+        row = OrderBookRow(
+            orderid=oid,
+            status=acc.status,
+            filledshares=str(acc.filled_qty),
+            averageprice=_paise_to_rupee_str(avg_px),
         )
+        idx = self._order_book_index.get(oid)
+        if idx is None:
+            self._order_book_index[oid] = len(self._order_book)
+            self._order_book.append(row)
+        else:
+            self._order_book[idx] = row
+
+    def _record_fill(self, oid: str, qty: int, fill_px: int, *, complete: bool) -> None:
+        acc = self._order_book_accum.get(oid)
+        if acc is None:
+            acc = _OrderBookAccum()
+            self._order_book_accum[oid] = acc
+        acc.filled_qty += qty
+        acc.filled_value_paise += qty * fill_px
+        acc.status = "complete" if complete else "open"
+        self._upsert_order_book_row(oid, acc)
 
 
 def _map_order_status(raw_status: str) -> OrderStatus:
@@ -959,34 +1405,7 @@ class SmartAPIBroker:
 
     @staticmethod
     def _validate_order_intent(intent: OrderIntent) -> None:
-        if intent.contract.exchange != "BFO":
-            raise ValueError(f"Expected BFO exchange, got {intent.contract.exchange!r}")
-        if intent.qty <= 0 or intent.qty % intent.contract.lot_size != 0:
-            raise ValueError(
-                f"Invalid order qty {intent.qty} for lot_size {intent.contract.lot_size}"
-            )
-        if intent.contract.freeze_qty > 0 and intent.qty > intent.contract.freeze_qty:
-            raise ValueError(
-                f"Order qty {intent.qty} exceeds BFO freeze_qty {intent.contract.freeze_qty}; "
-                "slice order before submitting"
-            )
-        tick = intent.contract.tick_size_paise
-        if intent.order_type is OrderType.LIMIT:
-            if intent.price_paise <= 0 or intent.price_paise % tick != 0:
-                raise ValueError(f"Invalid LIMIT price {intent.price_paise} (tick={tick})")
-        elif intent.order_type is OrderType.STOPLOSS_LIMIT:
-            bad_ticks = intent.trigger_paise % tick != 0 or intent.price_paise % tick != 0
-            bad_bounds = intent.trigger_paise <= 0 or intent.price_paise <= 0
-            bad_order = (
-                intent.price_paise > intent.trigger_paise
-                if intent.transaction_type is Side.SELL
-                else intent.price_paise < intent.trigger_paise
-            )
-            if bad_bounds or bad_ticks or bad_order:
-                raise ValueError(
-                    f"Invalid STOPLOSS_LIMIT side={intent.transaction_type.value} "
-                    f"price={intent.price_paise} trigger={intent.trigger_paise} (tick={tick})"
-                )
+        validate_bfo_order_intent(intent)
 
     def _modify_sl(self, intent: OrderIntent) -> None:
         if not intent.order_id or self._client is None:
@@ -1044,8 +1463,11 @@ class SmartAPIBroker:
         tick_queue: queue.SimpleQueue[Tick],
         ist_sec_provider: Callable[[], int],
         bse_cm_spot_token: str | None = None,
+        depth_callback: (
+            Callable[[str, tuple[DepthLevel, ...], tuple[DepthLevel, ...]], None] | None
+        ) = None,
     ) -> None:
-        """Pump SmartWebSocketV2 ticks into SimpleQueue without blocking callbacks."""
+        """Pump SmartWebSocketV2 ticks & optional 5-level depth into consumer."""
         if not self._jwt_token or not self._feed_token:
             raise RuntimeError("Cannot start WebSocket before connect() establishes tokens")
         if self._ws_thread is not None and self._ws_thread.is_alive():
@@ -1059,7 +1481,7 @@ class SmartAPIBroker:
 
         self._ws_thread = threading.Thread(
             target=self._run_ws_loop,
-            args=(ws_cls, token_list, tick_queue, ist_sec_provider),
+            args=(ws_cls, token_list, tick_queue, ist_sec_provider, depth_callback),
             name="smartapi-ws",
             daemon=True,
         )
@@ -1105,22 +1527,40 @@ class SmartAPIBroker:
             ping_interval=hb_interval,
         )
 
+    @staticmethod
+    def _handle_ws_message(
+        msg: Mapping[str, object],
+        tick_queue: queue.SimpleQueue[Tick],
+        ist_sec_provider: Callable[[], int],
+        depth_callback: (
+            Callable[[str, tuple[DepthLevel, ...], tuple[DepthLevel, ...]], None] | None
+        ),
+    ) -> None:
+        try:
+            if depth_callback is not None:
+                depth = extract_ws_depth(msg)
+                if depth is not None:
+                    depth_callback(depth[0], depth[1], depth[2])
+            tick = parse_ws_quote(msg, time.monotonic_ns(), ist_sec_provider())
+            if tick is not None:
+                tick_queue.put(tick)
+        except (TypeError, ValueError) as exc:
+            logger.warning("Malformed WS tick dropped: %s", exc)
+
     def _run_ws_loop(
         self,
         ws_cls: Callable[..., _WsClientProtocol],
         token_list: list[dict[str, object]],
         tick_queue: queue.SimpleQueue[Tick],
         ist_sec_provider: Callable[[], int],
+        depth_callback: (
+            Callable[[str, tuple[DepthLevel, ...], tuple[DepthLevel, ...]], None] | None
+        ) = None,
     ) -> None:
         backoff = self._cfg.ws_reconnect_base_sec
 
         def _on_data(_ws: object, msg: Mapping[str, object]) -> None:
-            try:
-                tick = parse_ws_quote(msg, time.monotonic_ns(), ist_sec_provider())
-                if tick is not None:
-                    tick_queue.put(tick)
-            except (TypeError, ValueError) as exc:
-                logger.warning("Malformed WS tick dropped: %s", exc)
+            self._handle_ws_message(msg, tick_queue, ist_sec_provider, depth_callback)
 
         def _on_error(_ws: object, error: object = None) -> None:
             logger.warning("SmartWebSocketV2 error: %s", error)
