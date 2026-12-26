@@ -17,7 +17,8 @@ _AUTH_KEYWORDS = (
     "login required",
 )
 _RATE_KEYWORDS = ("exceeding access rate", "rate limit", "too many requests")
-_HTTP_429_PATTERN = re.compile(r"\b429\b")
+_HTTP_429_PATTERN = re.compile(r"\b(?:http[/\s]*|status[:=\s]+)429\b")
+_HTTP_TRANSIENT_PATTERN = re.compile(r"\b(?:http[/\s]*|status[:=\s]+)(?:502|503|504)\b")
 _ERR_AUTH_SCHEME_RE = re.compile(r"(?i)((?:Bearer|Basic)\s+)([^'\",;\r\n}\s]+)")
 _ERR_SECRET_KV_RE = re.compile(
     r"(?i)(X-PrivateKey|x-api-key|x-feed-token|x-client-code|api_?key|client_?code|"
@@ -40,13 +41,16 @@ _TRANSIENT_KEYWORDS = (
     "bad gateway",
     "service unavailable",
     "gateway timeout",
-    "502",
-    "503",
-    "504",
     "network is unreachable",
     "name or service not known",
     "getaddrinfo failed",
 )
+
+
+def _is_transient_msg(lower: str) -> bool:
+    return any(k in lower for k in _TRANSIENT_KEYWORDS) or bool(
+        _HTTP_TRANSIENT_PATTERN.search(lower)
+    )
 
 
 def _is_rate_limit_msg(lower: str) -> bool:
@@ -81,9 +85,18 @@ class BrokerStaticIpError(BrokerError, PermissionError):
     """Egress IP failed static IPv4/IPv6 verification."""
 
 
-def classify_smartapi_response(resp: object, context: str) -> BrokerError:
+def classify_smartapi_response(
+    resp: object,
+    context: str,
+    *,
+    is_write: bool = False,
+) -> BrokerError:
     """Classify a non-success SmartAPI mapping payload into a typed BrokerError."""
     if not isinstance(resp, Mapping):
+        if is_write:
+            return BrokerAmbiguousOrderError(
+                f"{context}: ambiguous invalid non-mapping write response"
+            )
         return BrokerTransientError(f"{context}: invalid non-mapping response")
     code = _redact_err_text(
         str(resp.get("errorcode") or resp.get("errorCode") or "").strip().upper()
@@ -94,7 +107,11 @@ def classify_smartapi_response(resp: object, context: str) -> BrokerError:
         return BrokerAuthError(f"{context} auth error ({code or 'AUTH'}): {msg}")
     if code in _RATE_CODES or _is_rate_limit_msg(lower):
         return BrokerRateLimitError(f"{context} rate limited ({code or 'RATE'}): {msg}")
-    if any(k in lower for k in _TRANSIENT_KEYWORDS):
+    if _is_transient_msg(lower):
+        if is_write:
+            return BrokerAmbiguousOrderError(
+                f"{context} ambiguous transient write error ({code or 'NET'}): {msg}"
+            )
         return BrokerTransientError(f"{context} transient error ({code or 'NET'}): {msg}")
     return BrokerRejectedError(f"{context} rejected ({code or 'REJECT'}): {msg}")
 
@@ -108,8 +125,6 @@ def classify_broker_exception(
     """Normalize arbitrary SDK, requests, urllib, TLS, or limiter exceptions."""
     if isinstance(exc, BrokerError):
         return exc
-    if isinstance(exc, PermissionError):
-        return BrokerStaticIpError(f"{context}: {exc}")
     msg = _redact_err_text(str(exc))
     lower = msg.lower()
     # For write calls, transport/parse/unstructured errors are ambiguous: never blind-retry!
@@ -117,6 +132,8 @@ def classify_broker_exception(
         return BrokerAmbiguousOrderError(
             f"{context} ambiguous after write error ({type(exc).__name__}): {msg}"
         )
+    if isinstance(exc, PermissionError):
+        return BrokerStaticIpError(f"{context}: {msg}")
     if _is_rate_limit_msg(lower):
         return BrokerRateLimitError(f"{context}: {msg}")
     if any(k in lower for k in _AUTH_KEYWORDS):
@@ -132,9 +149,9 @@ def classify_broker_exception(
             ssl.SSLError,
             json.JSONDecodeError,
         ),
-    ) or any(k in lower for k in _TRANSIENT_KEYWORDS)
+    ) or _is_transient_msg(lower)
     if is_net:
         return BrokerTransientError(f"{context} transport error: {msg}")
     if isinstance(exc, ValueError):
-        return BrokerRejectedError(f"{context}: {exc}")
+        return BrokerRejectedError(f"{context}: {msg}")
     return BrokerTransientError(f"{context} unexpected error ({type(exc).__name__}): {msg}")

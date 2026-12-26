@@ -91,12 +91,12 @@ def test_historical_sensex_expiry_calendar_and_stale_csv_guard() -> None:
     assert prepared.smear_factor >= 1.0
 
     bad_bar = Bar5m(datetime(2026, 12, 28, 9, 15, tzinfo=_IST), 0.0, 10.0, 0.0, 5.0)
-    with pytest.raises(ValueError, match="non-finite or non-positive"):
+    with pytest.raises(ValueError, match="invalid, non-finite, or out-of-order"):
         score_prepared_gate(prepared, bad_bar)
     nan_bar = Bar5m(
         datetime(2026, 12, 28, 9, 15, tzinfo=_IST), 80_000.0, math.nan, 79_900.0, 80_010.0
     )
-    with pytest.raises(ValueError, match="non-finite or non-positive"):
+    with pytest.raises(ValueError, match="invalid, non-finite, or out-of-order"):
         score_prepared_gate(prepared, nan_bar)
 
 

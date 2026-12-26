@@ -68,12 +68,12 @@ def _fetch_chunk(
                 backoff *= 2.0
                 continue
             raise
-        if (
-            isinstance(resp, dict)
-            and resp.get("status") is True
-            and isinstance(resp.get("data"), list)
-        ):
-            return list(resp["data"])
+        if isinstance(resp, dict) and resp.get("status") is True:
+            data = resp.get("data")
+            if data is None:
+                return []
+            if isinstance(data, list):
+                return list(data)
         msg = resp.get("message", "") if isinstance(resp, dict) else str(resp)
         code = resp.get("errorcode", "") if isinstance(resp, dict) else ""
         if _is_rate_error(str(msg)) and attempt < 3:
@@ -97,10 +97,13 @@ def _validate_candle_row(
     v_raw: object,
 ) -> tuple[str, float, float, float, float, float] | None:
     ts_str = str(ts).strip()
-    if not ts_str:
+    if not ts_str or ("T" not in ts_str and " " not in ts_str):
         return None
     try:
-        datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
+        ts_canon = dt.astimezone(_IST).isoformat()
         o, h, lo, c, v = (
             float(str(o_raw)),
             float(str(h_raw)),
@@ -114,7 +117,7 @@ def _validate_candle_row(
         return None
     if lo <= 0 or v < 0 or lo > min(o, c) or h < max(o, c):
         return None
-    return ts_str, o, h, lo, c, v
+    return ts_canon, o, h, lo, c, v
 
 
 def _load_existing_rows(
@@ -169,7 +172,14 @@ def _write_history_csv_atomic(
                 writer.writerow([ts, o, h, lo, c, v])
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, out_path)
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, out_path)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -194,7 +204,12 @@ def fetch_sensex_history(
     """Download BSE Sensex spot OHLC candles safely into a deduplicated CSV."""
     if start_date > end_date:
         raise ValueError(f"start_date ({start_date}) must be <= end_date ({end_date})")
-    chunk_days = _CHUNK_DAYS_BY_INTERVAL.get(interval.upper(), 90)
+    norm_interval = interval.strip().upper()
+    if norm_interval not in _CHUNK_DAYS_BY_INTERVAL:
+        raise ValueError(
+            f"Unsupported interval {interval!r}; expected one of {sorted(_CHUNK_DAYS_BY_INTERVAL)}"
+        )
+    chunk_days = _CHUNK_DAYS_BY_INTERVAL[norm_interval]
     b_cfg, _ = load_broker_config_from_env(env_file)
     root_url = (
         "https://apiconnect-v2.angelone.in"
@@ -218,7 +233,7 @@ def fetch_sensex_history(
         cur = start_date
         while cur <= end_date:
             chunk_end = min(end_date, cur + timedelta(days=chunk_days - 1))
-            batch = _fetch_chunk(client, cur, chunk_end, interval, sleep_sec)
+            batch = _fetch_chunk(client, cur, chunk_end, norm_interval, sleep_sec)
             if not batch and _has_weekday(cur, chunk_end):
                 print(f"  WARNING: empty weekday chunk {cur}..{chunk_end}")
             skipped = 0

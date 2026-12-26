@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import logging
+import math
 import re
 import secrets
 import sys
@@ -551,10 +552,29 @@ def _build_session_configs(
 ) -> tuple[StrategyConfig, RiskConfig, CapitalSizingConfig | None, MoveGateConfig | None]:
     if args.allow_reentry and args.max_trades < 2:
         raise ValueError("--allow-reentry requires --max-trades >= 2")
+    for label, val in (
+        ("--capital-inr", args.capital_inr),
+        ("--max-daily-loss-inr", args.max_daily_loss_inr),
+        ("--dyn-max-entry-price-inr", args.dyn_max_entry_price_inr),
+        ("--dyn-min-entry-price-inr", args.dyn_min_entry_price_inr),
+    ):
+        if not math.isfinite(val):
+            raise ValueError(f"{label} must be finite, got {val}")
     if args.capital_inr < 0:
         raise ValueError("--capital-inr must be >= 0")
     if args.use_rms_cash and args.capital_inr > 0:
         raise ValueError("--use-rms-cash and --capital-inr are mutually exclusive")
+    mg_csv = args.move_gate_csv.strip() if args.move_gate_csv is not None else None
+    if args.move_gate_csv is not None and not mg_csv:
+        raise ValueError("--move-gate-csv cannot be empty or whitespace")
+    has_mg_override = (
+        args.move_gate_threshold_bps != 50
+        or not math.isclose(args.move_gate_cutoff, 0.60, abs_tol=1e-9)
+        or args.move_gate_skip_friday
+        or args.move_gate_fail_open
+    )
+    if mg_csv is None and has_mg_override:
+        raise ValueError("--move-gate-* flags require --move-gate-csv to be set")
     entry_type = "LIMIT" if args.bfo_safe_limits else args.entry_order_type
     exit_type = "LIMIT" if args.bfo_safe_limits else args.exit_order_type
     dyn_pair = (
@@ -610,13 +630,13 @@ def _build_session_configs(
         )
     mg_cfg = (
         MoveGateConfig(
-            history_csv=args.move_gate_csv,
+            history_csv=mg_csv,
             threshold_bps=args.move_gate_threshold_bps,
             cutoff=args.move_gate_cutoff,
             skip_weekdays=(4,) if args.move_gate_skip_friday else (),
             fail_open=args.move_gate_fail_open,
         )
-        if args.move_gate_csv
+        if mg_csv is not None
         else None
     )
     return s_cfg, risk_cfg, sizing_cfg, mg_cfg
@@ -992,12 +1012,19 @@ def _run_plan_allocation(args: argparse.Namespace) -> int:
 
 
 def _run_move_gate(args: argparse.Namespace) -> int:
+    thr_list = [int(raw_b.strip()) for raw_b in args.thresholds_bps.split(",")]
+    cut_list = [float(raw_c.strip()) for raw_c in args.cutoffs.split(",")]
+    if any(b <= 0 for b in thr_list) or args.audit_threshold_bps <= 0:
+        raise ValueError("move-gate thresholds in bps must be positive integers")
+    if any((not math.isfinite(c) or not (0.0 < c < 1.0)) for c in cut_list):
+        raise ValueError("--cutoffs values must be finite numbers in (0, 1)")
+    if not math.isfinite(args.audit_cutoff) or not (0.0 < args.audit_cutoff < 1.0):
+        raise ValueError(f"--audit-cutoff must be finite in (0, 1), got {args.audit_cutoff}")
     bars = load_5m_bars_csv(args.csv)
     skip = (4,) if args.skip_friday else ()
     samples = build_daily_samples(bars, skip_weekdays=skip)
     print(f"bars={len(bars)} trade_samples={len(samples)} skip_weekdays={list(skip)}")
-    for raw_b in args.thresholds_bps.split(","):
-        bps = int(raw_b.strip())
+    for bps in thr_list:
         ev = evaluate_walk_forward_threshold(samples, bps)
         print(
             f"thr={bps}bps({bps / 100:.2f}%) n={ev.total_oos_days} "
@@ -1017,8 +1044,7 @@ def _run_move_gate(args: argparse.Namespace) -> int:
         f"--- cutoff sweep @ {args.audit_threshold_bps}bps "
         f"({args.audit_threshold_bps / 100:.2f}%) ---"
     )
-    for raw_c in args.cutoffs.split(","):
-        c = float(raw_c.strip())
+    for c in cut_list:
         m = compute_threshold_metrics(y_oos, p_oos, c)
         print(
             f"cut={c:.2f} trade={m.trade_rate:.1%} TP={m.tp} FP={m.fp} TN={m.tn} FN={m.fn} "
@@ -1033,6 +1059,8 @@ def _run_move_gate(args: argparse.Namespace) -> int:
             cutoff=args.audit_cutoff,
             window_start=date.fromisoformat(args.audit_since),
         )
+        trends = sum(1 for r in rows if r.outcome == "TP_TREND")
+        whipsaws = sum(1 for r in rows if r.outcome == "TP_WHIPSAW")
         print(
             f"--- daily audit since {args.audit_since} "
             f"(thr={args.audit_threshold_bps}bps cut={args.audit_cutoff:.2f}) ---"
@@ -1045,7 +1073,8 @@ def _run_move_gate(args: argparse.Namespace) -> int:
                 f"{r.decision:5s} {r.outcome}"
             )
         print(
-            f"window_summary n={len(rows)} TP={rm.tp} FP={rm.fp} TN={rm.tn} FN={rm.fn} "
+            f"window_summary n={len(rows)} TP={rm.tp}(trend={trends},whipsaw={whipsaws}) "
+            f"FP={rm.fp} TN={rm.tn} FN={rm.fn} "
             f"acc={rm.accuracy:.1%} prec={rm.precision:.1%} rec={rm.recall:.1%} "
             f"fpr={rm.fpr:.1%} f1={rm.f1:.3f} f0.5={rm.f_half:.3f}"
         )
@@ -1068,7 +1097,7 @@ def _run_tax_report(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
     summary = ledger.summarize_fy(fy, mode=args.mode)
-    if args.export_csv:
+    if args.export_csv and corrupt == 0:
         ledger.export_csv(args.export_csv, fy=fy, mode=args.mode)
     print(
         f"fy={summary.financial_year} legs={summary.total_legs} "
@@ -1144,7 +1173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fn = handlers.get(args.command)
         if fn is not None:
             return fn(args)
-    except (OSError, ValueError, KeyError, LookupError, RuntimeError) as exc:
+    except (OSError, ValueError, KeyError, LookupError, RuntimeError, OverflowError) as exc:
         print(f"Error: {_redact_text(str(exc))}", file=sys.stderr)
         return 1
     return 1

@@ -20,8 +20,12 @@ if ($PreflightTime -notmatch $TimeRegex -or $ReportTime -notmatch $TimeRegex) {
 
 $tz = (Get-TimeZone).Id
 if ($tz -ne "India Standard Time") {
-    Write-Warning "System timezone is '$tz' (expected 'India Standard Time')."
+    Write-Error "System timezone is '$tz' (expected 'India Standard Time' for IST Task Scheduler triggers)."
+    exit 1
 }
+
+$PreDt = [datetime]::ParseExact($PreflightTime, 'HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
+$RepDt = [datetime]::ParseExact($ReportTime, 'HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
 
 $ResolvedRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 if ($ResolvedRoot -match '["`$\r\n;&|]') {
@@ -35,10 +39,15 @@ $PsExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.e
 $LogDir = Join-Path $ResolvedRoot "logs"
 $CsvOut = Join-Path $ResolvedRoot "data\tradejack_fy_latest.csv"
 
+$PreLog = Join-Path $LogDir "preflight-task.log"
+$RepLog = Join-Path $LogDir "tax-report-task.log"
+$CmdExe = $env:ComSpec
+if (-not $CmdExe) { $CmdExe = "cmd.exe" }
+
 Write-Host "Planned Task 1: TradeJack-Preflight (Mon-Fri $PreflightTime IST)" -ForegroundColor Cyan
-Write-Host "  Execute: $PsExe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $PreflightScript"
+Write-Host "  Execute: $PsExe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $PreflightScript >> $PreLog"
 Write-Host "Planned Task 2: TradeJack-PostMarketReport (Mon-Fri $ReportTime IST)" -ForegroundColor Cyan
-Write-Host "  Execute: $PythonExe -m algotrader.cli tax-report --mode LIVE --export-csv $CsvOut"
+Write-Host "  Execute: $PythonExe -m algotrader.cli tax-report --mode LIVE --export-csv $CsvOut >> $RepLog"
 
 if (-not $Apply) {
     Write-Host "`n[DRY RUN] No tasks created. Re-run with -Apply to register in Windows Task Scheduler." -ForegroundColor Yellow
@@ -46,17 +55,23 @@ if (-not $Apply) {
 }
 
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
-$preAction = New-ScheduledTaskAction -Execute $PsExe `
-    -Argument "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$PreflightScript`"" `
-    -WorkingDirectory $ResolvedRoot
-$preTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At $PreflightTime
+$taskSettings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
 
-$repAction = New-ScheduledTaskAction -Execute $PythonExe `
-    -Argument "-m algotrader.cli tax-report --mode LIVE --export-csv `"$CsvOut`"" `
+$preAction = New-ScheduledTaskAction -Execute $CmdExe `
+    -Argument "/d /c `"`"$PsExe`" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$PreflightScript`" >> `"$PreLog`" 2>&1`"" `
     -WorkingDirectory $ResolvedRoot
-$repTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At $ReportTime
+$preTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At $PreDt
 
-Register-ScheduledTask -TaskName "TradeJack-Preflight" -Action $preAction -Trigger $preTrigger -Force | Out-Null
-Register-ScheduledTask -TaskName "TradeJack-PostMarketReport" -Action $repAction -Trigger $repTrigger -Force | Out-Null
+$repAction = New-ScheduledTaskAction -Execute $CmdExe `
+    -Argument "/d /c `"`"$PythonExe`" -m algotrader.cli tax-report --mode LIVE --export-csv `"$CsvOut`" >> `"$RepLog`" 2>&1`"" `
+    -WorkingDirectory $ResolvedRoot
+$repTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At $RepDt
+
+Register-ScheduledTask -TaskName "TradeJack-Preflight" -Action $preAction -Trigger $preTrigger -Settings $taskSettings -Force | Out-Null
+Register-ScheduledTask -TaskName "TradeJack-PostMarketReport" -Action $repAction -Trigger $repTrigger -Settings $taskSettings -Force | Out-Null
 Write-Host "[OK] Registered TradeJack-Preflight and TradeJack-PostMarketReport." -ForegroundColor Green
 exit 0

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -113,6 +114,7 @@ class VarianceRegressionEval:
 
 
 _IST = timezone(timedelta(hours=5, minutes=30))
+logger = logging.getLogger(__name__)
 _EXP_MIN = -20.0
 _EXP_MAX = math.log(2000.0)  # ~7.60 (BSE 20% index circuit cap: 2000 bps)
 _MIN_COMPLETE_DAY_BARS = 70
@@ -138,32 +140,64 @@ def _clamped_exp(lin: float) -> float:
     return math.exp(min(max(lin, _EXP_MIN), _EXP_MAX))
 
 
+_REQUIRED_5M_COLS = ("timestamp", "open", "high", "low", "close")
+_SESSION_START_MIN = 9 * 60 + 15
+_SESSION_END_MIN = 15 * 60 + 30
+
+
+def _parse_5m_csv_row(
+    rec: dict[str | None, str | list[str] | None],
+    saw_aware: bool | None,
+) -> tuple[Bar5m | None, bool | None]:
+    ts_val = rec.get("timestamp")
+    if not isinstance(ts_val, str):
+        return None, saw_aware
+    ts_raw = ts_val.strip()
+    if not ts_raw or ("T" not in ts_raw and " " not in ts_raw):
+        return None, saw_aware
+    ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+    is_aware = ts.tzinfo is not None and ts.utcoffset() is not None
+    if saw_aware is not None and saw_aware != is_aware:
+        raise ValueError("Mixed timezone-aware and naive timestamps in 5m CSV")
+    saw_aware = is_aware
+    if is_aware:
+        ts = ts.astimezone(_IST)
+    raw_vals = (rec.get("open"), rec.get("high"), rec.get("low"), rec.get("close"))
+    if any(v is None or str(v).strip() == "" for v in raw_vals):
+        return None, saw_aware
+    try:
+        o, h, lo, c = (float(str(v)) for v in raw_vals)
+    except ValueError:
+        return None, saw_aware
+    if (
+        all(math.isfinite(v) for v in (o, h, lo, c))
+        and lo > 0
+        and lo <= min(o, c)
+        and h >= max(o, c)
+    ):
+        return Bar5m(ts, o, h, lo, c), saw_aware
+    return None, saw_aware
+
+
 def load_5m_bars_csv(path: str | Path) -> list[Bar5m]:
     """Load deduplicated historical Sensex 5-minute OHLC bars from CSV (BOM/TZ/finite safe)."""
     by_ts: dict[datetime, Bar5m] = {}
     saw_aware: bool | None = None
     with Path(path).open("r", encoding="utf-8-sig", newline="") as handle:
-        for rec in csv.DictReader(handle):
-            ts = datetime.fromisoformat(rec["timestamp"].strip())
-            is_aware = ts.tzinfo is not None and ts.utcoffset() is not None
-            if saw_aware is None:
-                saw_aware = is_aware
-            elif saw_aware != is_aware:
-                raise ValueError("Mixed timezone-aware and naive timestamps in 5m CSV")
-            if is_aware:
-                ts = ts.astimezone(_IST)
-            o = float(rec["open"])
-            h = float(rec["high"])
-            lo = float(rec["low"])
-            c = float(rec["close"])
-            if (
-                all(math.isfinite(v) for v in (o, h, lo, c))
-                and lo > 0
-                and lo <= min(o, c)
-                and h >= max(o, c)
-            ):
-                by_ts[ts] = Bar5m(ts, o, h, lo, c)
+        reader = csv.DictReader(handle)
+        headers = set(reader.fieldnames or ())
+        if not set(_REQUIRED_5M_COLS).issubset(headers):
+            raise ValueError(f"5m CSV {path} missing required columns: {sorted(headers)}")
+        for rec in reader:
+            bar, saw_aware = _parse_5m_csv_row(rec, saw_aware)
+            if bar is not None:
+                by_ts[bar.ts_ist] = bar
     return [by_ts[ts] for ts in sorted(by_ts.keys())]
+
+
+def _is_regular_session_bar(bar: Bar5m) -> bool:
+    bar_min = bar.ts_ist.hour * 60 + bar.ts_ist.minute
+    return _SESSION_START_MIN <= bar_min < _SESSION_END_MIN
 
 
 def _recent_day_history(
@@ -174,7 +208,7 @@ def _recent_day_history(
 ) -> list[tuple[float, float, float, float, float]]:
     by_day: dict[date, list[Bar5m]] = {}
     for b in prior_bars:
-        if b.ts_ist.date().weekday() >= 5:
+        if b.ts_ist.date().weekday() >= 5 or not _is_regular_session_bar(b):
             continue
         by_day.setdefault(b.ts_ist.date(), []).append(b)
     summaries: list[tuple[float, float, float, float, float]] = []
@@ -243,7 +277,7 @@ def build_daily_samples(
     """
     by_day: dict[date, list[Bar5m]] = {}
     for bar in bars:
-        if bar.ts_ist.date().weekday() >= 5:
+        if bar.ts_ist.date().weekday() >= 5 or not _is_regular_session_bar(bar):
             continue
         by_day.setdefault(bar.ts_ist.date(), []).append(bar)
 
@@ -384,6 +418,40 @@ def _backtrack_logistic_step(
     return bias, weights, 0.0
 
 
+def _logistic_grad_hess(
+    x_rows: Sequence[Sequence[float]],
+    y_vals: Sequence[int],
+    bias: float,
+    weights: Sequence[float],
+    l2_reg: float,
+) -> tuple[list[float], list[list[float]]]:
+    d = len(weights)
+    grad = [0.0] * (d + 1)
+    hess = [[0.0] * (d + 1) for _ in range(d + 1)]
+    for xi, yi in zip(x_rows, y_vals, strict=True):
+        z = bias + sum(weights[j] * xi[j] for j in range(d))
+        pi = _sigmoid(z)
+        err = pi - yi
+        wi = max(pi * (1.0 - pi), 1e-6)
+        grad[0] += err
+        hess[0][0] += wi
+        for j in range(d):
+            xj = xi[j]
+            grad[j + 1] += err * xj
+            hess[0][j + 1] += wi * xj
+            hess[j + 1][0] += wi * xj
+            for k in range(j, d):
+                v = wi * xj * xi[k]
+                hess[j + 1][k + 1] += v
+                if k != j:
+                    hess[k + 1][j + 1] += v
+    for j in range(d):
+        grad[j + 1] += l2_reg * weights[j]
+        hess[j + 1][j + 1] += l2_reg
+    hess[0][0] += 1e-6
+    return grad, hess
+
+
 def fit_logistic_l2(
     x_rows: Sequence[Sequence[float]],
     y_vals: Sequence[int],
@@ -399,39 +467,21 @@ def fit_logistic_l2(
     p_bar = min(max(sum(y_vals) / n, 1e-4), 1.0 - 1e-4)
     bias = math.log(p_bar / (1.0 - p_bar))
     weights = [0.0] * d
+    converged = False
 
     for _ in range(max_iter):
-        grad = [0.0] * (d + 1)
-        hess = [[0.0] * (d + 1) for _ in range(d + 1)]
-        for xi, yi in zip(x_rows, y_vals, strict=True):
-            z = bias + sum(weights[j] * xi[j] for j in range(d))
-            pi = _sigmoid(z)
-            err = pi - yi
-            wi = max(pi * (1.0 - pi), 1e-6)
-            grad[0] += err
-            hess[0][0] += wi
-            for j in range(d):
-                xj = xi[j]
-                grad[j + 1] += err * xj
-                hess[0][j + 1] += wi * xj
-                hess[j + 1][0] += wi * xj
-                for k in range(j, d):
-                    v = wi * xj * xi[k]
-                    hess[j + 1][k + 1] += v
-                    if k != j:
-                        hess[k + 1][j + 1] += v
-        for j in range(d):
-            grad[j + 1] += l2_reg * weights[j]
-            hess[j + 1][j + 1] += l2_reg
-        hess[0][0] += 1e-6
+        grad, hess = _logistic_grad_hess(x_rows, y_vals, bias, weights, l2_reg)
         step = _solve_linear(hess, grad)
         bias, weights, alpha = _backtrack_logistic_step(
             x_rows, y_vals, bias, weights, grad, step, l2_reg
         )
-        if alpha == 0.0 or (
-            max(abs(alpha * s) for s in step) < 1e-6 and max(abs(g) for g in grad) < 1e-4
-        ):
+        if alpha == 0.0:
             break
+        if max(abs(alpha * s) for s in step) < 1e-6 and max(abs(g) for g in grad) < 1e-4:
+            converged = True
+            break
+    if not converged:
+        logger.warning("fit_logistic_l2 did not fully converge (max_iter=%d)", max_iter)
     return bias, weights
 
 
@@ -442,8 +492,18 @@ def fit_ridge(
     l2_reg: float = 20.0,
 ) -> tuple[float, list[float]]:
     """Fit L2-regularized linear regression (centered X, unpenalized intercept)."""
+    if (
+        not x_rows
+        or len(x_rows) != len(y_vals)
+        or not math.isfinite(l2_reg)
+        or l2_reg < 0.0
+        or any(not math.isfinite(y) for y in y_vals)
+    ):
+        raise ValueError("Invalid training arrays or l2_reg for fit_ridge")
     d = len(x_rows[0])
     n = len(x_rows)
+    if d == 0 or any(len(r) != d or any(not math.isfinite(v) for v in r) for r in x_rows):
+        raise ValueError("fit_ridge requires non-empty equal-width finite feature rows")
     y_mean = sum(y_vals) / n
     x_means = [sum(row[j] for row in x_rows) / n for j in range(d)]
     mat = [[0.0] * d for _ in range(d)]
@@ -538,6 +598,10 @@ def collect_walk_forward_predictions(
     l2_reg: float = 10.0,
 ) -> tuple[list[DaySample], list[int], list[float], list[float], list[float]]:
     """Return strictly out-of-sample (samples, y_true, p_model, p_base, p_or5)."""
+    if isinstance(threshold_bps, bool) or threshold_bps <= 0:
+        raise ValueError(f"threshold_bps must be a positive int, got {threshold_bps!r}")
+    if min_train_days < 1 or test_step_days < 1 or purge_days < 0:
+        raise ValueError("min_train_days>=1, test_step_days>=1, purge_days>=0 required")
     s_oos: list[DaySample] = []
     y_oos: list[int] = []
     p_oos: list[float] = []
@@ -657,6 +721,10 @@ def audit_recent_window(
     ridge_l2: float = 20.0,
 ) -> tuple[list[DayAuditRow], ThresholdMetrics]:
     """Train strictly before window_start - purge_days and score every day >= window_start."""
+    if isinstance(threshold_bps, bool) or threshold_bps <= 0 or purge_days < 0:
+        raise ValueError("threshold_bps must be positive and purge_days >= 0")
+    if not math.isfinite(cutoff) or not (0.0 < cutoff < 1.0):
+        raise ValueError(f"cutoff must be in (0, 1), got {cutoff}")
     split_idx = next((i for i, s in enumerate(samples) if s.trade_date >= window_start), None)
     if split_idx is None or split_idx <= purge_days + 50:
         raise ValueError(f"Insufficient pre-window history before {window_start}")
@@ -713,6 +781,8 @@ def evaluate_walk_forward_variance(
     l2_reg: float = 20.0,
 ) -> VarianceRegressionEval:
     """Purged expanding walk-forward Ridge regression on log(max_excursion_bps)."""
+    if min_train_days < 1 or test_step_days < 1 or purge_days < 0:
+        raise ValueError("min_train_days>=1, test_step_days>=1, purge_days>=0 required")
     actuals: list[float] = []
     preds: list[float] = []
     rv20_preds: list[float] = []
@@ -813,6 +883,17 @@ class PreparedMoveGate:
     smear_factor: float = 1.0
 
 
+def _last_complete_weekday_date(bars: Sequence[Bar5m]) -> date | None:
+    counts: dict[date, int] = {}
+    for b in bars:
+        d = b.ts_ist.date()
+        if d.weekday() >= 5 or not _is_regular_session_bar(b):
+            continue
+        counts[d] = counts.get(d, 0) + 1
+    complete = [d for d, n in counts.items() if n >= _MIN_COMPLETE_DAY_BARS]
+    return max(complete) if complete else None
+
+
 def prepare_live_move_gate(
     history_bars: Sequence[Bar5m],
     trade_d: date,
@@ -824,18 +905,33 @@ def prepare_live_move_gate(
     l2_reg: float = 10.0,
     ridge_l2: float = 20.0,
     max_history_age_days: int | None = None,
+    expiry_exit_hhmm: tuple[int, int] = (12, 0),
+    regular_exit_hhmm: tuple[int, int] = (15, 10),
 ) -> PreparedMoveGate | None:
     """Fit logistic/ridge move-gate once pre-market strictly on completed days < trade_d."""
+    if isinstance(threshold_bps, bool) or threshold_bps <= 0 or min_train_days < 1:
+        raise ValueError("threshold_bps and min_train_days must be positive ints")
+    if not math.isfinite(cutoff) or not (0.0 < cutoff < 1.0):
+        raise ValueError(f"cutoff must be in (0, 1), got {cutoff}")
     if trade_d.weekday() in skip_weekdays:
         return None
     prior_bars = [b for b in history_bars if b.ts_ist.date() < trade_d]
-    if max_history_age_days is not None and prior_bars:
-        last_d = max(b.ts_ist.date() for b in prior_bars)
+    if not prior_bars:
+        return None
+    if max_history_age_days is not None:
+        last_d = _last_complete_weekday_date(prior_bars)
+        if last_d is None:
+            return None
         if (trade_d - last_d).days > max_history_age_days:
             raise ValueError(
                 f"Move-gate history CSV stale: last bar {last_d} vs trade date {trade_d}"
             )
-    samples = build_daily_samples(prior_bars, skip_weekdays=skip_weekdays)
+    samples = build_daily_samples(
+        prior_bars,
+        skip_weekdays=skip_weekdays,
+        expiry_exit_hhmm=expiry_exit_hhmm,
+        regular_exit_hhmm=regular_exit_hhmm,
+    )
     if len(samples) < min_train_days:
         return None
     day_hist = _recent_day_history(prior_bars, min_bars=_MIN_COMPLETE_DAY_BARS, limit=20)
@@ -868,11 +964,14 @@ def prepare_live_move_gate(
 
 def score_prepared_gate(prepared: PreparedMoveGate, or5_bar: Bar5m) -> LiveGateDecision:
     """Score today's live 09:15-09:20 OR5 bar in O(d) (<0.1ms) using pre-fitted weights."""
+    ohlc = (or5_bar.open, or5_bar.high, or5_bar.low, or5_bar.close)
     if (
-        not all(math.isfinite(v) for v in (or5_bar.open, or5_bar.high, or5_bar.low, or5_bar.close))
-        or or5_bar.open <= 0
+        not all(math.isfinite(v) for v in ohlc)
+        or or5_bar.low <= 0
+        or or5_bar.low > min(or5_bar.open, or5_bar.close)
+        or or5_bar.high < max(or5_bar.open, or5_bar.close)
     ):
-        raise ValueError("OR5 bar contains non-finite or non-positive OHLC prices")
+        raise ValueError("OR5 bar contains invalid, non-finite, or out-of-order OHLC prices")
     feat_today = _build_features(prepared.trade_date, or5_bar, list(prepared.day_hist))
     if not all(math.isfinite(v) for v in feat_today):
         raise ValueError("Computed non-finite live move-gate feature vector")
@@ -909,6 +1008,7 @@ def score_live_day(
     min_train_days: int = 250,
     l2_reg: float = 10.0,
     ridge_l2: float = 20.0,
+    max_history_age_days: int | None = None,
 ) -> LiveGateDecision:
     """Score today's 09:15-09:20 OR5 bar strictly against completed prior days."""
     if trade_d.weekday() in skip_weekdays:
@@ -931,6 +1031,7 @@ def score_live_day(
         min_train_days=min_train_days,
         l2_reg=l2_reg,
         ridge_l2=ridge_l2,
+        max_history_age_days=max_history_age_days,
     )
     if prepared is None:
         return LiveGateDecision(

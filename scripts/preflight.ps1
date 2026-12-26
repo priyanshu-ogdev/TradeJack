@@ -22,20 +22,20 @@ try {
     $envPath = if ([System.IO.Path]::IsPathRooted($EnvFile)) { $EnvFile } else { Join-Path $RepoRoot $EnvFile }
     $scripPath = if ([System.IO.Path]::IsPathRooted($ScripMaster)) { $ScripMaster } else { Join-Path $RepoRoot $ScripMaster }
 
-    if (Test-Path $killPath) {
+    if (Test-Path -LiteralPath $killPath) {
         Write-Warning "KILL_SWITCH file exists at $killPath! Remove it only when ready to trade."
         exit 2
     } else {
         Write-Host "[OK] No KILL_SWITCH active." -ForegroundColor Green
     }
 
-    if (-not (Test-Path $envPath)) {
+    if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) {
         Write-Error "Missing $envPath. Copy .env.example to .env and fill credentials."
         exit 1
     }
 
-    if (Test-Path $scripPath) {
-        $ageHours = ((Get-Date) - (Get-Item $scripPath).LastWriteTime).TotalHours
+    if (Test-Path -LiteralPath $scripPath -PathType Leaf) {
+        $ageHours = ((Get-Date) - (Get-Item -LiteralPath $scripPath).LastWriteTime).TotalHours
         if ($ageHours -gt $MaxScripAgeHours) {
             Write-Warning ("ScripMaster is {0:N1}h old. Refresh with --refresh-scrip-master." -f $ageHours)
         } else {
@@ -52,8 +52,8 @@ try {
         Write-Host "[OK] Timezone: $tz" -ForegroundColor Green
     }
 
-    $battery = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue
-    if ($null -ne $battery -and $battery.BatteryStatus -eq 1) {
+    $battery = Get-CimInstance -ClassName Win32_Battery -OperationTimeoutSec 5 -ErrorAction SilentlyContinue
+    if ($null -ne $battery -and ($battery.BatteryStatus -in 1, 4, 5)) {
         Write-Warning "Laptop is on BATTERY! Plug in AC power before 09:00-15:30 IST live session."
     } else {
         Write-Host "[OK] Power status ready (AC / desktop)." -ForegroundColor Green

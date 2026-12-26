@@ -5,6 +5,7 @@ import ipaddress
 import os
 import ssl
 import stat
+import tempfile
 import threading
 import time
 import urllib.error
@@ -272,9 +273,12 @@ class DailyRiskGuard:
         self._assert_safe_kill_path()
         self._kill_path.parent.mkdir(parents=True, exist_ok=True)
         self._assert_safe_kill_path()
-        tmp_path = self._kill_path.parent / f".{self._kill_path.name}.{os.getpid()}.tmp"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(tmp_path, flags, 0o600)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self._kill_path.parent,
+            prefix=f".{self._kill_path.name}.{os.getpid()}.{threading.get_ident()}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write("STOP\n")
@@ -282,7 +286,7 @@ class DailyRiskGuard:
                 os.fsync(handle.fileno())
             self._assert_safe_kill_path()
             os.replace(tmp_path, self._kill_path)
-        except Exception:
+        except BaseException:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
             raise

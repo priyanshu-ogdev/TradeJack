@@ -70,6 +70,86 @@ def _safe_exit_pricing(
     )
 
 
+def _atomic_replace(tmp_path: Path, target: Path) -> None:
+    for attempt in range(3):
+        try:
+            os.replace(tmp_path, target)
+            return
+        except PermissionError:
+            if attempt == 2:
+                raise
+            time.sleep(0.05)
+
+
+_GATE_REQUIRED_KEYS = (
+    "trade_date",
+    "threshold_bps",
+    "cutoff",
+    "p_move",
+    "expected_excursion_bps",
+    "allow_trade",
+    "train_days",
+    "reason",
+)
+
+
+def _is_strict_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_finite_number(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _validate_gate_numeric_fields(
+    raw: Mapping[str, object],
+) -> tuple[int, int, float, float, float]:
+    thr, train_days = raw["threshold_bps"], raw["train_days"]
+    cutoff_raw, p_raw, exp_raw = raw["cutoff"], raw["p_move"], raw["expected_excursion_bps"]
+    if not (
+        _is_strict_int(thr)
+        and int(str(thr)) > 0
+        and _is_strict_int(train_days)
+        and int(str(train_days)) >= 0
+    ):
+        raise ValueError("Invalid persisted gate integer bounds")
+    if not all(_is_finite_number(v) for v in (cutoff_raw, p_raw, exp_raw)):
+        raise ValueError("Non-finite persisted gate float field")
+    cutoff, p_move, exp_bps = float(str(cutoff_raw)), float(str(p_raw)), float(str(exp_raw))
+    if not (0.0 < cutoff < 1.0 and 0.0 <= p_move <= 1.0 and exp_bps >= 0.0):
+        raise ValueError("Persisted gate float field out of valid bounds")
+    return int(str(thr)), int(str(train_days)), cutoff, p_move, exp_bps
+
+
+def _parse_gate_decision(raw: object, trade_date: date) -> LiveGateDecision | None:
+    if not isinstance(raw, Mapping):
+        raise ValueError("Persisted gate decision root must be a JSON object")
+    missing = [k for k in _GATE_REQUIRED_KEYS if k not in raw]
+    if missing:
+        raise ValueError(f"Persisted gate decision missing keys: {missing}")
+    schema_ver = raw.get("schema_version", 1)
+    if not _is_strict_int(schema_ver) or int(str(schema_ver)) > 1:
+        raise ValueError(f"Unsupported gate decision schema_version={schema_ver!r}")
+    if not isinstance(raw["trade_date"], str):
+        raise ValueError("Persisted gate trade_date must be a string")
+    dec_date = date.fromisoformat(raw["trade_date"])
+    if dec_date != trade_date:
+        return None
+    if not isinstance(raw["allow_trade"], bool) or not isinstance(raw["reason"], str):
+        raise ValueError("Persisted gate allow_trade must be bool and reason must be str")
+    thr, train_days, cutoff, p_move, exp_bps = _validate_gate_numeric_fields(raw)
+    return LiveGateDecision(
+        trade_date=dec_date,
+        threshold_bps=thr,
+        cutoff=cutoff,
+        p_move=p_move,
+        expected_excursion_bps=exp_bps,
+        allow_trade=raw["allow_trade"],
+        train_days=train_days,
+        reason=raw["reason"],
+    )
+
+
 def _sl_variety_from_row(row: Mapping[str, object] | None) -> OrderVariety:
     if row is None:
         return OrderVariety.STOPLOSS
@@ -222,14 +302,7 @@ class JsonStateStore:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            for attempt in range(3):
-                try:
-                    os.replace(tmp_path, self._path)
-                    break
-                except PermissionError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(0.05)
+            _atomic_replace(tmp_path, self._path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -255,7 +328,7 @@ class JsonStateStore:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_path, target)
+            _atomic_replace(tmp_path, target)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -279,6 +352,7 @@ class JsonStateStore:
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
             {
+                "schema_version": 1,
                 "trade_date": decision.trade_date.isoformat(),
                 "threshold_bps": decision.threshold_bps,
                 "cutoff": decision.cutoff,
@@ -289,6 +363,7 @@ class JsonStateStore:
                 "reason": decision.reason,
             },
             separators=(",", ":"),
+            allow_nan=False,
         )
         fd, tmp_name = tempfile.mkstemp(
             dir=target.parent,
@@ -301,7 +376,7 @@ class JsonStateStore:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_path, target)
+            _atomic_replace(tmp_path, target)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -315,21 +390,7 @@ class JsonStateStore:
                 f"Gate decision file {target} exceeds max size {_MAX_STATE_FILE_BYTES}"
             )
         raw = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(raw, Mapping):
-            raise ValueError("Persisted gate decision root must be a JSON object")
-        dec_date = date.fromisoformat(str(raw["trade_date"]))
-        if dec_date != trade_date:
-            return None
-        return LiveGateDecision(
-            trade_date=dec_date,
-            threshold_bps=int(str(raw["threshold_bps"])),
-            cutoff=float(str(raw["cutoff"])),
-            p_move=float(str(raw["p_move"])),
-            expected_excursion_bps=float(str(raw["expected_excursion_bps"])),
-            allow_trade=bool(raw["allow_trade"]),
-            train_days=int(str(raw["train_days"])),
-            reason=str(raw["reason"]),
-        )
+        return _parse_gate_decision(raw, trade_date)
 
     def load(self) -> StrangleState | None:
         if not self._path.exists():

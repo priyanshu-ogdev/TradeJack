@@ -11,6 +11,7 @@ from algotrader.config import CostConfig, StrategyConfig, parse_ist_time_sec
 from algotrader.models import (
     EntryQuotes,
     ExitReason,
+    LegStatus,
     OptionContract,
     StranglePhase,
     StrangleState,
@@ -178,6 +179,28 @@ class Backtester:
         except LookupError:
             return is_sensex_weekly_expiry_day(trade_d)
 
+    def _flush_open_legs_eod(
+        self,
+        engine: StrangleEngine,
+        broker: PaperBroker,
+        state: StrangleState,
+        last_ts_ns: int,
+    ) -> StrangleState:
+        lat_ns = self._sim_cfg.order_latency_ns if self._sim_cfg is not None else 0
+        flush_ns = last_ts_ns + max(lat_ns, 0) + 1_000_000
+        for leg in (state.ce_leg, state.pe_leg):
+            if leg is None or leg.status is LegStatus.CLOSED:
+                continue
+            last_px = leg.exit_price_paise or leg.highest_ltp_paise or leg.entry_price_paise
+            if last_px <= 0:
+                continue
+            flush_tick = Tick(leg.contract.token, last_px, 0, 0, flush_ns, 55_200)
+            for upd in broker.on_tick(flush_tick):
+                state, follow = engine.on_order_update(state, upd)
+                if follow:
+                    state = dispatch_intents(engine, broker, state, follow, flush_ns)
+        return state
+
     def _finalize_day(
         self,
         engine: StrangleEngine,
@@ -195,6 +218,8 @@ class Backtester:
             state, sq_intents = engine.force_squareoff(state, ExitReason.TIME_SQUAREOFF)
             if sq_intents:
                 state = dispatch_intents(engine, broker, state, sq_intents, last_ts_ns)
+            if state.phase not in (StranglePhase.CLOSED, StranglePhase.HALTED):
+                state = self._flush_open_legs_eod(engine, broker, state, last_ts_ns)
             self._record_closed_trade(day_results, day_str, state, base_realized, base_charges)
         elif state.trades_today > len(day_results):
             self._record_closed_trade(day_results, day_str, state, base_realized, base_charges)
@@ -265,9 +290,21 @@ class Backtester:
             return state, None, None
         try:
             expiry = self._master.select_expiry(trade_d, self._cfg.min_dte, self._cfg.max_dte)
-            ce, pe = self._master.select_strangle_contracts(
-                expiry, row.spot_paise, self._cfg.otm_offset_mode, self._cfg.otm_offset_value
-            )
+            if self._cfg.balance_premium_max_steps > 0:
+                ce, pe = self._master.select_balanced_strangle_contracts(
+                    expiry=expiry,
+                    spot_paise=row.spot_paise,
+                    offset_mode=self._cfg.otm_offset_mode,
+                    offset_value=self._cfg.otm_offset_value,
+                    ltp_by_token={},
+                    max_adjust_steps=self._cfg.balance_premium_max_steps,
+                    max_skew_bps=self._cfg.balance_premium_max_skew_bps,
+                    min_option_premium_paise=self._cfg.min_option_premium_paise,
+                )
+            else:
+                ce, pe = self._master.select_strangle_contracts(
+                    expiry, row.spot_paise, self._cfg.otm_offset_mode, self._cfg.otm_offset_value
+                )
             ce_tick, pe_tick = _row_to_ticks(row, ce.token, pe.token, ist_sec, ts_ns)
             broker.on_tick(ce_tick)
             broker.on_tick(pe_tick)

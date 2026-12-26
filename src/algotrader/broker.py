@@ -1465,6 +1465,7 @@ class SmartAPIBroker:
         self._ws_connected = False
         self._ws_last_msg_ns = 0
         self._ws_last_tick_ns = 0
+        self._ws_last_spot_tick_ns = 0
         self._ws_reconnects = 0
         self._ws_reconnected_event = threading.Event()
         self._ws_auth_error_event = threading.Event()
@@ -1483,6 +1484,11 @@ class SmartAPIBroker:
     def ws_last_tick_ns(self) -> int:
         with self._ws_lock:
             return self._ws_last_tick_ns
+
+    @property
+    def ws_last_spot_tick_ns(self) -> int:
+        with self._ws_lock:
+            return self._ws_last_spot_tick_ns
 
     @property
     def ws_connected(self) -> bool:
@@ -1653,9 +1659,9 @@ class SmartAPIBroker:
                 self._ws_connected = False
 
     def _acquire_read(self, *, allow_reserved: bool = False) -> None:
-        self._read_limiter.acquire_or_raise(max_wait_sec=0.5)
         headroom = 0 if allow_reserved else min(2, max(0, self._limiter.max_ops - 1))
         self._limiter.acquire_or_raise(max_wait_sec=0.5, reserve_headroom=headroom)
+        self._read_limiter.acquire_or_raise(max_wait_sec=0.5)
 
     def fetch_order_book(self, *, _allow_reserved: bool = False) -> list[OrderBookRow]:
         if self._client is None:
@@ -1996,7 +2002,7 @@ class SmartAPIBroker:
         except Exception as exc:
             raise classify_broker_exception(exc, "modifyOrder", is_write=True) from exc
         if not isinstance(resp, Mapping) or resp.get("status") is not True:
-            raise classify_smartapi_response(resp, "SmartAPI modifyOrder")
+            raise classify_smartapi_response(resp, "SmartAPI modifyOrder", is_write=True)
         self._last_order_id = intent.order_id
 
     def _place_order(self, intent: OrderIntent) -> None:
@@ -2031,7 +2037,7 @@ class SmartAPIBroker:
             if not isinstance(resp, Mapping):
                 raise BrokerAmbiguousOrderError("SmartAPI placeOrder returned non-mapping payload")
             if resp.get("status") is not True:
-                raise classify_smartapi_response(resp, "SmartAPI placeOrder")
+                raise classify_smartapi_response(resp, "SmartAPI placeOrder", is_write=True)
             data = resp.get("data")
             raw_oid = data.get("orderid") if isinstance(data, Mapping) else None
         else:
@@ -2075,6 +2081,7 @@ class SmartAPIBroker:
             self._ws_token_list = token_list
             self._ws_last_msg_ns = 0
             self._ws_last_tick_ns = 0
+            self._ws_last_spot_tick_ns = 0
             thread = threading.Thread(
                 target=self._run_ws_loop,
                 args=(ws_cls, token_list, tick_queue, ist_sec_provider, depth_callback),
@@ -2244,6 +2251,8 @@ class SmartAPIBroker:
             if tick is not None:
                 with self._ws_lock:
                     self._ws_last_tick_ns = now_ns
+                    if str(msg.get("exchange_type") or "") == "3" or tick.token == "99919000":  # noqa: S105
+                        self._ws_last_spot_tick_ns = now_ns
                 tick_queue.put(tick)
         except (TypeError, ValueError, OverflowError) as exc:
             logger.warning("Malformed WS tick dropped: %s", exc)

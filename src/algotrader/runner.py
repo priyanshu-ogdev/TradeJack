@@ -71,7 +71,26 @@ _OR5_LATE_START_SEC = 9 * 3600 + 15 * 60 + 5
 _ONE_SEC_NS = 1_000_000_000
 _CANCEL_ALERT_NS = 5_000_000_000
 _FUNDS_CACHE_TTL_NS = 5_000_000_000
+_MTM_ALERT_COOLDOWN_NS = 60_000_000_000
+_MIN_EPOCH_MS_2020 = 1_577_836_800_000
+_IST_TZ = timezone(timedelta(hours=5, minutes=30))
+_PERSISTABLE_GATE_REASONS = frozenset({"GATE_PASS", "GATE_BELOW_CUTOFF", "SKIPPED_WEEKDAY"})
+_TRANSIENT_GATE_REASONS = frozenset(
+    {
+        "NO_HISTORY_DATA",
+        "NO_OR5_DATA",
+        "INSUFFICIENT_HISTORY",
+        "SCORE_FAILED",
+        "DEGRADED_OR5_DATA",
+        "HISTORY_STALE",
+    }
+)
 _B36_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _parse_hhmm(time_str: str) -> tuple[int, int]:
+    parts = time_str.strip().split(":")
+    return int(parts[0]), int(parts[1])
 
 
 def _make_boot_nonce() -> str:
@@ -99,10 +118,15 @@ class MoveGateConfig:
     fail_open: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.history_csv, str) or not self.history_csv.strip():
+            raise ValueError("MoveGateConfig history_csv must be a non-empty path")
         if not math.isfinite(self.cutoff) or not (0.0 < self.cutoff < 1.0):
             raise ValueError(f"MoveGateConfig cutoff must be in (0, 1), got {self.cutoff}")
-        if self.threshold_bps <= 0:
+        if isinstance(self.threshold_bps, bool) or self.threshold_bps <= 0:
             raise ValueError(f"MoveGateConfig threshold_bps must be > 0, got {self.threshold_bps}")
+        for wd in self.skip_weekdays:
+            if isinstance(wd, bool) or not isinstance(wd, int) or not (0 <= wd <= 6):
+                raise ValueError(f"MoveGateConfig skip_weekdays must be ints in 0..6, got {wd!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,20 +197,14 @@ class TradingSessionRunner:
         self._last_reconcile_ns = 0
         self._last_stuck_cancel_reconcile_ns = 0
         self._last_rest_poll_ns = 0
+        self._last_spot_tick_ns = 0
+        self._last_mtm_alert_ns: dict[str, int] = {}
         self._last_funds_ns = 0
         self._cached_funds_cash_paise = 0
         self._last_ist_sec = -1
         self._reconcile_needed = False
         self._boot_nonce = _make_boot_nonce()
         self._tag_seq: dict[tuple[OptionType, OrderSlot], int] = {}
-        self._or5_prices: list[float] = []
-        self._or5_ws_count = 0
-        self._or5_rest_count = 0
-        self._or5_first_sec = -1
-        self._gate_decision: LiveGateDecision | None = None
-        self._gate_history: list[Bar5m] | None = None
-        self._prepared_gate: PreparedMoveGate | None = None
-        self._gate_load_reason: str | None = None
         self._pair_coord = (
             DynamicPairCoordinator(session_config.strategy.dynamic_pair)
             if session_config.strategy.entry_mode == "dynamic_buy_stop"
@@ -194,21 +212,50 @@ class TradingSessionRunner:
             else None
         )
         self._pair_state: DynamicPairState | None = None
-        self._init_move_gate()
-        self._restore_gate_decision()
+        self._bootstrap_move_gate(session_config)
         self._state = self._restore_and_reconcile()
         self._restore_dynamic_pair()
+
+    def _bootstrap_move_gate(self, session_config: SessionConfig) -> None:
+        self._or5_samples: list[tuple[int, int, float]] = []
+        self._or5_ws_count = 0
+        self._or5_rest_count = 0
+        self._or5_first_sec = -1
+        self._gate_decision: LiveGateDecision | None = None
+        self._gate_history: list[Bar5m] | None = None
+        self._prepared_gate: PreparedMoveGate | None = None
+        self._gate_load_reason: str | None = None
+        if self._move_gate_cfg is not None and session_config.strategy.entry_end_sec < _OR5_END_SEC:
+            raise ValueError("entry_end_sec must be >= 09:20:00 IST when move_gate is enabled")
+        self._restore_gate_decision()
+        if self._gate_decision is None:
+            self._init_move_gate()
+
+    def _is_gate_decision_compatible(self, loaded: LiveGateDecision) -> bool:
+        cfg = self._move_gate_cfg
+        if cfg is None:
+            return False
+        if loaded.reason in _TRANSIENT_GATE_REASONS:
+            return False
+        if loaded.threshold_bps != cfg.threshold_bps or not math.isclose(
+            loaded.cutoff, cfg.cutoff, abs_tol=1e-9
+        ):
+            return False
+        want_skip = self._trade_date.weekday() in cfg.skip_weekdays
+        if (loaded.reason == "SKIPPED_WEEKDAY") != want_skip:
+            return False
+        return not (loaded.allow_trade and loaded.reason not in ("GATE_PASS",))
 
     def _restore_gate_decision(self) -> None:
         if self._move_gate_cfg is None or self._store is None:
             return
         try:
             loaded = self._store.load_gate_decision(self._trade_date)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             self._health.record_alert(f"GATE_RESTORE_FAILED: {exc}")
             logger.warning("Failed loading persisted gate decision: %s", exc)
             return
-        if loaded is not None:
+        if loaded is not None and self._is_gate_decision_compatible(loaded):
             self._gate_decision = loaded
 
     def _sync_pair_order_ids_from_state(self) -> None:
@@ -489,12 +536,16 @@ class TradingSessionRunner:
                 threshold_bps=self._move_gate_cfg.threshold_bps,
                 cutoff=self._move_gate_cfg.cutoff,
                 skip_weekdays=self._move_gate_cfg.skip_weekdays,
-                max_history_age_days=4,
+                max_history_age_days=6,
+                expiry_exit_hhmm=_parse_hhmm(self._cfg.expiry_day_squareoff_ist),
+                regular_exit_hhmm=_parse_hhmm(self._cfg.squareoff_ist),
             )
             self._gate_load_reason = None
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             self._gate_load_reason = (
-                "HISTORY_STALE" if "stale" in str(exc).lower() else "NO_HISTORY_DATA"
+                "HISTORY_STALE"
+                if str(exc).startswith("Move-gate history CSV stale:")
+                else "NO_HISTORY_DATA"
             )
             self._health.record_alert(f"MOVE_GATE_LOAD_FAILED: {exc}")
             logger.warning("Move-gate CSV failed to load: %s", exc)
@@ -1025,9 +1076,10 @@ class TradingSessionRunner:
         ):
             return
         due = self._pending.pop_due(now_ns)
-        for item in due:
+        for idx, item in enumerate(due):
             if self._reconcile_needed:
-                self._pending.enqueue(item.intent, now_ns, attempt=item.attempt)
+                for rem in due[idx:]:
+                    self._pending.enqueue(rem.intent, now_ns, attempt=rem.attempt)
                 break
             leg = (
                 self._state.ce_leg if item.intent.leg_side is OptionType.CE else self._state.pe_leg
@@ -1055,6 +1107,8 @@ class TradingSessionRunner:
                 if self._handle_pending_retry_failure(
                     item.intent, item.attempt, failures[0][1], now_ns
                 ):
+                    for rem in due[idx + 1 :]:
+                        self._pending.enqueue(rem.intent, now_ns, attempt=rem.attempt)
                     break
             except Exception as exc:  # noqa: BLE001 — keep runner alive
                 self._health.broker_errors += 1
@@ -1236,10 +1290,17 @@ class TradingSessionRunner:
         if not is_market_hours_ist(now_ist_sec):
             return
         last_ws_ns = getattr(md, "ws_last_tick_ns", -1)
+        last_spot_ws_ns = getattr(md, "ws_last_spot_tick_ns", last_ws_ns)
         fetch_ltp = getattr(md, "fetch_ltp_paise", None)
         if last_ws_ns < 0 or not callable(fetch_ltp):
             return
-        silent = last_ws_ns == 0 or (now_ns - last_ws_ns) >= self._rest_fallback_after_ns
+        last_spot_seen = max(last_spot_ws_ns, self._last_spot_tick_ns)
+        silent = (
+            last_ws_ns == 0
+            or (now_ns - last_ws_ns) >= self._rest_fallback_after_ns
+            or last_spot_seen == 0
+            or (now_ns - last_spot_seen) >= self._rest_fallback_after_ns
+        )
         if not silent or (now_ns - self._last_rest_poll_ns) < self._rest_fallback_interval_ns:
             return
         need_or5 = (
@@ -1452,7 +1513,11 @@ class TradingSessionRunner:
                 continue
             quote = self._quotes.get(leg.contract.token)
             if quote is None or self._is_quote_stale(now_ns, quote.ts_ns):
-                self._health.record_alert(f"MTM_STALE_QUOTE: {leg.contract.symbol}")
+                sym = leg.contract.symbol
+                last_alert = self._last_mtm_alert_ns.get(sym, 0)
+                if last_alert == 0 or (now_ns - last_alert) >= _MTM_ALERT_COOLDOWN_NS:
+                    self._last_mtm_alert_ns[sym] = now_ns
+                    self._health.record_alert(f"MTM_STALE_QUOTE: {sym}")
                 continue
             mark_px = quote.bid_paise if quote.bid_paise > 0 else quote.ltp_paise
             if mark_px > 0:
@@ -1493,7 +1558,11 @@ class TradingSessionRunner:
         )
 
     def _save_gate_decision(self) -> None:
-        if self._store is None or self._gate_decision is None:
+        if (
+            self._store is None
+            or self._gate_decision is None
+            or self._gate_decision.reason not in _PERSISTABLE_GATE_REASONS
+        ):
             return
         try:
             self._store.save_gate_decision(self._gate_decision)
@@ -1520,29 +1589,37 @@ class TradingSessionRunner:
             return
         if self._gate_load_reason is not None and self._prepared_gate is None:
             self._gate_decision = self._missing_gate_decision(self._gate_load_reason)
-            self._save_gate_decision()
             return
         if self._gate_history is None:
             self._gate_decision = self._missing_gate_decision("NO_HISTORY_DATA")
-            self._save_gate_decision()
             return
-        if not self._or5_prices:
+        if not self._or5_samples:
+            self._health.record_alert("MOVE_GATE_NO_OR5_DATA")
+            logger.warning("OR5 missing (late start or spot outage); decision=NO_OR5_DATA")
             self._gate_decision = self._missing_gate_decision("NO_OR5_DATA")
             return
         if self._prepared_gate is None:
             self._gate_decision = self._missing_gate_decision("INSUFFICIENT_HISTORY")
-            self._save_gate_decision()
             return
-        if (
-            len(self._or5_prices) < 2
-            or self._or5_ws_count == 0
-            or self._or5_first_sec > _OR5_LATE_START_SEC
-        ):
+        if len(self._or5_samples) < 2:
+            self._health.record_alert("MOVE_GATE_DEGRADED_OR5_DATA")
+            logger.warning(
+                "OR5 degraded (only %d sample, ws=%d rest=%d); refusing to score",
+                len(self._or5_samples),
+                self._or5_ws_count,
+                self._or5_rest_count,
+            )
+            self._gate_decision = self._missing_gate_decision("DEGRADED_OR5_DATA")
+            return
+        ordered = sorted(self._or5_samples, key=lambda item: (item[0], item[1]))
+        prices = [item[2] for item in ordered]
+        first_sec = ordered[0][0]
+        if self._or5_ws_count == 0 or first_sec > _OR5_LATE_START_SEC:
             logger.warning(
                 "OR5 quality degraded: ws=%d rest=%d first_sec=%d",
                 self._or5_ws_count,
                 self._or5_rest_count,
-                self._or5_first_sec,
+                first_sec,
             )
         bar = Bar5m(
             ts_ist=datetime(
@@ -1551,12 +1628,12 @@ class TradingSessionRunner:
                 self._trade_date.day,
                 9,
                 15,
-                tzinfo=timezone(timedelta(hours=5, minutes=30)),
+                tzinfo=_IST_TZ,
             ),
-            open=self._or5_prices[0],
-            high=max(self._or5_prices),
-            low=min(self._or5_prices),
-            close=self._or5_prices[-1],
+            open=prices[0],
+            high=max(prices),
+            low=min(prices),
+            close=prices[-1],
         )
         try:
             self._gate_decision = score_prepared_gate(self._prepared_gate, bar)
@@ -1578,9 +1655,11 @@ class TradingSessionRunner:
         if self._move_gate_cfg is None or self._gate_decision is not None:
             return
         if _OR5_START_SEC <= tick.ist_sec_of_day < _OR5_END_SEC:
-            if self._or5_first_sec < 0:
+            if self._or5_first_sec < 0 or tick.ist_sec_of_day < self._or5_first_sec:
                 self._or5_first_sec = tick.ist_sec_of_day
-            self._or5_prices.append(tick.ltp_paise / 100.0)
+            self._or5_samples.append(
+                (tick.ist_sec_of_day, len(self._or5_samples), tick.ltp_paise / 100.0)
+            )
             if tick.is_rest_fallback:
                 self._or5_rest_count += 1
             else:
@@ -1637,8 +1716,25 @@ class TradingSessionRunner:
         if intents:
             self._dispatch_resilient(self._state, intents, tick.ts_ns, prev_legs=prev_legs)
 
+    def _is_stale_exchange_date(self, tick: Tick) -> bool:
+        if tick.exchange_ts_ms < _MIN_EPOCH_MS_2020:
+            return False
+        return datetime.fromtimestamp(tick.exchange_ts_ms / 1000.0, tz=_IST_TZ).date() != (
+            self._trade_date
+        )
+
+    def _handle_kill_switch_tick(self, tick: Tick, prev_state: StrangleState) -> None:
+        if tick.token != self._spot_token:
+            self._feed_broker_option_tick(tick)
+        self._cancel_dynamic_pair_on_kill(tick.ts_ns)
+        if not self._reconcile_needed and not self._has_queued_exit(self._state):
+            self._state, intents = self._engine.force_squareoff(self._state, ExitReason.KILL_SWITCH)
+            if intents:
+                self._dispatch_resilient(self._state, intents, tick.ts_ns)
+        self._persist_structural_change(prev_state)
+
     def process_tick(self, tick: Tick) -> None:
-        if tick.ltp_paise <= 0:
+        if tick.ltp_paise <= 0 or self._is_stale_exchange_date(tick):
             return
         if self._enforce_market_hours and not is_market_hours_ist(tick.ist_sec_of_day):
             self._health.ticks_dropped_off_hours += 1
@@ -1646,19 +1742,12 @@ class TradingSessionRunner:
         self._last_ist_sec = tick.ist_sec_of_day
         self._health.ticks_processed += 1
         self._quotes[tick.token] = tick
+        if tick.token == self._spot_token:
+            self._last_spot_tick_ns = tick.ts_ns
         prev_state = self._state
 
         if self._risk.is_kill_switch_active():
-            if tick.token != self._spot_token:
-                self._feed_broker_option_tick(tick)
-            self._cancel_dynamic_pair_on_kill(tick.ts_ns)
-            if not self._reconcile_needed and not self._has_queued_exit(self._state):
-                self._state, intents = self._engine.force_squareoff(
-                    self._state, ExitReason.KILL_SWITCH
-                )
-                if intents:
-                    self._dispatch_resilient(self._state, intents, tick.ts_ns)
-            self._persist_structural_change(prev_state)
+            self._handle_kill_switch_tick(tick, prev_state)
             return
 
         if tick.token == self._spot_token:
@@ -1753,6 +1842,8 @@ class TradingSessionRunner:
         if tick.is_rest_fallback and self._cfg.require_bid_ask_quotes:
             return False
         if self._move_gate_cfg is not None:
+            if self._trade_date.weekday() in self._move_gate_cfg.skip_weekdays:
+                return False
             return self._gate_decision is not None and self._gate_decision.allow_trade
         return True
 
@@ -1797,6 +1888,14 @@ class TradingSessionRunner:
         net_pnl = self._state.realized_pnl_paise - self._state.charges_paise
         if not self._risk.can_open_trade(net_pnl, self._state.trades_today, buy_est):
             return ()
+        if self._gate_decision is not None and tick.ltp_paise > 0:
+            prem_bps = ((ce_px + pe_px) * 10_000) / tick.ltp_paise
+            logger.info(
+                "entry_iv_vs_gate combined_prem_bps=%.1f exp_exc_bps=%.1f p_move=%.3f",
+                prem_bps,
+                self._gate_decision.expected_excursion_bps,
+                self._gate_decision.p_move,
+            )
         if lots != self._cfg.lots:
             self._cfg = replace(self._cfg, lots=lots)
             self._engine.set_lots(lots)

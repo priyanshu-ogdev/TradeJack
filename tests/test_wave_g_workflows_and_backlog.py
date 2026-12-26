@@ -298,6 +298,7 @@ def test_bs_crit_4_and_high_5_6_dynamic_pair_handoff_abort_and_kill(tmp_path: Pa
 
     # Trigger KILL_SWITCH inside process_tick: PE watch cancels and CE unwinds cleanly.
     kill_path.write_text("STOP", encoding="utf-8")
+    runner._risk.is_kill_switch_active(force=True)  # noqa: SLF001 — avoid 10ms cache flakiness
     runner.process_tick(Tick(pe.token, 9_900, 9_890, 9_910, 4_000_000_000, t0 + 3))
     assert runner._pair_state is None  # noqa: SLF001
     assert runner.state.pe_leg is not None and runner.state.pe_leg.status is LegStatus.CLOSED
@@ -682,7 +683,7 @@ def test_bl_4a_5b_6a_6b_6c_and_7_backlog_fixes(
 
     # BL-6a & BL-6b: persisted gate decision sidecar survives restart.
     store = JsonStateStore(tmp_path / "gstate.json")
-    dec = LiveGateDecision(date(2026, 12, 15), 50, 0.6, 0.72, 95.0, True, 120, "SCORED")
+    dec = LiveGateDecision(date(2026, 12, 15), 50, 0.6, 0.72, 95.0, True, 120, "GATE_PASS")
     store.save_gate_decision(dec)
     assert store.load_gate_decision(date(2026, 12, 15)) == dec
     assert store.load_gate_decision(date(2026, 12, 16)) is None

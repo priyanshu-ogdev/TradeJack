@@ -165,6 +165,52 @@ def _leg_to_entry(
     )
 
 
+_VALID_MODES = frozenset({"LIVE", "PAPER", "BACKTEST"})
+_ENTRY_STR_FIELDS = (
+    "trade_date",
+    "financial_year",
+    "mode",
+    "strategy_tag",
+    "symbol",
+    "exchange",
+    "option_type",
+    "entry_order_id",
+    "exit_order_id",
+    "exit_reason",
+)
+_ENTRY_INT_FIELDS = (
+    "qty",
+    "entry_price_paise",
+    "exit_price_paise",
+    "gross_pnl_paise",
+    "brokerage_paise",
+    "stt_paise",
+    "exchange_fee_paise",
+    "sebi_fee_paise",
+    "stamp_duty_paise",
+    "gst_paise",
+    "total_charges_paise",
+    "net_pnl_paise",
+    "abs_pnl_turnover_paise",
+    "option_sell_premium_paise",
+)
+
+
+def _validate_and_build_entry(data: object) -> LedgerEntry:
+    if not isinstance(data, dict):
+        raise ValueError("Ledger row must be a JSON object")
+    for key in _ENTRY_STR_FIELDS:
+        if not isinstance(data.get(key), str):
+            raise TypeError(f"Ledger field {key!r} must be str")
+    if data["mode"] not in _VALID_MODES:
+        raise ValueError(f"Invalid ledger mode: {data['mode']!r}")
+    for key in _ENTRY_INT_FIELDS:
+        val = data.get(key)
+        if not isinstance(val, int) or isinstance(val, bool):
+            raise TypeError(f"Ledger field {key!r} must be int")
+    return LedgerEntry(**data)
+
+
 class TradeLedger:
     """Append-only JSONL audit & tax ledger for TradeJack."""
 
@@ -226,7 +272,7 @@ class TradeLedger:
                 continue
             try:
                 data = json.loads(raw_line, parse_constant=_reject_json_constant)
-                LedgerEntry(**data)
+                _validate_and_build_entry(data)
             except (json.JSONDecodeError, TypeError, ValueError):
                 corrupt += 1
         return corrupt
@@ -247,7 +293,7 @@ class TradeLedger:
                 continue
             try:
                 data = json.loads(raw_line, parse_constant=_reject_json_constant)
-                entry = LedgerEntry(**data)
+                entry = _validate_and_build_entry(data)
             except (json.JSONDecodeError, TypeError, ValueError) as exc:
                 logger.warning(
                     "Skipping corrupt ledger line %d in %s: %s", line_no, self._path, exc
