@@ -21,6 +21,7 @@ from algotrader.broker import (
     _redact_text,
     download_scrip_master,
 )
+from algotrader.broker_errors import BrokerStaticIpError
 from algotrader.config import (
     CostConfig,
     RiskConfig,
@@ -29,8 +30,15 @@ from algotrader.config import (
     load_static_ips_from_env,
     parse_ist_time_sec,
 )
-from algotrader.ledger import TradeLedger, indian_financial_year
-from algotrader.models import ExitReason, LegStatus, OptionContract, OptionType, StranglePhase
+from algotrader.ledger import LedgerMode, TradeLedger, indian_financial_year
+from algotrader.models import (
+    ExitReason,
+    LegStatus,
+    OptionContract,
+    OptionType,
+    StranglePhase,
+    Tick,
+)
 from algotrader.move_gate import (
     audit_recent_window,
     build_daily_samples,
@@ -162,6 +170,36 @@ def _add_session_args(cmd: argparse.ArgumentParser, *, include_mode: bool) -> No
     cmd.add_argument("--move-gate-skip-friday", action="store_true")
     cmd.add_argument("--move-gate-fail-open", action="store_true")
     cmd.add_argument("--allow-reentry", action="store_true")
+    cmd.add_argument(
+        "--reentry-cooldown-sec",
+        type=int,
+        default=300,
+        help="Cooldown seconds between closed trade and next re-entry (default 300)",
+    )
+    cmd.add_argument(
+        "--entry-order-type",
+        choices=("MARKET", "LIMIT"),
+        default="MARKET",
+        help="Entry order type (use LIMIT with --entry-limit-slippage-bps for BFO safety)",
+    )
+    cmd.add_argument(
+        "--entry-limit-slippage-bps",
+        type=int,
+        default=50,
+        help="Marketable LIMIT buy buffer above ask in bps (default 50)",
+    )
+    cmd.add_argument(
+        "--exit-order-type",
+        choices=("MARKET", "LIMIT"),
+        default="MARKET",
+        help="Non-urgent exit order type (TP/stagnation; urgent exits still escalate)",
+    )
+    cmd.add_argument(
+        "--exit-limit-slippage-bps",
+        type=int,
+        default=50,
+        help="Marketable LIMIT sell buffer below bid in bps (default 50)",
+    )
     cmd.add_argument(
         "--latency-ms",
         type=int,
@@ -419,7 +457,7 @@ def _fetch_ltp_with_retry(
         try:
             return live_feed.fetch_ltp_paise(exch, symbol, token)
         except Exception as exc:  # noqa: BLE001 — retry transient auth/network blips
-            if "staticip" in type(exc).__name__.lower():
+            if isinstance(exc, BrokerStaticIpError):
                 raise
             last_exc = exc
             logger.warning("Spot LTP attempt %d/%d failed: %s", attempt, max_attempts, exc)
@@ -499,6 +537,11 @@ def _build_session_configs(
         squareoff_ist=args.squareoff,
         stagnation_check_sec=args.stagnation_sec,
         allow_reentry=args.allow_reentry,
+        reentry_cooldown_sec=args.reentry_cooldown_sec,
+        entry_order_type=args.entry_order_type,
+        entry_limit_slippage_bps=args.entry_limit_slippage_bps,
+        exit_order_type=args.exit_order_type,
+        exit_limit_slippage_bps=args.exit_limit_slippage_bps,
         require_bid_ask_quotes=True if is_live else args.require_bid_ask,
     )
     risk_cfg = RiskConfig(
@@ -537,13 +580,42 @@ def _has_exit_pending(runner: TradingSessionRunner) -> bool:
     )
 
 
+def _advance_paper_grace_ticks(runner: TradingSessionRunner, now_s: int) -> None:
+    if not isinstance(runner._broker, PaperBroker):
+        return
+    prev_state = runner.state
+    now_ns = time.monotonic_ns()
+    for leg in (runner.state.ce_leg, runner.state.pe_leg):
+        if leg is None or leg.status is not LegStatus.EXIT_PENDING:
+            continue
+        q = runner._quotes.get(leg.contract.token)
+        if q is None or q.ltp_paise <= 0:
+            continue
+        refreshed = Tick(
+            token=q.token,
+            ltp_paise=q.ltp_paise,
+            bid_paise=q.bid_paise,
+            ask_paise=q.ask_paise,
+            ts_ns=now_ns,
+            ist_sec_of_day=now_s,
+            bids=q.bids,
+            asks=q.asks,
+            is_rest_fallback=q.is_rest_fallback,
+        )
+        for upd in runner._broker.on_tick(refreshed):
+            runner._apply_order_update(upd)
+    runner._persist_structural_change(prev_state)
+
+
 def _drain_exit_pending_grace(runner: TradingSessionRunner, stop_event: threading.Event) -> None:
     del stop_event
     if not _has_exit_pending(runner):
         return
     grace_end = time.monotonic() + _EXIT_PENDING_GRACE_SEC
     while _has_exit_pending(runner) and time.monotonic() < grace_end:
-        _drain_safe(runner, _now_ist_sec())
+        now_s = _now_ist_sec()
+        _advance_paper_grace_ticks(runner, now_s)
+        _drain_safe(runner, now_s)
         time.sleep(0.2)
 
 
@@ -638,6 +710,25 @@ def _print_session_summary(
         )
 
 
+def _build_exec_broker(
+    args: argparse.Namespace,
+    *,
+    is_live: bool,
+    live_feed: SmartAPIBroker,
+    costs: CostConfig,
+) -> tuple[PaperBroker | SmartAPIBroker, PaperBroker | None, LedgerMode]:
+    if is_live:
+        return live_feed, None, "LIVE"
+    run_tag = now_ist_datetime().strftime("S%H%M%S_")
+    sim_cfg = (
+        PaperSimConfig(id_prefix=run_tag)
+        if args.ideal_paper
+        else PaperSimConfig.realistic_live(latency_ms=args.latency_ms, id_prefix=run_tag)
+    )
+    paper = PaperBroker(costs, sim_config=sim_cfg)
+    return paper, paper, "PAPER"
+
+
 def _run_session(args: argparse.Namespace, *, mode: str) -> int:
     is_live = mode == "live"
     if is_live and args.confirm_live != _LIVE_CONFIRM_TOKEN:
@@ -670,20 +761,9 @@ def _run_session(args: argparse.Namespace, *, mode: str) -> int:
     state_path = args.state_path or env_state
 
     live_feed = SmartAPIBroker(b_cfg, risk_cfg, TokenBucketRateLimiter(risk_cfg.max_ops))
-    paper: PaperBroker | None = None
-    if is_live:
-        exec_broker: PaperBroker | SmartAPIBroker = live_feed
-        ledger_mode = "LIVE"
-    else:
-        run_tag = now_ist_datetime().strftime("S%H%M%S_")
-        sim_cfg = (
-            PaperSimConfig(id_prefix=run_tag)
-            if args.ideal_paper
-            else PaperSimConfig.realistic_live(latency_ms=args.latency_ms, id_prefix=run_tag)
-        )
-        paper = PaperBroker(costs, sim_config=sim_cfg)
-        exec_broker = paper
-        ledger_mode = "PAPER"
+    exec_broker, paper, ledger_mode = _build_exec_broker(
+        args, is_live=is_live, live_feed=live_feed, costs=costs
+    )
 
     stop_event = threading.Event()
     restore_signals = install_signal_handlers(stop_event)
@@ -722,7 +802,11 @@ def _run_session(args: argparse.Namespace, *, mode: str) -> int:
             )
     finally:
         restore_signals()
-        live_feed.disconnect()
+        try:
+            live_feed.disconnect()
+        except Exception as exc:  # noqa: BLE001 — never skip EOD ledger/CSV export on disconnect
+            logger.error("Error disconnecting live feed during shutdown: %s", exc)
+        runner._save_state(runner.state)
         try:
             ledger.record_strangle_state(runner.state, costs, mode=ledger_mode)
         except OSError as exc:

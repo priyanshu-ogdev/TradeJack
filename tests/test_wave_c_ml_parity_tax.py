@@ -230,6 +230,23 @@ def test_paper_broker_depth_depletion_cancel_order_sell_sll_and_pending_mod() ->
     assert pb.submit_intent(lim_intent, ts_ns=4_000)[0].status is OrderStatus.COMPLETE
     assert pb.submit_intent(lim_intent, ts_ns=5_000) == []
 
+    # (a2) SELL depth depletion & exhausted bid sweep (symmetrical to BUY)
+    pb.update_depth(ce.token, (DepthLevel(5_000, 20),), ())
+    pb.on_tick(Tick(ce.token, 5_000, 5_000, 5_010, 6_000, t0))
+    sell_mkt = OrderIntent(
+        IntentType.EXIT_MARKET,
+        OptionType.CE,
+        ce,
+        Side.SELL,
+        OrderVariety.NORMAL,
+        OrderType.MARKET,
+        20,
+    )
+    su1 = pb.submit_intent(sell_mkt, ts_ns=7_000)
+    assert su1[0].avg_price_paise == 5_000
+    su2 = pb.submit_intent(sell_mkt, ts_ns=8_000)
+    assert su2[0].filled_qty == 20 and su2[0].avg_price_paise == 4_750
+
     # (b) Cancel arriving strictly BEFORE crash tick beats the stop!
     sim_c = PaperSimConfig(order_latency_ns=0, cancel_latency_ns=300_000_000)
     pbc = PaperBroker(CostConfig(), sim_config=sim_c)
@@ -287,7 +304,8 @@ def test_paper_broker_depth_depletion_cancel_order_sell_sll_and_pending_mod() ->
         ts_ns=2_000,
     )
     # bid=4800 == limit=4800, minus 2 ticks (10 paise) -> 4790 < 4800 -> gap-skipped!
-    assert pbs.on_tick(Tick(ce.token, 4_850, 4_800, 4_900, 3_000, t0 + 1)) == []
+    trig_s = pbs.on_tick(Tick(ce.token, 4_850, 4_800, 4_900, 3_000, t0 + 1))
+    assert len(trig_s) == 1 and trig_s[0].status is OrderStatus.OPEN and trig_s[0].filled_qty == 0
     assert pbs.stats.gap_skips == 1
 
     # (d) Pending modify arriving after stop already triggered is ignored
@@ -327,8 +345,9 @@ def test_paper_broker_depth_depletion_cancel_order_sell_sll_and_pending_mod() ->
         ),
         ts_ns=1_400_000_000,
     )
-    # Trigger at 1.5s below limit so it stays open & triggered
-    assert pbm.on_tick(Tick(ce.token, 4_200, 4_190, 4_210, 1_500_000_000, t0 + 2)) == []
+    # Trigger at 1.5s below limit so it stays open & triggered (emits OPEN 0-fill once)
+    trig_m = pbm.on_tick(Tick(ce.token, 4_200, 4_190, 4_210, 1_500_000_000, t0 + 2))
+    assert len(trig_m) == 1 and trig_m[0].status is OrderStatus.OPEN and trig_m[0].filled_qty == 0
     stop_obj = pbm._open_stops[mid]
     assert stop_obj.triggered is True
     # At 1.8s pending_mod deadline passes, trigger/limit MUST remain 5000/4500
@@ -392,9 +411,9 @@ def test_backtester_ltp_spread_csv_validation_and_reentry_split(tmp_path: Path) 
     assert spread_rep.net_pnl_paise < base_rep.net_pnl_paise
     assert base_rep.breakeven_trades == 0
 
-    # PAR-06: On tick t where CE hits SL=50 and PE falls to 90 simultaneously,
-    # Backtester must refresh PE LTP to 90 before on_order_update so move_winner_sl_to_cost
-    # never emits an illegal SELL SL-L trigger=100 >= LTP=90 (which PaperSimConfig validates!).
+    # PAR-06: PE rises to 120 at 09:25 (arming stale move-to-cost > 100.30 if unrefreshed!),
+    # then drops to 90 on the exact tick 09:30 where CE hits SL=50. Backtester MUST refresh
+    # PE LTP to 90 before on_order_update so move_winner_sl_to_cost stays suppressed!
     par06_cfg = StrategyConfig(
         entry_start_ist="09:20:00",
         entry_end_ist="11:30:00",
@@ -402,6 +421,7 @@ def test_backtester_ltp_spread_csv_validation_and_reentry_split(tmp_path: Path) 
     )
     par06_rows = [
         HistoricalTickRow("2026-12-15", "09:21:00", 8_000_000, 10_000, 10_000),
+        HistoricalTickRow("2026-12-15", "09:25:00", 8_000_000, 9_000, 12_000),
         HistoricalTickRow("2026-12-15", "09:30:00", 8_000_000, 5_000, 9_000),
         HistoricalTickRow("2026-12-15", "10:00:00", 8_000_000, 5_000, 12_000),
     ]
@@ -409,6 +429,21 @@ def test_backtester_ltp_spread_csv_validation_and_reentry_split(tmp_path: Path) 
         par06_cfg, costs, master, sim_config=PaperSimConfig(validate_bfo_rules=True)
     ).run(par06_rows)
     assert par06_rep.total_trades == 1
+    assert par06_rep.trades[0].pe_exit_reason is not None
+    assert par06_rep.trades[0].pe_exit_reason.value == "TIME_SQUAREOFF"
+
+    # Positive companion: PE stays 120 at 09:30 -> move-to-cost fires; drop to 98 stops out
+    par06_pos_rows = [
+        HistoricalTickRow("2026-12-15", "09:21:00", 8_000_000, 10_000, 10_000),
+        HistoricalTickRow("2026-12-15", "09:30:00", 8_000_000, 5_000, 12_000),
+        HistoricalTickRow("2026-12-15", "09:45:00", 8_000_000, 5_000, 9_800),
+    ]
+    par06_pos = Backtester(
+        par06_cfg, costs, master, sim_config=PaperSimConfig(validate_bfo_rules=True)
+    ).run(par06_pos_rows)
+    assert par06_pos.total_trades == 1
+    assert par06_pos.trades[0].pe_exit_reason is not None
+    assert par06_pos.trades[0].pe_exit_reason.value == "STOP_LOSS"
 
     bom_csv = tmp_path / "hist.csv"
     bom_csv.write_text(

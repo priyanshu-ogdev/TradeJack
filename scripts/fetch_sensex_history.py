@@ -5,6 +5,7 @@ import contextlib
 import csv
 import importlib
 import os
+import re
 import tempfile
 import threading
 import time
@@ -12,7 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Protocol
 
-from algotrader.broker import _harden_logzero
+from algotrader.broker import SmartAPIBroker, _harden_logzero
 from algotrader.config import load_broker_config_from_env
 
 _IST = timezone(timedelta(hours=5, minutes=30))
@@ -33,9 +34,12 @@ class _CandleClient(Protocol):
     def getCandleData(self, payload: dict[str, str], /) -> object: ...
 
 
+_HTTP_429_RE = re.compile(r"\b429\b")
+
+
 def _is_rate_error(text: str) -> bool:
     low = text.lower()
-    return any(k in low for k in ("rate", "429", "throttl", "too many"))
+    return any(k in low for k in ("rate", "throttl", "too many")) or bool(_HTTP_429_RE.search(low))
 
 
 def _fetch_chunk(
@@ -150,7 +154,9 @@ def fetch_sensex_history(
     smart_mod = importlib.import_module("SmartApi")
     pyotp_mod = importlib.import_module("pyotp")
     _harden_logzero()
+    SmartAPIBroker._reject_proxy_or_custom_ca_env()
     client = smart_mod.SmartConnect(api_key=b_cfg.api_key, root=root_url)
+    SmartAPIBroker._disable_client_env_proxies(client)
     _harden_logzero()
     totp = pyotp_mod.TOTP(b_cfg.totp_secret).now()
     auth = client.generateSession(b_cfg.client_code, b_cfg.pin, totp)

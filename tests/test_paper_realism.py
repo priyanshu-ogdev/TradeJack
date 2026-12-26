@@ -270,6 +270,7 @@ def test_paper_stop_latency_pending_modify_depth_partial_and_gap_episodes() -> N
         ts_ns=3_000_000_000,
     )
     pb.update_depth(ce.token, (), ())
-    assert pb.on_tick(Tick(ce.token, 3_900, 3_890, 3_910, 3_400_000_000, t0 + 6)) == []
+    trig = pb.on_tick(Tick(ce.token, 3_900, 3_890, 3_910, 3_400_000_000, t0 + 6))
+    assert len(trig) == 1 and trig[0].status is OrderStatus.OPEN and trig[0].filled_qty == 0
     assert pb.on_tick(Tick(ce.token, 3_850, 3_840, 3_860, 3_500_000_000, t0 + 7)) == []
     assert pb.stats.gap_skips == 1

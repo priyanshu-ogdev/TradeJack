@@ -380,6 +380,18 @@ def parse_ws_tick_paise(message: Mapping[str, object]) -> tuple[str, int] | None
     return str(token), ltp_paise
 
 
+def _safe_depth_qty(qty_raw: object) -> int:
+    if qty_raw is None or isinstance(qty_raw, bool):
+        return 0
+    try:
+        val = float(str(qty_raw))
+    except ValueError:
+        return 0
+    if not math.isfinite(val) or val <= 0:
+        return 0
+    return round(val)
+
+
 def _extract_depth_levels(depth_list: object) -> tuple[DepthLevel, ...]:
     if not isinstance(depth_list, list) or not depth_list:
         return ()
@@ -388,12 +400,10 @@ def _extract_depth_levels(depth_list: object) -> tuple[DepthLevel, ...]:
         if not isinstance(item, Mapping):
             continue
         px = _parse_price_paise(item.get("price"))
-        qty_raw = item.get("quantity")
-        if px is None or qty_raw is None or isinstance(qty_raw, bool):
+        qty = _safe_depth_qty(item.get("quantity"))
+        if px is None or qty <= 0:
             continue
-        qty = round(float(str(qty_raw)))
-        if qty > 0:
-            levels.append(DepthLevel(price_paise=px, qty=qty))
+        levels.append(DepthLevel(price_paise=px, qty=qty))
     return tuple(levels)
 
 
@@ -413,10 +423,12 @@ def _best_depth_price_paise(
     for item in raw_list:
         if not isinstance(item, Mapping):
             continue
-        if "quantity" in item and item.get("quantity") is not None:
-            qty_raw = item.get("quantity")
-            if isinstance(qty_raw, bool) or round(float(str(qty_raw))) <= 0:
-                continue
+        if (
+            "quantity" in item
+            and item.get("quantity") is not None
+            and _safe_depth_qty(item.get("quantity")) <= 0
+        ):
+            continue
         px = _parse_price_paise(item.get("price"))
         if px is not None:
             prices.append(px)
@@ -1116,13 +1128,17 @@ class PaperBroker:
             self.update_depth(tick.token, (), ())
         else:
             cached_bids = self._depth_bids.get(tick.token)
-            if cached_bids and tick.bid_paise > 0 and tick.bid_paise != cached_bids[0].price_paise:
-                self._depth_bids[tick.token] = ()
-                self._depth_consumed_bids.pop(tick.token, None)
+            if cached_bids and tick.bid_paise > 0:
+                best_bid = max(lv.price_paise for lv in cached_bids)
+                if tick.bid_paise != best_bid:
+                    self._depth_bids[tick.token] = ()
+                    self._depth_consumed_bids.pop(tick.token, None)
             cached_asks = self._depth_asks.get(tick.token)
-            if cached_asks and tick.ask_paise > 0 and tick.ask_paise != cached_asks[0].price_paise:
-                self._depth_asks[tick.token] = ()
-                self._depth_consumed_asks.pop(tick.token, None)
+            if cached_asks and tick.ask_paise > 0:
+                best_ask = min(lv.price_paise for lv in cached_asks)
+                if tick.ask_paise != best_ask:
+                    self._depth_asks[tick.token] = ()
+                    self._depth_consumed_asks.pop(tick.token, None)
         self._last_ticks[tick.token] = tick
         if (
             not self._open_stops
@@ -1246,6 +1262,7 @@ class PaperBroker:
             if stop.token != tick.token or tick.ts_ns < stop.activate_ts_ns:
                 continue
             self._apply_pending_mod(stop, tick.ts_ns)
+            just_triggered = False
             if not stop.triggered:
                 hit = (
                     tick.ltp_paise >= stop.trigger_paise
@@ -1256,11 +1273,24 @@ class PaperBroker:
                     stop.gap_active = False
                     continue
                 stop.triggered = True
+                just_triggered = True
             f_qty, fill_px = self._fill_stop_from_book_or_quote(stop, tick, side)
             if f_qty <= 0:
                 if not stop.gap_active:
                     self._gap_skips += 1
                     stop.gap_active = True
+                if just_triggered:
+                    triggered.append(
+                        OrderUpdate(
+                            order_id=oid,
+                            token=stop.token,
+                            status=OrderStatus.OPEN,
+                            filled_qty=0,
+                            avg_price_paise=0,
+                            ts_ns=tick.ts_ns,
+                            variety=OrderVariety.STOPLOSS,
+                        )
+                    )
                 continue
             stop.gap_active = False
             req_qty = stop.remaining_qty
@@ -1740,9 +1770,12 @@ class SmartAPIBroker:
         filled_qty = round(filled_float) if math.isfinite(filled_float) else 0
         if filled_qty < 0:
             filled_qty = 0
+        variety_str = str(row.get("variety") or "NORMAL").upper()
+        variety = OrderVariety.STOPLOSS if variety_str == "STOPLOSS" else OrderVariety.NORMAL
         is_terminal = status in (OrderStatus.COMPLETE, OrderStatus.REJECTED, OrderStatus.CANCELLED)
         is_partial_open = status is OrderStatus.OPEN and filled_qty > 0
-        if not is_terminal and not is_partial_open:
+        is_triggered_sl_open = status is OrderStatus.OPEN and variety is OrderVariety.STOPLOSS
+        if not is_terminal and not is_partial_open and not is_triggered_sl_open:
             return None
         avg_raw = row.get("averageprice")
         avg_float = float(str(avg_raw)) if avg_raw not in (None, "") else 0.0
@@ -1754,8 +1787,6 @@ class SmartAPIBroker:
         # Do not cache zero-price fill snapshots permanently so next poll delivers true price.
         if filled_qty == 0 or avg_px > 0:
             self._emitted_order_states[oid] = key
-        variety_str = str(row.get("variety") or "NORMAL").upper()
-        variety = OrderVariety.STOPLOSS if variety_str == "STOPLOSS" else OrderVariety.NORMAL
         return OrderUpdate(
             order_id=oid,
             token=str(row.get("symboltoken") or ""),
@@ -2177,7 +2208,7 @@ class SmartAPIBroker:
                 with self._ws_lock:
                     self._ws_last_tick_ns = now_ns
                 tick_queue.put(tick)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             logger.warning("Malformed WS tick dropped: %s", exc)
 
     def _build_ws_client(

@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
-import sys
 import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -26,9 +25,7 @@ from algotrader.config import CostConfig, RiskConfig, StrategyConfig, parse_ist_
 from algotrader.dynamic_entry import DynamicBuyWatchEngine, DynamicEntryConfig, WatchStatus
 from algotrader.models import (
     EntryQuotes,
-    ExitReason,
     IntentType,
-    LegStatus,
     OptionType,
     OrderIntent,
     OrderSlot,
@@ -40,7 +37,6 @@ from algotrader.models import (
     StranglePhase,
     Tick,
 )
-from algotrader.move_gate import Bar5m
 from algotrader.runner import MoveGateConfig, SessionConfig, TradingSessionRunner
 from algotrader.runtime import install_signal_handlers, prevent_windows_sleep
 
@@ -192,8 +188,26 @@ def test_strategy_zero_bid_rest_fallback_gap_guard_and_cost_rounds_up() -> None:
 
 
 def test_signal_handler_async_safe_and_prevent_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+    import types
+
+    calls: list[int] = []
+    if hasattr(ctypes, "windll"):
+        monkeypatch.setattr(
+            ctypes.windll.kernel32,
+            "SetThreadExecutionState",
+            lambda flags: (calls.append(int(flags)), 1)[1],
+        )
+    else:
+        fake_k32 = types.SimpleNamespace(
+            SetThreadExecutionState=lambda flags: (calls.append(int(flags)), 1)[1]
+        )
+        monkeypatch.setattr(
+            ctypes, "windll", types.SimpleNamespace(kernel32=fake_k32), raising=False
+        )
     with prevent_windows_sleep():
         pass
+    assert len(calls) in (0, 2)
 
     logged: list[str] = []
     monkeypatch.setattr(logging.getLogger("algotrader.runtime"), "warning", logged.append)
@@ -314,7 +328,10 @@ def test_runner_drain_static_ip_and_move_gate_score_failed(
     assert r2.state.phase is StranglePhase.IDLE
 
 
-def test_cli_fetch_ltp_retry_static_ip_and_scheduler_validation(tmp_path: Path) -> None:
+def test_cli_fetch_ltp_retry_static_ip_and_scheduler_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     calls = {"ltp": 0, "refresh": 0}
 
     class _FakeFeed:
@@ -354,6 +371,7 @@ def test_cli_fetch_ltp_retry_static_ip_and_scheduler_validation(tmp_path: Path) 
     assert sf.n == 1
 
     # PowerShell scheduler rejects invalid 24h time (25:99)
+    repo_root = Path(__file__).resolve().parent.parent
     ps_exe = shutil.which("powershell")
     assert ps_exe is not None
     ps_res = subprocess.run(  # noqa: S603 — fixed PowerShell executable and local script path
@@ -362,7 +380,7 @@ def test_cli_fetch_ltp_retry_static_ip_and_scheduler_validation(tmp_path: Path) 
             "-NoProfile",
             "-NonInteractive",
             "-File",
-            str(Path("scripts/setup-laptop-scheduler.ps1")),
+            str(repo_root / "scripts" / "setup-laptop-scheduler.ps1"),
             "-PreflightTime",
             "25:99",
         ],
@@ -373,7 +391,7 @@ def test_cli_fetch_ltp_retry_static_ip_and_scheduler_validation(tmp_path: Path) 
     assert ps_res.returncode != 0
 
     # fetch_sensex_history refuses empty overwrite of non-empty CSV
-    sys.path.insert(0, str(Path("scripts").resolve()))
+    monkeypatch.syspath_prepend(str(repo_root / "scripts"))
     import fetch_sensex_history as fsh
 
     existing = tmp_path / "hist.csv"
@@ -385,7 +403,3 @@ def test_cli_fetch_ltp_retry_static_ip_and_scheduler_validation(tmp_path: Path) 
     assert len(loaded) == 1
     with pytest.raises(RuntimeError, match="Refusing to overwrite"):
         fsh._write_history_csv_atomic(existing, {})
-
-    # Verify LegStatus/ExitReason imported cleanly
-    assert LegStatus.OPEN and ExitReason.KILL_SWITCH
-    assert isinstance(Bar5m(datetime(2026, 1, 1, 9, 15, tzinfo=_IST), 1, 2, 1, 2), Bar5m)

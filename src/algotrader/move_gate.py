@@ -829,15 +829,15 @@ def prepare_live_move_gate(
     if trade_d.weekday() in skip_weekdays:
         return None
     prior_bars = [b for b in history_bars if b.ts_ist.date() < trade_d]
-    samples = build_daily_samples(prior_bars, skip_weekdays=skip_weekdays)
-    if len(samples) < min_train_days:
-        return None
-    if max_history_age_days is not None:
+    if max_history_age_days is not None and prior_bars:
         last_d = max(b.ts_ist.date() for b in prior_bars)
         if (trade_d - last_d).days > max_history_age_days:
             raise ValueError(
                 f"Move-gate history CSV stale: last bar {last_d} vs trade date {trade_d}"
             )
+    samples = build_daily_samples(prior_bars, skip_weekdays=skip_weekdays)
+    if len(samples) < min_train_days:
+        return None
     day_hist = _recent_day_history(prior_bars, min_bars=_MIN_COMPLETE_DAY_BARS, limit=20)
     if len(day_hist) < 20:
         return None

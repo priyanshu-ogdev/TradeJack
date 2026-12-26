@@ -166,8 +166,9 @@ def test_paper_broker_vwap_triggered_latch_and_crossed_sl_rejection() -> None:
     sl_id = pb.last_order_id
     assert sl_id is not None
 
-    # Gap below limit triggers stop -> latches as resting LIMIT, rejecting trigger modify
-    assert pb.on_tick(Tick(ce.token, 3_900, 3_890, 3_910, 4_000, 34_001)) == []
+    # Gap below limit triggers stop -> emits OPEN 0-fill & latches, rejecting trigger modify
+    gap_u = pb.on_tick(Tick(ce.token, 3_900, 3_890, 3_910, 4_000, 34_001))
+    assert len(gap_u) == 1 and gap_u[0].status is OrderStatus.OPEN and gap_u[0].filled_qty == 0
     with pytest.raises(BrokerRejectedError, match="already-triggered"):
         pb.submit_intent(
             OrderIntent(

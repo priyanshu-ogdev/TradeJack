@@ -290,9 +290,13 @@ class Backtester:
         ts_ns: int,
     ) -> StrangleState:
         ce_tick, pe_tick = _row_to_ticks(row, ce_token, pe_token, ist_sec, ts_ns)
-        # Refresh both leg LTPs and broker quotes before order updates (prevents stale t-1 SL).
-        engine.record_tick_ltp(ce_tick.token, ce_tick.ltp_paise)
-        engine.record_tick_ltp(pe_tick.token, pe_tick.ltp_paise)
+        # Refresh both leg LTP/bids and broker quotes before order updates (prevents stale t-1 SL).
+        engine.record_tick_ltp(
+            ce_tick.token, ce_tick.ltp_paise, bid_paise=ce_tick.bid_paise, ts_ns=ce_tick.ts_ns
+        )
+        engine.record_tick_ltp(
+            pe_tick.token, pe_tick.ltp_paise, bid_paise=pe_tick.bid_paise, ts_ns=pe_tick.ts_ns
+        )
         broker_updates = broker.on_tick(ce_tick) + broker.on_tick(pe_tick)
         for upd in broker_updates:
             state, followups = engine.on_order_update(state, upd)

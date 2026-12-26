@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import queue
+import secrets
 import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
@@ -18,7 +19,7 @@ from algotrader.broker_errors import (
     BrokerTransientError,
 )
 from algotrader.config import CostConfig, RiskConfig, StrategyConfig
-from algotrader.costs import compute_order_charges_paise
+from algotrader.costs import compute_order_charges_paise, round_to_tick
 from algotrader.ledger import LedgerMode, TradeLedger
 from algotrader.models import (
     EntryQuotes,
@@ -67,6 +68,11 @@ _OR5_LATE_START_SEC = 9 * 3600 + 16 * 60
 _ONE_SEC_NS = 1_000_000_000
 _CANCEL_ALERT_NS = 5_000_000_000
 _FUNDS_CACHE_TTL_NS = 5_000_000_000
+_B36_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _make_boot_nonce() -> str:
+    return "".join(secrets.choice(_B36_ALPHABET) for _ in range(4))
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,7 +173,7 @@ class TradingSessionRunner:
         self._cached_funds_cash_paise = 0
         self._last_ist_sec = -1
         self._reconcile_needed = False
-        self._boot_nonce = f"{(time.time_ns() // 1_000_000) & 0xFFFF:04x}"
+        self._boot_nonce = _make_boot_nonce()
         self._tag_seq: dict[tuple[OptionType, OrderSlot], int] = {}
         self._or5_prices: list[float] = []
         self._or5_ws_count = 0
@@ -176,6 +182,7 @@ class TradingSessionRunner:
         self._gate_decision: LiveGateDecision | None = None
         self._gate_history: list[Bar5m] | None = None
         self._prepared_gate: PreparedMoveGate | None = None
+        self._gate_load_reason: str | None = None
         self._init_move_gate()
         self._state = self._restore_and_reconcile()
 
@@ -192,7 +199,11 @@ class TradingSessionRunner:
                 skip_weekdays=self._move_gate_cfg.skip_weekdays,
                 max_history_age_days=4,
             )
+            self._gate_load_reason = None
         except (OSError, ValueError) as exc:
+            self._gate_load_reason = (
+                "HISTORY_STALE" if "stale" in str(exc).lower() else "NO_HISTORY_DATA"
+            )
             self._health.record_alert(f"MOVE_GATE_LOAD_FAILED: {exc}")
             logger.warning("Move-gate CSV failed to load: %s", exc)
 
@@ -398,6 +409,7 @@ class TradingSessionRunner:
             )
             if sq_intents and not self._reconcile_needed:
                 self._dispatch_resilient(self._state, sq_intents, ts)
+        self._stamp_closed_ist_sec(prev.phase)
         self._persist_structural_change(prev)
         return self._state
 
@@ -500,6 +512,7 @@ class TradingSessionRunner:
                 logger.error("Aborting PLACE_ENTRY because pre-write tag persistence failed")
                 return
 
+        prev_phase = cur.phase
         next_state, failures = dispatch_intents_safe(
             self._engine,
             self._broker,
@@ -510,6 +523,7 @@ class TradingSessionRunner:
             tag_intent=self._tag_intent_and_state,
         )
         self._state = next_state
+        self._stamp_closed_ist_sec(prev_phase)
         for failed_intent, exc in failures:
             self._handle_dispatch_failure(failed_intent, exc, ts_ns, prev_legs)
 
@@ -551,7 +565,8 @@ class TradingSessionRunner:
                 if intent.leg_side is OptionType.CE
                 else replace(self._state, pe_leg=bumped)
             )
-            self._enqueue_if_retryable(intent, ts_ns)
+            # Clear rejected tag so the retried exit mints a fresh sequence ordertag.
+            self._enqueue_if_retryable(replace(intent, order_tag=""), ts_ns)
 
     def _handle_dispatch_failure(
         self,
@@ -592,6 +607,9 @@ class TradingSessionRunner:
             self._state = self._engine.rollback_modify_sl(
                 self._state, intent.leg_side, prev_legs[intent.leg_side]
             )
+            if isinstance(exc, BrokerRejectedError):
+                # Triggered SL orders reject MODIFY_SL -> reconcile immediately to detect OPEN.
+                self._reconcile_needed = True
             return
         if isinstance(exc, (BrokerTransientError, BrokerRateLimitError)):
             self._enqueue_if_retryable(intent, ts_ns)
@@ -701,6 +719,7 @@ class TradingSessionRunner:
             ):
                 continue
             try:
+                prev_phase = self._state.phase
                 next_state, failures = dispatch_intents_safe(
                     self._engine,
                     self._broker,
@@ -711,6 +730,7 @@ class TradingSessionRunner:
                     tag_intent=self._tag_intent_and_state,
                 )
                 self._state = next_state
+                self._stamp_closed_ist_sec(prev_phase)
                 if not failures:
                     self._record_pending_retry_success(item.intent)
                     continue
@@ -1023,6 +1043,7 @@ class TradingSessionRunner:
                 continue
             quote = self._quotes.get(leg.contract.token)
             if quote is None or self._is_quote_stale(now_ns, quote.ts_ns):
+                self._health.record_alert(f"MTM_STALE_QUOTE: {leg.contract.symbol}")
                 continue
             mark_px = quote.bid_paise if quote.bid_paise > 0 else quote.ltp_paise
             if mark_px > 0:
@@ -1075,6 +1096,9 @@ class TradingSessionRunner:
                 train_days=0,
                 reason="SKIPPED_WEEKDAY",
             )
+            return
+        if self._gate_load_reason is not None and self._prepared_gate is None:
+            self._gate_decision = self._missing_gate_decision(self._gate_load_reason)
             return
         if self._gate_history is None:
             self._gate_decision = self._missing_gate_decision("NO_HISTORY_DATA")
@@ -1216,9 +1240,15 @@ class TradingSessionRunner:
                     self._md_client, "fetch_funds", None
                 )
                 if callable(fetch_funds):
-                    funds = fetch_funds()
-                    self._cached_funds_cash_paise = max(0, int(funds.available_cash_paise))
-                    self._last_funds_ns = now_ns
+                    try:
+                        funds = fetch_funds()
+                        self._cached_funds_cash_paise = max(
+                            0,
+                            min(int(funds.net_available_paise), int(funds.available_cash_paise)),
+                        )
+                    finally:
+                        # Always advance cache timestamp so rate-limit blips back off for TTL.
+                        self._last_funds_ns = now_ns
             capital_paise = self._cached_funds_cash_paise
         if not isinstance(ce_c, OptionContract) or not isinstance(pe_c, OptionContract):
             return 0
@@ -1239,6 +1269,16 @@ class TradingSessionRunner:
         ce_max_lots = min(self._cfg.max_order_qty, ce_c.freeze_qty) // ce_c.lot_size
         pe_max_lots = min(self._cfg.max_order_qty, pe_c.freeze_qty) // pe_c.lot_size
         return min(alloc.ce_lots, alloc.pe_lots, ce_max_lots, pe_max_lots)
+
+    def _entry_buy_price(self, quote: Tick, tick_size_paise: int) -> int:
+        px = quote.ask_paise or quote.ltp_paise
+        if self._cfg.entry_order_type == "LIMIT":
+            return round_to_tick(
+                px + (px * self._cfg.entry_limit_slippage_bps) // 10_000,
+                tick_size_paise,
+                mode="up",
+            )
+        return px
 
     def _entry_allowed(self, tick: Tick) -> bool:
         if self._state.phase not in (StranglePhase.IDLE, StranglePhase.CLOSED):
@@ -1283,8 +1323,8 @@ class TradingSessionRunner:
             ):
                 return
 
-            ce_px = ce_q.ask_paise or ce_q.ltp_paise
-            pe_px = pe_q.ask_paise or pe_q.ltp_paise
+            ce_px = self._entry_buy_price(ce_q, ce.tick_size_paise)
+            pe_px = self._entry_buy_price(pe_q, pe.tick_size_paise)
             lots = self._resolve_entry_lots(ce, pe, ce_px, pe_px)
             if lots <= 0:
                 return
@@ -1326,18 +1366,21 @@ class TradingSessionRunner:
             return True
         return (now_ns - quote_ts_ns) > self._risk_cfg.quote_max_age_ns
 
-    def _apply_order_update(self, update: OrderUpdate) -> None:
-        if update.filled_qty > 0:
-            self._last_funds_ns = 0
-        prev_phase = self._state.phase
-        prev_legs = self._snapshot_open_legs()
-        self._state, followups = self._engine.on_order_update(self._state, update)
+    def _stamp_closed_ist_sec(self, prev_phase: StranglePhase) -> None:
         if (
             self._state.phase is StranglePhase.CLOSED
             and prev_phase is not StranglePhase.CLOSED
             and self._last_ist_sec >= 0
         ):
             self._state = replace(self._state, last_closed_ist_sec=self._last_ist_sec)
+
+    def _apply_order_update(self, update: OrderUpdate) -> None:
+        if update.filled_qty > 0:
+            self._last_funds_ns = 0
+        prev_phase = self._state.phase
+        prev_legs = self._snapshot_open_legs()
+        self._state, followups = self._engine.on_order_update(self._state, update)
+        self._stamp_closed_ist_sec(prev_phase)
         if followups:
             self._dispatch_resilient(self._state, followups, update.ts_ns, prev_legs=prev_legs)
 
@@ -1383,8 +1426,11 @@ def _leg_sig(leg: LegPosition | None) -> tuple[object, ...]:
         leg.sl_order_id,
         leg.sl_tag,
         leg.sl_trigger_paise,
+        leg.sl_triggered,
         leg.exit_order_id,
         leg.exit_tag,
+        leg.exit_retries,
+        leg.exit_reason,
         leg.pending_cancel_order_id,
         leg.entry_filled_qty,
         leg.sl_filled_qty,

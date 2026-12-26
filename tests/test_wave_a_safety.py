@@ -467,9 +467,10 @@ def test_p0_20_paper_broker_clears_ghost_depth_and_extracts_empty_keys() -> None
         ),
         1_000,
     )
-    # Crash tick with contradicting BBO clears stale Rs 100 depth -> must gap-skip, NOT fill @ 100!
+    # Crash tick with contradicting BBO clears stale Rs 100 depth -> must gap-skip (0-fill)!
     upds = pb.on_tick(Tick(ce.token, 4_000, 3_950, 4_050, 2_000, 34_000))
-    assert upds == []
+    assert len(upds) == 1 and upds[0].status is OrderStatus.OPEN and upds[0].filled_qty == 0
+    assert pb._depth_bids[ce.token] == () and pb.stats.gap_skips == 1
 
 
 def test_p0_05_06_10_11_12_runner_safety_guards(tmp_path: Path) -> None:

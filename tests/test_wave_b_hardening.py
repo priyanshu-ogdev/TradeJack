@@ -255,6 +255,7 @@ def test_res_10_11_12_19_reconcile_timers_flat_cancel_and_sl_correlation() -> No
 def test_bfo_12_and_lnk_02_03_05_cli_guards(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     ce, pe = make_test_contracts()
     master = make_test_master()
@@ -362,11 +363,23 @@ def test_bfo_12_and_lnk_02_03_05_cli_guards(
         cli._build_session_configs(both_cap, is_live=False, static_v4=None, static_v6=None)
 
     # LNK-02: _run_status handles ConnectionError from fetch_public_ipv4 without crashing.
+    for key in (
+        "ANGEL_API_KEY",
+        "ANGEL_CLIENT_CODE",
+        "ANGEL_PIN",
+        "ANGEL_TOTP_SECRET",
+        "ANGEL_STATIC_IPV4",
+        "ANGEL_STATIC_IPV6",
+        "ANGEL_USE_IPV6_ENDPOINT",
+    ):
+        monkeypatch.delenv(key, raising=False)
     env_file = tmp_path / "t.env"
     env_file.write_text("", encoding="utf-8")
     monkeypatch.setattr(cli, "fetch_public_ipv4", lambda: (_ for _ in ()).throw(ConnectionError()))
     monkeypatch.setattr(cli, "fetch_public_ipv6", lambda: None)
     assert cli.main(["status", "--env-file", str(env_file)]) == 1
+    out_status = capsys.readouterr().out
+    assert "ipv4=NONE" in out_status and "status=INCOMPLETE" in out_status
 
     # RES-17: _drain_exit_pending_grace uses time.sleep instead of instant stop_event.wait().
     sleeps: list[float] = []

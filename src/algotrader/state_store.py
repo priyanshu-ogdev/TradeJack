@@ -128,6 +128,7 @@ def _leg_from_dict(raw: Mapping[str, object] | None) -> LegPosition | None:
         sl_trigger_paise=sl_trigger,
         sl_limit_paise=sl_limit,
         sl_breached_ts_ns=int(str(raw.get("sl_breached_ts_ns", -1))),
+        sl_triggered=bool(raw.get("sl_triggered", False)),
         exit_order_id=str(raw["exit_order_id"]) if raw.get("exit_order_id") else None,
         exit_price_paise=exit_price_paise,
         exit_reason=ExitReason(str(exit_reason_raw)) if exit_reason_raw else None,
@@ -622,6 +623,8 @@ def _sync_exit_orders(
             total_chg += chg_d
             if is_closed or cancel_int:
                 return leg, cancel_int, is_closed, total_pnl, total_chg
+        elif status_str == "open" and oid == leg.sl_order_id and not leg.sl_triggered:
+            leg = replace(leg, sl_triggered=True)
     return leg, [], False, total_pnl, total_chg
 
 

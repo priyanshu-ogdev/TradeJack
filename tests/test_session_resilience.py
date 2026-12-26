@@ -449,12 +449,11 @@ def test_security_redaction_auth_code_kill_switch_date_fees_and_cli_gate(tmp_pat
     try:
         os.symlink(target, link)
     except OSError:
-        pass
-    else:
-        guard = DailyRiskGuard(RiskConfig(kill_switch_file=str(link)))
-        with pytest.raises(PermissionError, match="symlink"):
-            guard.trigger_kill_switch()
-        assert target.read_text(encoding="utf-8") == "SAFE"
+        pytest.skip("OS does not grant symlink creation privilege")
+    guard = DailyRiskGuard(RiskConfig(kill_switch_file=str(link)))
+    with pytest.raises(PermissionError, match="symlink"):
+        guard.trigger_kill_switch()
+    assert target.read_text(encoding="utf-8") == "SAFE"
 
     # (h) Causal live move-gate helper works on synthetic Bar5m history
     bars: list[Bar5m] = []

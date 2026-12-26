@@ -138,8 +138,8 @@ class StrategyConfig:
             raise ValueError("Premium/spread bounds must be positive/non-negative")
         if self.entry_order_type not in ("MARKET", "LIMIT"):
             raise ValueError(f"Invalid entry_order_type: {self.entry_order_type}")
-        if self.entry_limit_slippage_bps < 0:
-            raise ValueError("entry_limit_slippage_bps must be >= 0")
+        if not (0 <= self.entry_limit_slippage_bps < 10_000):
+            raise ValueError("entry_limit_slippage_bps must be in [0, 10000)")
 
     def _validate_stops_and_exits(self) -> None:
         if not math.isfinite(self.sl_pct) or not (0.0 < self.sl_pct < 1.0):
@@ -167,7 +167,9 @@ class StrategyConfig:
             raise ValueError("trail_modify_cooldown_ns must be >= 0")
         if self.reentry_cooldown_sec < 0 or self.max_order_qty <= 0:
             raise ValueError("reentry_cooldown_sec >= 0 and max_order_qty > 0 required")
-        if self.exit_order_type not in ("MARKET", "LIMIT") or self.exit_limit_slippage_bps < 0:
+        if self.exit_order_type not in ("MARKET", "LIMIT") or not (
+            0 <= self.exit_limit_slippage_bps < 10_000
+        ):
             raise ValueError(f"Invalid exit order settings: {self.exit_order_type}")
 
 

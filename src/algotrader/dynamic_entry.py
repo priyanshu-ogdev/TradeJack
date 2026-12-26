@@ -71,6 +71,7 @@ class LegEntryWatch:
     last_modify_ts_ns: int = -1
     filled_qty: int = 0
     avg_fill_paise: int = 0
+    order_triggered: bool = False
 
 
 def compute_buy_stop_prices(
@@ -141,14 +142,33 @@ class DynamicBuyWatchEngine:
             return watch
         return replace(watch, order_id=order_id, status=WatchStatus.ORDER_RESTING)
 
-    def rollback_modify(self, prev_watch: LegEntryWatch, lowest_ltp_paise: int) -> LegEntryWatch:
-        """Restore prior exchange-side trigger/limit while retaining the newer low."""
+    def rollback_modify(
+        self,
+        prev_watch: LegEntryWatch,
+        lowest_ltp_paise: int,
+        *,
+        failed_ts_ns: int = -1,
+    ) -> LegEntryWatch:
+        """Restore prior exchange-side trigger/limit while retaining low & cooldown."""
         kept_low = (
             min(prev_watch.lowest_ltp_paise, lowest_ltp_paise)
             if prev_watch.lowest_ltp_paise > 0 and lowest_ltp_paise > 0
             else (lowest_ltp_paise or prev_watch.lowest_ltp_paise)
         )
-        return replace(prev_watch, lowest_ltp_paise=kept_low)
+        kept_ts = max(prev_watch.last_modify_ts_ns, failed_ts_ns)
+        return replace(prev_watch, lowest_ltp_paise=kept_low, last_modify_ts_ns=kept_ts)
+
+    def check_expiry(
+        self,
+        watch: LegEntryWatch,
+        now_ist_sec: int,
+    ) -> tuple[LegEntryWatch, tuple[OrderIntent, ...]]:
+        """Clock-driven window expiry so silent feeds never leave resting BUY stops alive."""
+        if watch.status in (WatchStatus.WATCHING, WatchStatus.ORDER_RESTING) and (
+            now_ist_sec >= self._cfg.entry_end_sec
+        ):
+            return self.force_cancel(watch, reason="ENTRY_WINDOW_EXPIRED", expired=True)
+        return watch, ()
 
     def force_cancel(
         self,
@@ -246,7 +266,12 @@ class DynamicBuyWatchEngine:
             ts_ns >= watch.last_modify_ts_ns
             and (ts_ns - watch.last_modify_ts_ns) >= self._cfg.modify_cooldown_ns
         )
-        if new_trigger <= watch.trigger_paise - step_paise and cooled_down and watch.order_id:
+        if (
+            not watch.order_triggered
+            and new_trigger <= watch.trigger_paise - step_paise
+            and cooled_down
+            and watch.order_id
+        ):
             intent = OrderIntent(
                 intent_type=IntentType.MODIFY_ENTRY,
                 leg_side=watch.contract.option_type,
@@ -278,9 +303,20 @@ class DynamicBuyWatchEngine:
     def on_order_update(self, watch: LegEntryWatch, update: OrderUpdate) -> LegEntryWatch:
         if watch.order_id is None or update.order_id != watch.order_id:
             return watch
+        if update.status is OrderStatus.OPEN:
+            return replace(
+                watch,
+                order_triggered=True,
+                filled_qty=max(watch.filled_qty, update.filled_qty),
+                avg_fill_paise=(
+                    update.avg_price_paise if update.avg_price_paise > 0 else watch.avg_fill_paise
+                ),
+            )
         if update.status is OrderStatus.COMPLETE or (
             update.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED) and update.filled_qty > 0
         ):
+            if update.filled_qty > 0 and update.avg_price_paise <= 0:
+                return watch
             qty = update.filled_qty if update.filled_qty > 0 else watch.qty
             return replace(
                 watch,
@@ -289,5 +325,7 @@ class DynamicBuyWatchEngine:
                 avg_fill_paise=update.avg_price_paise,
             )
         if update.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED):
+            if watch.filled_qty > 0:
+                return watch
             return replace(watch, status=WatchStatus.CANCELLED, order_id=None)
         return watch

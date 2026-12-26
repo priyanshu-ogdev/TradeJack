@@ -226,8 +226,9 @@ def test_paper_broker_buy_stop_limit_and_broker_sliced_submission() -> None:
     )
     # Below trigger -> no fill
     assert pb.on_tick(Tick(ce.token, 5_600, 5_590, 5_610, 4_000, t0 + 1)) == []
-    # Gap above limit -> no fill
-    assert pb.on_tick(Tick(ce.token, 6_200, 6_190, 6_210, 5_000, t0 + 2)) == []
+    # Gap above limit -> emits OPEN 0-fill (triggered), no fill
+    gap_b = pb.on_tick(Tick(ce.token, 6_200, 6_190, 6_210, 5_000, t0 + 2))
+    assert len(gap_b) == 1 and gap_b[0].status is OrderStatus.OPEN and gap_b[0].filled_qty == 0
     # Inside [5800, 6000] -> fills!
     fills = pb.on_tick(Tick(ce.token, 5_850, 5_840, 5_860, 6_000, t0 + 3))
     assert len(fills) == 1 and fills[0].avg_price_paise == 5_860

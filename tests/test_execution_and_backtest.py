@@ -169,7 +169,8 @@ def test_paper_broker_slippage_and_gap_skip() -> None:
         ts_ns=3_000,
     )
     assert sl_ack == []
-    assert broker.on_tick(Tick("802", 4_000, 3_950, 4_050, 4_000, 34_100)) == []
+    gap_upd = broker.on_tick(Tick("802", 4_000, 3_950, 4_050, 4_000, 34_100))
+    assert len(gap_upd) == 1 and gap_upd[0].filled_qty == 0
     fill_updates = broker.on_tick(Tick("802", 4_800, 4_790, 4_810, 5_000, 34_110))
     assert len(fill_updates) == 1 and fill_updates[0].avg_price_paise == 4_790
 

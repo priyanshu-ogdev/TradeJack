@@ -137,6 +137,7 @@ class LegPosition:
     sl_trigger_paise: int = 0
     sl_limit_paise: int = 0
     sl_breached_ts_ns: int = -1
+    sl_triggered: bool = False
     exit_order_id: str | None = None
     exit_price_paise: int = 0
     exit_reason: ExitReason | None = None
