@@ -1957,16 +1957,25 @@ class TradingSessionRunner:
         if not self._risk.can_open_trade(net_pnl, self._state.trades_today, buy_est):
             return ()
         if self._gate_decision is not None and tick.ltp_paise > 0:
-            prem_bps, be_ratio = compute_strangle_breakeven_metrics(
+            straddle_bps, _ = compute_strangle_breakeven_metrics(
+                tick.ltp_paise, ce_px, pe_px, self._gate_decision.expected_excursion_bps
+            )
+            est_rt_charges = (ce_chg + pe_chg) * 2
+            strangle_be_bps, be_ratio = compute_strangle_breakeven_metrics(
                 tick.ltp_paise,
                 ce_px,
                 pe_px,
                 self._gate_decision.expected_excursion_bps,
+                ce_strike_paise=ce.strike_paise,
+                pe_strike_paise=pe.strike_paise,
+                round_trip_charges_paise=est_rt_charges,
+                qty_per_leg=lots * ce.lot_size,
             )
             logger.info(
-                "entry_iv_vs_gate combined_prem_bps=%.1f exp_exc_bps=%.1f "
-                "be_ratio=%.2f p_move=%.3f",
-                prem_bps,
+                "entry_iv_vs_gate combined_prem_bps=%.1f strangle_be_bps=%.1f "
+                "exp_exc_bps=%.1f be_ratio=%.2f p_move=%.3f",
+                straddle_bps,
+                strangle_be_bps,
                 self._gate_decision.expected_excursion_bps,
                 be_ratio,
                 self._gate_decision.p_move,

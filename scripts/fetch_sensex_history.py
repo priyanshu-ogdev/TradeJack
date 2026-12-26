@@ -7,6 +7,7 @@ import importlib
 import math
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -14,8 +15,13 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Protocol
 
-from algotrader.broker import SmartAPIBroker, _harden_logzero
-from algotrader.config import load_broker_config_from_env
+_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from algotrader.broker import SmartAPIBroker, _harden_logzero  # noqa: E402
+from algotrader.broker_errors import redact_secret_text  # noqa: E402
+from algotrader.config import load_broker_config_from_env  # noqa: E402
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 _SENSEX_TOKEN = "99919000"  # noqa: S105
@@ -67,16 +73,17 @@ def _fetch_chunk(
                 print(f"  rate-limited on {start_d}..{end_d}, backing off {backoff:.1f}s")
                 backoff *= 2.0
                 continue
-            raise
+            raise RuntimeError(redact_secret_text(str(exc))) from None
         if isinstance(resp, dict) and resp.get("status") is True:
             data = resp.get("data")
             if data is None:
                 return []
             if isinstance(data, list):
                 return list(data)
-        msg = resp.get("message", "") if isinstance(resp, dict) else str(resp)
+        raw_msg = resp.get("message", "") if isinstance(resp, dict) else str(resp)
+        msg = redact_secret_text(str(raw_msg))
         code = resp.get("errorcode", "") if isinstance(resp, dict) else ""
-        if _is_rate_error(str(msg)) and attempt < 3:
+        if _is_rate_error(msg) and attempt < 3:
             backoff *= 2.0
             continue
         if isinstance(resp, dict) and (resp.get("status") is False or code):
@@ -219,7 +226,7 @@ def fetch_sensex_history(
     smart_mod = importlib.import_module("SmartApi")
     pyotp_mod = importlib.import_module("pyotp")
     _harden_logzero()
-    SmartAPIBroker._reject_proxy_or_custom_ca_env()
+    SmartAPIBroker.reject_proxy_or_custom_ca_env()
     client = smart_mod.SmartConnect(api_key=b_cfg.api_key, root=root_url)
     SmartAPIBroker._disable_client_env_proxies(client)
     _harden_logzero()
@@ -266,7 +273,11 @@ def main() -> int:
         else now_ist.date() - timedelta(days=1)
     )
     parser = argparse.ArgumentParser(description="Fetch BSE Sensex historical spot candles")
-    parser.add_argument("--start", default="2021-01-01", help="Start YYYY-MM-DD")
+    parser.add_argument(
+        "--start",
+        default=None,
+        help="Start YYYY-MM-DD (default: latest CSV bar - 2d with --merge, else 2021-01-01)",
+    )
     parser.add_argument("--end", default=default_end.isoformat(), help="End YYYY-MM-DD")
     parser.add_argument("--interval", default="FIVE_MINUTE")
     parser.add_argument("--out", default="data/history/sensex_5m.csv")
@@ -277,10 +288,24 @@ def main() -> int:
 
     if not math.isfinite(args.sleep_sec) or args.sleep_sec < 0.0:
         raise ValueError(f"--sleep-sec must be finite >= 0, got {args.sleep_sec}")
+    if args.sleep_sec < 0.5:
+        print("  WARNING: clamping --sleep-sec below 0.5s up to 0.5s to respect SmartAPI limits")
+    out_path = Path(args.out)
+    if args.start is not None:
+        start_d = date.fromisoformat(args.start)
+    elif args.merge and out_path.exists():
+        existing = _load_existing_rows(out_path)
+        start_d = (
+            datetime.fromisoformat(max(existing.keys())).date() - timedelta(days=2)
+            if existing
+            else date(2021, 1, 1)
+        )
+    else:
+        start_d = date(2021, 1, 1)
     count = fetch_sensex_history(
-        date.fromisoformat(args.start),
+        start_d,
         date.fromisoformat(args.end),
-        Path(args.out),
+        out_path,
         env_file=args.env_file,
         interval=args.interval,
         sleep_sec=max(0.5, args.sleep_sec),

@@ -41,10 +41,25 @@ def test_bse_holiday_shifted_weekly_expiries() -> None:
 
 
 def test_compute_strangle_breakeven_metrics() -> None:
-    # spot=80000.00 (8_000_000 paise), CE=200.00, PE=200.00 -> combined=400.00 (50.0 bps)
+    # ATM straddle fallback when strikes omitted: 400 / 80000 = 50.0 bps
     prem_bps, ratio = compute_strangle_breakeven_metrics(8_000_000, 20_000, 20_000, 80.0)
     assert math.isclose(prem_bps, 50.0, rel_tol=1e-9)
     assert math.isclose(ratio, 0.625, rel_tol=1e-9)
+
+    # Full OTM strangle breakeven includes strike offset + round-trip charges per share
+    # 500 + 400 + (10000 / 20 / 100 = 5.0) = 905 pts -> 113.125 bps on 80,000 spot
+    sbe_bps, sbe_ratio = compute_strangle_breakeven_metrics(
+        8_000_000,
+        20_000,
+        20_000,
+        80.0,
+        ce_strike_paise=8_050_000,
+        pe_strike_paise=7_950_000,
+        round_trip_charges_paise=10_000,
+        qty_per_leg=20,
+    )
+    assert math.isclose(sbe_bps, 113.125, rel_tol=1e-6)
+    assert math.isclose(sbe_ratio, 113.125 / 80.0, rel_tol=1e-6)
 
     assert compute_strangle_breakeven_metrics(0, 20_000, 20_000, 80.0) == (0.0, 0.0)
     prem_only, ratio_zero = compute_strangle_breakeven_metrics(8_000_000, 20_000, 20_000, 0.0)
@@ -124,6 +139,9 @@ def test_cli_separate_default_ledgers_and_nested_oos_cutoff() -> None:
 
     with pytest.raises(ValueError, match="cutoffs must be non-empty"):
         evaluate_nested_oos_cutoff(samples, 50, cutoffs=())
+
+    # Transition week 2024-12-30..2025-01-03 (Fri->Tue regime shift) must not drop expiry day
+    assert is_sensex_weekly_expiry_day(date(2025, 1, 3)) is True
 
     # Guard unused import note: ensure aware IST date helper matches
     assert datetime(2026, 3, 25, 9, 15, tzinfo=_IST).date() == date(2026, 3, 25)

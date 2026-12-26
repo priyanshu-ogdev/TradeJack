@@ -4,7 +4,7 @@ import csv
 import logging
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -122,8 +122,9 @@ _SENSEX_FRI_START = date(2023, 5, 15)
 _SENSEX_TUE_START = date(2025, 1, 1)
 _SENSEX_THU_START = date(2025, 9, 1)
 
-# Official BSE India full-day weekday trading holidays (2026 & 2027).
-# Diwali Laxmi Pujan 2027-10-29 (Fri) hosts Muhurat trading and does not shift Thu 2027-10-28.
+# Official BSE India full-day weekday trading holidays (2026 & H1 2027).
+# H2 2027 has no scheduled full-day weekday holidays (Fri 2027-10-29 is Muhurat trading).
+# Note: 2023-2025 historical holiday dates are not bundled; pass custom `holidays` if available.
 BSE_TRADING_HOLIDAYS_2026_2027: frozenset[date] = frozenset(
     {
         # 2026
@@ -175,8 +176,11 @@ def is_sensex_weekly_expiry_day(
     if trade_d.weekday() >= 5 or trade_d in holidays:
         return False
     monday = trade_d - timedelta(days=trade_d.weekday())
-    # Check both this week's and next week's scheduled expiry in case of regime shifts.
-    exp_wd = _sensex_expiry_weekday(trade_d)
+    # Evaluate using the week-start regime so transition weeks (e.g. 2024-12-30..2025-01-03)
+    # do not drop every day of the week across Fri->Tue or Tue->Thu weekday shifts.
+    exp_wd = _sensex_expiry_weekday(monday)
+    if exp_wd is None:
+        exp_wd = _sensex_expiry_weekday(trade_d)
     if exp_wd is None:
         return False
     scheduled = monday + timedelta(days=exp_wd)
@@ -190,14 +194,35 @@ def compute_strangle_breakeven_metrics(
     ce_price_paise: int,
     pe_price_paise: int,
     expected_excursion_bps: float,
+    *,
+    ce_strike_paise: int = 0,
+    pe_strike_paise: int = 0,
+    round_trip_charges_paise: int = 0,
+    qty_per_leg: int = 0,
 ) -> tuple[float, float]:
-    """Return (combined_premium_bps, breakeven_to_expected_ratio) for live ML-03 tracking."""
+    """Return (required_move_bps, breakeven_to_expected_ratio) for live ML-03 tracking.
+
+    When OTM strikes are supplied, computes the true strangle breakeven move from spot
+    (including optional round-trip charges per share); otherwise falls back to ATM
+    straddle premium bps.
+    """
     if spot_paise <= 0 or ce_price_paise < 0 or pe_price_paise < 0:
         return 0.0, 0.0
-    prem_bps = ((ce_price_paise + pe_price_paise) * 10_000.0) / spot_paise
+    chg_per_share = (
+        round_trip_charges_paise / qty_per_leg
+        if (round_trip_charges_paise > 0 and qty_per_leg > 0)
+        else 0.0
+    )
+    total_prem = ce_price_paise + pe_price_paise + chg_per_share
+    if ce_strike_paise > 0 and pe_strike_paise > 0:
+        up_move = max(0.0, (ce_strike_paise - spot_paise) + total_prem)
+        dn_move = max(0.0, (spot_paise - pe_strike_paise) + total_prem)
+        req_bps = (max(up_move, dn_move) * 10_000.0) / spot_paise
+    else:
+        req_bps = (total_prem * 10_000.0) / spot_paise
     if not math.isfinite(expected_excursion_bps) or expected_excursion_bps <= 0.0:
-        return prem_bps, 0.0
-    return prem_bps, prem_bps / expected_excursion_bps
+        return req_bps, 0.0
+    return req_bps, req_bps / expected_excursion_bps
 
 
 def _clamped_exp(lin: float) -> float:
@@ -713,6 +738,35 @@ def collect_walk_forward_predictions(
     return s_oos, y_oos, p_oos, p_base_oos, p_or5_oos
 
 
+def _pick_best_fhalf_cutoff(
+    prior_y: Sequence[int],
+    prior_p: Sequence[float],
+    cutoffs: Sequence[float],
+) -> float:
+    best_cut = cutoffs[0]
+    best_key: tuple[float, float] | None = None
+    for cand in cutoffs:
+        cm = compute_threshold_metrics(prior_y, prior_p, cand)
+        key = (cm.f_half, cand)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_cut = cand
+    return best_cut
+
+
+def _validate_nested_cutoff_args(
+    cutoffs: Sequence[float],
+    default_cutoff: float,
+    min_prior_oos: int,
+) -> None:
+    if not cutoffs or any((not math.isfinite(c) or not (0.0 < c < 1.0)) for c in cutoffs):
+        raise ValueError("cutoffs must be non-empty finite values in (0, 1)")
+    if not math.isfinite(default_cutoff) or not (0.0 < default_cutoff < 1.0):
+        raise ValueError(f"default_cutoff must be finite in (0, 1), got {default_cutoff}")
+    if min_prior_oos < 1:
+        raise ValueError(f"min_prior_oos must be >= 1, got {min_prior_oos}")
+
+
 def evaluate_nested_oos_cutoff(
     samples: Sequence[DaySample],
     threshold_bps: int,
@@ -726,8 +780,7 @@ def evaluate_nested_oos_cutoff(
     l2_reg: float = 10.0,
 ) -> tuple[float, ThresholdMetrics]:
     """Select probability cutoff strictly from prior OOS folds (zero test-fold peeking)."""
-    if not cutoffs or any((not math.isfinite(c) or not (0.0 < c < 1.0)) for c in cutoffs):
-        raise ValueError("cutoffs must be non-empty finite values in (0, 1)")
+    _validate_nested_cutoff_args(cutoffs, default_cutoff, min_prior_oos)
     s_oos, y_oos, p_oos, _, _ = collect_walk_forward_predictions(
         samples,
         threshold_bps,
@@ -736,56 +789,23 @@ def evaluate_nested_oos_cutoff(
         purge_days=purge_days,
         l2_reg=l2_reg,
     )
-    tp = fp = tn = fn = 0
     prior_y: list[int] = []
     prior_p: list[float] = []
+    preds: list[int] = []
     chosen_cut = default_cutoff
     idx = 0
     n = len(s_oos)
     while idx < n:
         end = min(idx + test_step_days, n)
-        if len(prior_y) >= min_prior_oos:
-            best_key: tuple[float, float] | None = None
-            for cand in cutoffs:
-                cm = compute_threshold_metrics(prior_y, prior_p, cand)
-                key = (cm.f_half, cand)
-                if best_key is None or key > best_key:
-                    best_key = key
-                    chosen_cut = cand
-        for yt, prob in zip(y_oos[idx:end], p_oos[idx:end], strict=True):
-            pred = prob >= chosen_cut
-            if pred and yt == 1:
-                tp += 1
-            elif pred and yt == 0:
-                fp += 1
-            elif not pred and yt == 0:
-                tn += 1
-            else:
-                fn += 1
+        if prior_y and len(prior_y) >= min_prior_oos:
+            chosen_cut = _pick_best_fhalf_cutoff(prior_y, prior_p, cutoffs)
+        preds.extend(1 if prob >= chosen_cut else 0 for prob in p_oos[idx:end])
         prior_y.extend(y_oos[idx:end])
         prior_p.extend(p_oos[idx:end])
         idx = end
-    total = tp + fp + tn + fn
-    prec = tp / (tp + fp) if (tp + fp) else 0.0
-    rec = tp / (tp + fn) if (tp + fn) else 0.0
-    spec = tn / (tn + fp) if (tn + fp) else 0.0
-    fpr = fp / (fp + tn) if (fp + tn) else 0.0
-    f1 = (2.0 * prec * rec) / (prec + rec) if (prec + rec) else 0.0
-    f_half = (1.25 * prec * rec) / (0.25 * prec + rec) if (prec + rec) else 0.0
-    return chosen_cut, ThresholdMetrics(
+    return chosen_cut, replace(
+        compute_threshold_metrics(y_oos, [float(v) for v in preds], 0.5),
         cutoff=chosen_cut,
-        tp=tp,
-        fp=fp,
-        tn=tn,
-        fn=fn,
-        accuracy=(tp + tn) / total if total else 0.0,
-        precision=prec,
-        recall=rec,
-        specificity=spec,
-        fpr=fpr,
-        f1=f1,
-        f_half=f_half,
-        trade_rate=(tp + fp) / total if total else 0.0,
     )
 
 

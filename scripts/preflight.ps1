@@ -6,7 +6,8 @@
 param(
     [string]$EnvFile = ".env",
     [string]$ScripMaster = "data/scrip_master_bfo.json",
-    [int]$MaxScripAgeHours = 24
+    [int]$MaxScripAgeHours = 24,
+    [switch]$Strict
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,6 +15,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 try {
     Write-Host "=== TradeJack Preflight Check ===" -ForegroundColor Cyan
+    $strictFail = $false
 
     $killPath = Join-Path $RepoRoot "KILL_SWITCH"
     if (-not $PSBoundParameters.ContainsKey("ScripMaster") -and $env:ALGOTRADER_SCRIP_MASTER) {
@@ -38,16 +40,19 @@ try {
         $ageHours = ((Get-Date) - (Get-Item -LiteralPath $scripPath).LastWriteTime).TotalHours
         if ($ageHours -gt $MaxScripAgeHours) {
             Write-Warning ("ScripMaster is {0:N1}h old. Refresh with --refresh-scrip-master." -f $ageHours)
+            if ($Strict) { $strictFail = $true }
         } else {
             Write-Host ("[OK] ScripMaster age: {0:N1}h" -f $ageHours) -ForegroundColor Green
         }
     } else {
         Write-Warning "ScripMaster not found at $scripPath."
+        if ($Strict) { $strictFail = $true }
     }
 
     $tz = (Get-TimeZone).Id
     if ($tz -ne "India Standard Time") {
         Write-Warning "System timezone is '$tz' (expected 'India Standard Time' for IST scheduling)."
+        if ($Strict) { $strictFail = $true }
     } else {
         Write-Host "[OK] Timezone: $tz" -ForegroundColor Green
     }
@@ -55,6 +60,7 @@ try {
     $battery = Get-CimInstance -ClassName Win32_Battery -OperationTimeoutSec 5 -ErrorAction SilentlyContinue
     if ($null -ne $battery -and (@($battery | Where-Object { $_.BatteryStatus -in 1, 4, 5 }).Count -gt 0)) {
         Write-Warning "Laptop is on BATTERY! Plug in AC power before 09:00-15:30 IST live session."
+        if ($Strict) { $strictFail = $true }
     } else {
         Write-Host "[OK] Power status ready (AC / desktop)." -ForegroundColor Green
     }
@@ -65,7 +71,13 @@ try {
     } else {
         python -m algotrader.cli status --env-file $envPath
     }
-    exit $LASTEXITCODE
+    $cliCode = $LASTEXITCODE
+    if ($cliCode -ne 0) { exit $cliCode }
+    if ($strictFail) {
+        Write-Error "Strict preflight failed (see warnings above)."
+        exit 3
+    }
+    exit 0
 } finally {
     Pop-Location
 }

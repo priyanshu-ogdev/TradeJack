@@ -130,6 +130,7 @@ class SessionHealthStats:
     alerts: list[str] = field(default_factory=list)
 
     def record_alert(self, msg: str) -> None:
+        logger.warning("ALERT %s", msg)
         if len(self.alerts) < 100:
             self.alerts.append(msg)
 

@@ -33,9 +33,13 @@ Activate the matching skill under `.agents/skills/`:
    - Safe options: (a) manage an urgent stop/exit immediately via the **Angel One mobile app** or `KILL_SWITCH`; (b) confirm flat (`tradejack status` + mobile app) -> edit code -> run verification gate -> restart cleanly; (c) only restart over an open leg for a critical bug where `reconcile_full_broker_snapshot()` adopts existing exchange-side SL orders.
 3. **Mandatory gate after any Python edit (before live orders):**
    ```powershell
-   ruff format --check src tests scripts; ruff check src tests scripts; ruff check --select C901,PLR0912,PLR0915,PLC0415 src scripts; ty check src; python -m pytest -v
+   ruff format --check src tests scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+   ruff check src tests scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+   ruff check --select C901,PLR0912,PLR0915,PLC0415 src scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+   ty check src scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+   python -m pytest -v
    ```
-   *(PowerShell 5.1 only — use `;` and `$LASTEXITCODE`, never `&&`/`||`.)*
+   *(PowerShell 5.1 only — check `$LASTEXITCODE` after each step, never `&&`/`||`.)*
 
 ## 4. Non-Negotiable Safety & Repo Rules
 

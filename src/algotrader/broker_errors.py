@@ -23,8 +23,10 @@ _HTTP_TRANSIENT_PATTERN = re.compile(
 )
 _AMBIGUOUS_WRITE_CODES = frozenset({"AB1000", "AB2001"})
 _ERR_AUTH_SCHEME_RE = re.compile(r"(?i)((?:Bearer|Basic)\s+)([^'\",;&\r\n}\s]+)")
+_ERR_BARE_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b")
 _ERR_SECRET_KV_RE = re.compile(
-    r"(?i)(X-PrivateKey|x-api-key|x-feed-token|x-client-code|api_?key|client_?code|"
+    r"(?i)(X-PrivateKey|x-api-key|x-feed-token|x-client-code|X-ClientPublicIP|"
+    r"X-ClientLocalIP|X-MACAddress|api_?key|client_?code|"
     r"totp_?secret|Authorization|password|passphrase|signature|secret|"
     r"access_?token|auth_?token|id_?token|session_?token|jwtToken|refresh_?Token|"
     r"feedToken|set-cookie|cookie|totp|pin|token)"
@@ -34,8 +36,10 @@ _ERR_SECRET_KV_RE = re.compile(
 
 
 def redact_secret_text(text: str) -> str:
-    """Scrub SmartAPI secrets, headers, tokens, and escaped JSON values from text."""
-    return _ERR_SECRET_KV_RE.sub(r"\1\2[REDACTED]", _ERR_AUTH_SCHEME_RE.sub(r"\1[REDACTED]", text))
+    """Scrub SmartAPI secrets, headers, bare JWTs, client IPs/MACs, and escaped JSON values."""
+    scrubbed = _ERR_AUTH_SCHEME_RE.sub(r"\1[REDACTED]", text)
+    scrubbed = _ERR_SECRET_KV_RE.sub(r"\1\2[REDACTED]", scrubbed)
+    return _ERR_BARE_JWT_RE.sub("[REDACTED_JWT]", scrubbed)
 
 
 def _redact_err_text(text: str) -> str:

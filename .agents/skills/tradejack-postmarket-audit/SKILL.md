@@ -40,7 +40,7 @@ description: >-
    ```powershell
    python scripts/summarize_iv_gate_log.py --log-file logs/tradejack.log
    ```
-   *(Populated whenever sessions ran with `--move-gate-csv`.)* Compare `be_ratio` against realized Sensex intraday excursion before ever enabling a hard IV threshold gate.
+   *(Populated whenever sessions ran with `--move-gate-csv`. Note: logged at entry attempt time with limit-buffered prices, so compare against actual fills on `dynamic_buy_stop` or rejected attempts.)* Compare `be_ratio` (now true OTM strangle breakeven bps including charges!) against realized Sensex intraday excursion before ever enabling a hard IV threshold gate.
 
 5. **Weekly refresh & research (outside market hours):**
    ```powershell

@@ -282,7 +282,11 @@ def build_parser() -> argparse.ArgumentParser:
     tx = sub.add_parser("tax-report", help="Summarize FY P&L, charges & ICAI F&O turnover")
     tx.add_argument("--ledger", default="data/tradejack_ledger.jsonl", help="Path to JSONL ledger")
     tx.add_argument("--fy", default=None, help="Indian FY tag (e.g. FY2026-27)")
-    tx.add_argument("--mode", choices=("LIVE", "PAPER", "BACKTEST"), default=None)
+    tx.add_argument(
+        "--mode",
+        choices=("LIVE", "PAPER", "BACKTEST", "ALL"),
+        default=None,
+    )
     tx.add_argument("--export-csv", default=None, help="Optional CA-ready CSV output path")
 
     bt = sub.add_parser("backtest", help="Run historical CSV backtest")
@@ -311,7 +315,12 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--capital-inr", type=float, required=True, help="Total capital in INR")
     pa.add_argument("--ce-price", type=float, required=True, help="CE max/entry price in INR")
     pa.add_argument("--pe-price", type=float, required=True, help="PE max/entry price in INR")
-    pa.add_argument("--lot-size", type=int, default=20, help="20 (Dec 2026) or 25 (Jan 2027+)")
+    pa.add_argument(
+        "--lot-size",
+        type=int,
+        default=None,
+        help="Default: auto by --trade-date (20 Dec 2026 / 25 Jan 2027+)",
+    )
     pa.add_argument("--freeze-qty", type=int, default=1000, help="BFO freeze qty per order")
     pa.add_argument("--target-lots", type=int, default=None, help="Optional max desired lots/leg")
     pa.add_argument(
@@ -371,7 +380,7 @@ def _add_strategy_args(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument("--sl-limit-buffer-bps", type=int, default=500)
     cmd.add_argument("--tp-multiplier", type=float, default=None)
     cmd.add_argument("--trail-activate-pct", type=float, default=None)
-    cmd.add_argument("--trail-distance-pct", type=float, default=0.25)
+    cmd.add_argument("--trail-distance-pct", type=float, default=None)
     cmd.add_argument("--expiry-squareoff", default="12:00:00")
     cmd.add_argument("--squareoff", default="15:10:00")
     cmd.add_argument("--stagnation-sec", type=int, default=None)
@@ -573,6 +582,14 @@ def _validate_session_numeric_args(args: argparse.Namespace) -> None:
         raise ValueError("--capital-inr must be >= 0")
     if args.use_rms_cash and args.capital_inr > 0:
         raise ValueError("--use-rms-cash and --capital-inr are mutually exclusive")
+    if args.duration_sec < 0:
+        raise ValueError("--duration-sec must be >= 0")
+    if args.trail_distance_pct is not None and args.trail_activate_pct is None:
+        raise ValueError("--trail-distance-pct requires --trail-activate-pct")
+    if args.ledger is not None and not args.ledger.strip():
+        raise ValueError("--ledger cannot be empty or whitespace")
+    if args.state_path is not None and not args.state_path.strip():
+        raise ValueError("--state-path cannot be empty or whitespace")
 
 
 def _build_session_configs(
@@ -622,7 +639,7 @@ def _build_session_configs(
         sl_limit_buffer_bps=args.sl_limit_buffer_bps,
         tp_multiplier=args.tp_multiplier,
         trail_activate_pct=args.trail_activate_pct,
-        trail_distance_pct=args.trail_distance_pct,
+        trail_distance_pct=(0.25 if args.trail_distance_pct is None else args.trail_distance_pct),
         expiry_day_squareoff_ist=args.expiry_squareoff,
         squareoff_ist=args.squareoff,
         stagnation_check_sec=args.stagnation_sec,
@@ -837,15 +854,14 @@ def _run_session(args: argparse.Namespace, *, mode: str) -> int:
     _configure_session_logging(args.log_file)
     b_cfg, _ = load_broker_config_from_env(args.env_file)
     static_v4, static_v6 = load_static_ips_from_env(args.env_file)
-    scrip_path = Path(b_cfg.scrip_master_cache_path)
-    _download_scrip_with_fallback(scrip_path, force_refresh=args.refresh_scrip_master)
-    master = SensexScripMaster.from_json_file(scrip_path)
-
     today = now_ist_datetime().date()
     costs = CostConfig.for_trade_date(today)
     s_cfg, risk_cfg, sizing_cfg, mg_cfg = _build_session_configs(
         args, is_live=is_live, static_v4=static_v4, static_v6=static_v6
     )
+    scrip_path = Path(b_cfg.scrip_master_cache_path)
+    _download_scrip_with_fallback(scrip_path, force_refresh=args.refresh_scrip_master)
+    master = SensexScripMaster.from_json_file(scrip_path)
     exp = master.select_expiry(today, min_dte=s_cfg.min_dte, max_dte=s_cfg.max_dte)
     auto_exit_sec = parse_ist_time_sec(args.auto_exit_ist)
     default_state = "data/live_state.json" if is_live else "data/paper_state.json"
@@ -985,25 +1001,28 @@ def _run_status(args: argparse.Namespace) -> int:
 
 
 def _run_plan_allocation(args: argparse.Namespace) -> int:
+    trade_d = date.fromisoformat(args.trade_date) if args.trade_date else now_ist_datetime().date()
+    lot_size = (
+        args.lot_size if args.lot_size is not None else (25 if trade_d >= date(2027, 1, 1) else 20)
+    )
     ce = OptionContract(
         symbol="SENSEX_CE",
         token="CE",  # noqa: S106
-        expiry="2026-12-31",
+        expiry=trade_d.isoformat(),
         strike_paise=8000000,
         option_type=OptionType.CE,
-        lot_size=args.lot_size,
+        lot_size=lot_size,
         freeze_qty=args.freeze_qty,
     )
     pe = OptionContract(
         symbol="SENSEX_PE",
         token="PE",  # noqa: S106
-        expiry="2026-12-31",
+        expiry=trade_d.isoformat(),
         strike_paise=7900000,
         option_type=OptionType.PE,
-        lot_size=args.lot_size,
+        lot_size=lot_size,
         freeze_qty=args.freeze_qty,
     )
-    trade_d = date.fromisoformat(args.trade_date) if args.trade_date else now_ist_datetime().date()
     res = allocate_strangle_lots(
         round(args.capital_inr * 100),
         ce,
@@ -1077,7 +1096,12 @@ def _run_move_gate(args: argparse.Namespace) -> int:
             f"acc={m.accuracy:.1%} prec={m.precision:.1%} rec={m.recall:.1%} "
             f"fpr={m.fpr:.1%} f1={m.f1:.3f} f0.5={m.f_half:.3f}"
         )
-    nested_cut, nm = evaluate_nested_oos_cutoff(samples, args.audit_threshold_bps, cutoffs=cut_list)
+    nested_cut, nm = evaluate_nested_oos_cutoff(
+        samples,
+        args.audit_threshold_bps,
+        cutoffs=cut_list,
+        default_cutoff=args.audit_cutoff,
+    )
     print(
         f"nested_oos_cutoff last_cut={nested_cut:.2f} trade={nm.trade_rate:.1%} "
         f"TP={nm.tp} FP={nm.fp} TN={nm.tn} FN={nm.fn} acc={nm.accuracy:.1%} "
@@ -1120,17 +1144,20 @@ def _run_tax_report(args: argparse.Namespace) -> int:
         else indian_financial_year(now_ist_datetime().date().isoformat())
     )
     ledger = TradeLedger(args.ledger)
+    eff_mode: LedgerMode | None = None if args.mode in (None, "ALL") else args.mode
     corrupt = ledger.count_corrupt_lines()
+    mixed_modes: list[str] = []
     if args.mode is None:
-        modes = sorted({e.mode for e in ledger.load_entries(fy=fy)})
-        if len(modes) > 1:
+        mixed_modes = sorted({e.mode for e in ledger.load_entries(fy=fy)})
+        if len(mixed_modes) > 1:
             print(
-                f"warning=MIXED_LEDGER_MODES modes={','.join(modes)} fy={fy}",
+                f"warning=MIXED_LEDGER_MODES modes={','.join(mixed_modes)} fy={fy}",
                 file=sys.stderr,
             )
-    summary = ledger.summarize_fy(fy, mode=args.mode)
-    if args.export_csv and corrupt == 0:
-        ledger.export_csv(args.export_csv, fy=fy, mode=args.mode)
+    summary = ledger.summarize_fy(fy, mode=eff_mode)
+    refused_mixed_export = bool(args.export_csv and len(mixed_modes) > 1 and args.mode is None)
+    if args.export_csv and corrupt == 0 and not refused_mixed_export:
+        ledger.export_csv(args.export_csv, fy=fy, mode=eff_mode)
     print(
         f"fy={summary.financial_year} legs={summary.total_legs} "
         f"gross_inr={summary.gross_pnl_paise / 100:.2f} "
@@ -1139,6 +1166,12 @@ def _run_tax_report(args: argparse.Namespace) -> int:
         f"turnover_abs_inr={summary.abs_pnl_turnover_paise / 100:.2f} "
         f"sell_prem_inr={summary.option_sell_premium_paise / 100:.2f}"
     )
+    if refused_mixed_export:
+        print(
+            "error=MIXED_LEDGER_MODES_EXPORT_REFUSED pass --mode LIVE, PAPER, or ALL",
+            file=sys.stderr,
+        )
+        return 2
     if corrupt > 0:
         print(f"error=CORRUPT_LEDGER_LINES count={corrupt}", file=sys.stderr)
         return 2
@@ -1158,7 +1191,7 @@ def _run_backtest_cmd(args: argparse.Namespace) -> int:
         sl_limit_buffer_bps=args.sl_limit_buffer_bps,
         tp_multiplier=args.tp_multiplier,
         trail_activate_pct=args.trail_activate_pct,
-        trail_distance_pct=args.trail_distance_pct,
+        trail_distance_pct=(0.25 if args.trail_distance_pct is None else args.trail_distance_pct),
         expiry_day_squareoff_ist=args.expiry_squareoff,
         squareoff_ist=args.squareoff,
         stagnation_check_sec=args.stagnation_sec,

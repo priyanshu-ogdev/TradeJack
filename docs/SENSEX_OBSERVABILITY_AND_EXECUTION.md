@@ -149,7 +149,7 @@ Implemented in `src/algotrader/sizing.py` (CLI preview: `tradejack plan-allocati
 - Cancels cleanly on `entry_end_sec` expiry or breach below `min_entry_price_paise` (default `₹5`).
 
 ### B. 50% CE / 50% PE Lot Allocation (`allocate_strangle_lots`)
-- Reserves `safety_buffer_bps` (default `200` bps = `2%`), splits usable capital strictly `usable // 2` per leg, and checks **exact integer-paise BUY cost including per-slice brokerage (`₹20 × num_slices`) + exchange txn + SEBI + stamp duty + 18% GST**.
+- Reserves `safety_buffer_bps` (default `200` bps = `2%`), optimizes equal lots against combined `usable_paise` by default (`require_equal_lots=True`; strict `usable // 2` per leg applies only with `--allow-unequal-lots`), and checks **exact integer-paise BUY cost including per-slice brokerage (`₹20 × num_slices`) + exchange txn + SEBI + stamp duty + 18% GST**.
 - Always uses dynamic `contract.lot_size` (`20` through `31DEC2026`, **`25` from `07JAN2027` onward**).
 - If available capital cannot buy at least `1` lot on **both** legs, returns `can_enter=False` (`INSUFFICIENT_CAPITAL_FOR_BOTH_LEGS`) — never enters a 1-leg orphan.
 - Use `tradejack plan-allocation --capital-inr 10000 --ce-price 50 --pe-price 70 --lot-size 20` to preview exact quantities, slices, charges, and remaining cash.

@@ -1536,9 +1536,9 @@ class SmartAPIBroker:
         self._ensure_static_ip(force=True)
         self._login_session_locked()
 
-    def _reject_proxy_or_custom_ca_env(self) -> None:
-        if not self._risk.require_static_ip_for_live:
-            return
+    @staticmethod
+    def reject_proxy_or_custom_ca_env() -> None:
+        """Fail closed on proxy env vars and warn on custom CA env vars before SmartAPI login."""
         active_proxies = [
             k for k, v in os.environ.items() if k.lower() in _PROXY_ENV_KEYS_LOWER and v
         ]
@@ -1556,6 +1556,11 @@ class SmartAPIBroker:
                 "Custom CA env vars detected (%s); forcing trust_env=False / default TLS verify",
                 ",".join(sorted(active_ca)),
             )
+
+    def _reject_proxy_or_custom_ca_env(self) -> None:
+        if not self._risk.require_static_ip_for_live:
+            return
+        self.reject_proxy_or_custom_ca_env()
 
     @staticmethod
     def _disable_client_env_proxies(client: object) -> None:

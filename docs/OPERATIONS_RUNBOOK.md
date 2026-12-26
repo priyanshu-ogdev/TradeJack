@@ -53,6 +53,10 @@ Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** (half a
 - **Backtest & Sweep:** As real Sensex option CSV data accumulates, run `tradejack sweep` to validate offset, SL %, and stagnation exit thresholds out-of-sample.
 - **Software Quality Gate (after any code edit):**
   ```powershell
-  ruff format --check src tests scripts; ruff check src tests scripts; ruff check --select C901,PLR0912,PLR0915,PLC0415 src scripts; ty check src; python -m pytest -v
+  ruff format --check src tests scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  ruff check src tests scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  ruff check --select C901,PLR0912,PLR0915,PLC0415 src scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  ty check src scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  python -m pytest -v
   ```
 - **Automation (Optional):** Use `.\scripts\setup-laptop-scheduler.ps1` (defaults to `-DryRun`) to preview Windows Task Scheduler jobs for automated 09:00 IST preflight and 15:35 IST tax-ledger snapshot.

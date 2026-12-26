@@ -37,7 +37,7 @@ Internal run instructions for supervising **TradeJack** (`BFO` `SENSEX` `OPTIDX`
 
 Do **not** run `--mode live` until **all** items below pass during live BSE market hours (`09:15–15:30 IST`):
 
-- [ ] `.\scripts\preflight.ps1` exits `0` (AC power, battery not discharging, `.env` keys present, static IP matches, TOTP login works, `rmsLimit` readable, ScripMaster `< 24h` old, no `KILL_SWITCH`).
+- [ ] `.\scripts\preflight.ps1 -Strict` exits `0` (AC power, battery not discharging, IST timezone, `.env` keys present, static IP matches, TOTP login works, `rmsLimit` readable, ScripMaster `< 24h` old, no `KILL_SWITCH`). Without `-Strict`, stale ScripMaster/battery/TZ warn only.
 - [ ] At least 1 clean full-day **`paper-live`** session completes (`09:00–15:30 IST`) with:
   - Live `SmartWebSocketV2` Mode 3 depth orientation verified (`best_5_buy_data[0]["price"] < best_5_sell_data[0]["price"]`).
   - Zero unhandled exceptions, zero `HALTED` states, zero unrecovered `AMBIGUOUS_*` alerts.

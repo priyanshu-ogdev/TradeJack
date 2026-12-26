@@ -17,7 +17,8 @@
 | `src/algotrader/sizing.py` | O(1)/O(log N) 50/50 capital-to-lot allocator (`require_equal_lots=True` default) & BFO `freeze_qty` order slicing |
 | `src/algotrader/dynamic_entry.py` | Downward-ratcheting `BUY STOPLOSS_LIMIT` dip-trailing engine (persisted watch state, cooldown, zero-price guards) |
 | `src/algotrader/dynamic_pair.py` | Paired CE/PE `DynamicPairCoordinator` wired into `runner.py` (`--entry-mode dynamic_buy_stop`, persisted in `*_pair.json`) |
-| `src/algotrader/move_gate.py` | Causal 09:20 OR5 volatility gate, verified BSE 2026–2027 holiday-shifted expiry calendar, Duan-smeared Ridge excursion model, nested OOS cutoff selector, and live `compute_strangle_breakeven_metrics()` |
+| `src/algotrader/decision_math.py` | Pure-stdlib Black-76 pricing/IV/Greeks (analytical calendar theta), post-charge breakevens, pre-trade Decision Card, mid-trade payoff snapshot, and dynamic buy-stop dip preview |
+| `src/algotrader/move_gate.py` | Causal 09:20 OR5 volatility gate, verified BSE 2026–H1 2027 holiday-shifted expiry calendar, Duan-smeared Ridge excursion model, nested OOS cutoff selector, and live `compute_strangle_breakeven_metrics()` |
 | `src/algotrader/runtime.py` | IST clock, sleep inhibitor, signal handlers, `build_order_tag`, `PendingIntentQueue`, `SessionHealthStats` |
 | `src/algotrader/reconcile.py` | Triple-source broker reconciliation (`orderBook` + `tradeBook` + `position`) |
 | `src/algotrader/state_store.py` | Atomic `fsync` + `os.replace` JSON state persistence & order-book reconciliation |

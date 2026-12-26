@@ -34,15 +34,19 @@ description: >-
    python scripts/calc_midtrade_payoff.py --ce-entry <CE_E> --pe-entry <PE_E> --ce-mark <CE_BID> --pe-mark <PE_BID> --qty <QTY> --lot-size <20_OR_25> --sl-pct 0.50 --sl-limit-buffer-bps 500 --tp-multiplier <TP> --trail-activate-pct <TR>
    ```
    Review:
-   - `net_liq_pnl_inr` (net after estimated round-trip charges, including sell STT `1500` ppm + BSE txn `325`/`355` ppm + GST)
-   - `ce_sl`/`pe_sl` trigger/limit and `gap_inr` exposure
-   - `in_stagnation_band` (`±1500` bps) vs remaining time to `12:00`/`15:10 IST`
+   - `net_liq_pnl_inr` (net after estimated round-trip charges: ₹20/order brokerage, sell STT `1500` ppm, BSE txn `325`/`355` ppm, SEBI `1` ppm, buy stamp duty `30` ppm, 18% GST)
+   - `ce_sl`/`pe_sl` trigger/limit and `trig_to_lim_inr` exposure *(note: gapping past limit carries unbounded loss down to `₹0`)*
+   - `in_stagnation_band` (`±1500` bps — live engine evaluates stagnation on **LTP**, not bid) vs remaining time to `12:00`/`15:10 IST`
    - `move_to_cost` level for surviving winner leg.
 
 3. **Safe mid-day code or parameter changes:**
    - **While flat / before entry:** Edit code or flags -> run full gate:
      ```powershell
-     ruff format --check src tests scripts; ruff check src tests scripts; ruff check --select C901,PLR0912,PLR0915,PLC0415 src scripts; ty check src; python -m pytest -v
+     ruff format --check src tests scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+     ruff check src tests scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+     ruff check --select C901,PLR0912,PLR0915,PLC0415 src scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+     ty check src scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+     python -m pytest -v
      ```
      -> re-confirm Decision Card -> restart cleanly.
    - **While position is OPEN:** Manage urgent risk immediately in the **Angel One mobile app** or via `KILL_SWITCH` (see `tradejack-incident-triage`), confirm flat via `tradejack status` + mobile app, then edit -> verify -> restart.

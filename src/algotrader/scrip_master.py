@@ -325,16 +325,16 @@ class SensexScripMaster:
         bid_ask_by_token: Mapping[str, tuple[int, int]] | None,
         max_spread_bps: int,
     ) -> bool:
-        if bid_ask_by_token is None or max_spread_bps <= 0:
+        if bid_ask_by_token is None or max_spread_bps <= 0 or not bid_ask_by_token:
             return True
         ba = bid_ask_by_token.get(token)
         if ba is None:
-            return True
+            return False
         bid, ask = ba
-        if bid <= 0 or ask <= 0:
-            return True
+        if bid <= 0 or ask <= 0 or ask < bid:
+            return False
         mid = (bid + ask) // 2
-        return ask >= bid and mid > 0 and ((ask - bid) * 10_000) // mid <= max_spread_bps
+        return mid > 0 and ((ask - bid) * 10_000) // mid <= max_spread_bps
 
     @staticmethod
     def _otm_candidates(
