@@ -112,13 +112,13 @@ def _correlate_missing_order_ids(
     if leg is None or leg.status is LegStatus.CLOSED:
         return leg
     slot_checks = (
-        ("entry_order_id", "entry_tag", "BUY", False, LegStatus.ENTRY_PENDING),
-        ("sl_order_id", "sl_tag", "SELL", True, LegStatus.OPEN),
-        ("exit_order_id", "exit_tag", "SELL", False, LegStatus.EXIT_PENDING),
+        ("entry_order_id", "entry_tag", "BUY", False, (LegStatus.ENTRY_PENDING,)),
+        ("sl_order_id", "sl_tag", "SELL", True, (LegStatus.OPEN, LegStatus.EXIT_PENDING)),
+        ("exit_order_id", "exit_tag", "SELL", False, (LegStatus.EXIT_PENDING,)),
     )
     updated = leg
-    for slot_attr, tag_attr, side_str, is_sl, req_status in slot_checks:
-        if getattr(updated, slot_attr) is not None or updated.status is not req_status:
+    for slot_attr, tag_attr, side_str, is_sl, req_statuses in slot_checks:
+        if getattr(updated, slot_attr) is not None or updated.status not in req_statuses:
             continue
         want_tag = str(getattr(updated, tag_attr) or "").strip().upper()
         for row in reversed(orders):
@@ -202,6 +202,70 @@ def _has_sell_trade_for_leg(
     return sell_vwap_by_tok.get(leg.contract.token)
 
 
+def _handle_flat_position_leg(
+    leg: LegPosition,
+    leg_side: OptionType,
+    orders: Sequence[Mapping[str, object]],
+    trade_vwaps: dict[str, tuple[int, int]],
+    sell_vwap_by_tok: dict[str, int],
+    cost_config: CostConfig,
+) -> tuple[LegPosition, list[OrderIntent], int, int, str]:
+    corroborated_px = _has_sell_trade_for_leg(leg, orders, trade_vwaps, sell_vwap_by_tok)
+    if corroborated_px is None:
+        # Explicit netqty==0 with no matching sell fill: halt instead of fabricating 0 P&L!
+        return leg, [], 0, 0, "EXTERNAL_CLOSE_PRICE_UNKNOWN"
+    intents: list[OrderIntent] = []
+    if leg.sl_order_id is not None:
+        intents.append(
+            OrderIntent(
+                intent_type=IntentType.CANCEL_ORDER,
+                leg_side=leg_side,
+                contract=leg.contract,
+                transaction_type=Side.SELL,
+                variety=OrderVariety.STOPLOSS,
+                order_type=OrderType.STOPLOSS_LIMIT,
+                qty=leg.qty,
+                order_id=leg.sl_order_id,
+                reason=ExitReason.MANUAL,
+            )
+        )
+    if leg.exit_order_id is not None and leg.exit_order_is_limit:
+        intents.append(
+            OrderIntent(
+                intent_type=IntentType.CANCEL_ORDER,
+                leg_side=leg_side,
+                contract=leg.contract,
+                transaction_type=Side.SELL,
+                variety=OrderVariety.NORMAL,
+                order_type=OrderType.LIMIT,
+                qty=leg.qty,
+                order_id=leg.exit_order_id,
+                reason=ExitReason.MANUAL,
+            )
+        )
+    pnl_delta = (
+        (corroborated_px - leg.entry_price_paise) * leg.qty if leg.entry_price_paise > 0 else 0
+    )
+    chg_delta = compute_order_charges_paise(Side.SELL, leg.qty * corroborated_px, cost_config)
+    cum_qty = leg.closed_exit_qty + leg.qty
+    cum_val = leg.closed_exit_value_paise + leg.qty * corroborated_px
+    closed = replace(
+        leg,
+        qty=cum_qty,
+        status=LegStatus.CLOSED,
+        exit_price_paise=cum_val // cum_qty if cum_qty > 0 else corroborated_px,
+        exit_reason=ExitReason.MANUAL,
+        sl_order_id=None,
+        exit_order_id=leg.exit_order_id,
+        closed_exit_qty=cum_qty,
+        closed_exit_value_paise=cum_val,
+        exit_order_is_limit=False,
+        pending_cancel_order_id=None,
+        sell_order_count=leg.sell_order_count + 1,
+    )
+    return closed, intents, pnl_delta, chg_delta, ""
+
+
 def _apply_position_crosscheck_for_leg(
     leg: LegPosition | None,
     leg_side: OptionType,
@@ -226,46 +290,9 @@ def _apply_position_crosscheck_for_leg(
     if actual_net == leg.qty:
         return leg, [], 0, 0, ""
     if actual_net == 0:
-        corroborated_px = _has_sell_trade_for_leg(leg, orders, trade_vwaps, sell_vwap_by_tok)
-        if corroborated_px is None:
-            # Explicit netqty==0 with no matching sell fill: halt instead of fabricating 0 P&L!
-            return leg, [], 0, 0, "EXTERNAL_CLOSE_PRICE_UNKNOWN"
-        intents: list[OrderIntent] = []
-        if leg.sl_order_id is not None:
-            intents.append(
-                OrderIntent(
-                    intent_type=IntentType.CANCEL_ORDER,
-                    leg_side=leg_side,
-                    contract=leg.contract,
-                    transaction_type=Side.SELL,
-                    variety=OrderVariety.STOPLOSS,
-                    order_type=OrderType.STOPLOSS_LIMIT,
-                    qty=leg.qty,
-                    order_id=leg.sl_order_id,
-                    reason=ExitReason.MANUAL,
-                )
-            )
-        pnl_delta = (
-            (corroborated_px - leg.entry_price_paise) * leg.qty if leg.entry_price_paise > 0 else 0
+        return _handle_flat_position_leg(
+            leg, leg_side, orders, trade_vwaps, sell_vwap_by_tok, cost_config
         )
-        chg_delta = compute_order_charges_paise(Side.SELL, leg.qty * corroborated_px, cost_config)
-        cum_qty = leg.closed_exit_qty + leg.qty
-        cum_val = leg.closed_exit_value_paise + leg.qty * corroborated_px
-        closed = replace(
-            leg,
-            qty=cum_qty,
-            status=LegStatus.CLOSED,
-            exit_price_paise=cum_val // cum_qty if cum_qty > 0 else corroborated_px,
-            exit_reason=ExitReason.MANUAL,
-            sl_order_id=None,
-            exit_order_id=leg.exit_order_id,
-            closed_exit_qty=cum_qty,
-            closed_exit_value_paise=cum_val,
-            exit_order_is_limit=False,
-            pending_cancel_order_id=None,
-            sell_order_count=leg.sell_order_count + 1,
-        )
-        return closed, intents, pnl_delta, chg_delta, ""
     if actual_net > leg.qty:
         return leg, [], 0, 0, "POSITION_SIZE_MISMATCH"
     # Partial external close (0 < actual_net < leg.qty): halt for operator verification.
@@ -281,6 +308,7 @@ def reconcile_full_broker_snapshot(
     strategy_config: StrategyConfig | None = None,
     cost_config: CostConfig | None = None,
     product_type: str = "INTRADAY",
+    reset_monotonic_timers: bool = True,
 ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
     """Triple-source reconciliation: orderBook + tradeBook + position cross-check."""
     cfg = strategy_config or StrategyConfig()
@@ -308,7 +336,11 @@ def reconcile_full_broker_snapshot(
         pe_leg=_correlate_missing_order_ids(state.pe_leg, enriched_orders),
     )
     reconciled, repair_intents = reconcile_with_broker_snapshot(
-        correlated, enriched_orders, cfg, costs
+        correlated,
+        enriched_orders,
+        cfg,
+        costs,
+        reset_monotonic_timers=reset_monotonic_timers,
     )
     if reconciled.phase is StranglePhase.HALTED:
         return reconciled, ()
@@ -334,11 +366,20 @@ def reconcile_full_broker_snapshot(
         costs,
     )
     if ce_halt or pe_halt:
+        flat_cancels = tuple(
+            it
+            for it in (ce_pos_int + pe_pos_int)
+            if it.intent_type is IntentType.CANCEL_ORDER
+            and (
+                (it.leg_side is OptionType.CE and not ce_halt)
+                or (it.leg_side is OptionType.PE and not pe_halt)
+            )
+        )
         return replace(
             reconciled,
             phase=StranglePhase.HALTED,
             halt_reason=ce_halt or pe_halt,
-        ), ()
+        ), flat_cancels
 
     # Suppress duplicate repair intents on legs already closed by position() sync.
     kept_repairs = tuple(
@@ -377,7 +418,8 @@ def _compute_reconciled_phase(
     if LegStatus.EXIT_PENDING in statuses:
         return StranglePhase.EXITING
     if LegStatus.ENTRY_PENDING in statuses:
-        return StranglePhase.ENTERING
+        has_orphan_exit = (ce_leg.exit_reason is not None) or (pe_leg.exit_reason is not None)
+        return StranglePhase.EXITING if has_orphan_exit else StranglePhase.ENTERING
     if ce_leg.status is LegStatus.CLOSED and pe_leg.status is LegStatus.CLOSED:
         return StranglePhase.CLOSED
     if ce_leg.status is LegStatus.CLOSED and pe_leg.status is LegStatus.OPEN:

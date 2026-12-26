@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import os
 import ssl
@@ -95,6 +96,23 @@ class TokenBucketRateLimiter:
             time.sleep(0.025)
 
 
+_NON_PUBLIC_V4 = tuple(
+    ipaddress.IPv4Network(cidr)
+    for cidr in (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+    )
+)
+_ULA_V6 = ipaddress.IPv6Network("fc00::/7")
+
+
 def verify_static_ip(
     expected_ipv4: str | None,
     actual_ipv4: str,
@@ -120,6 +138,8 @@ def verify_static_ip(
         raise PermissionError(
             f"Static IP mismatch: current egress {actual_addr} != registered {expected_addr}"
         )
+    if any(actual_addr in net for net in _NON_PUBLIC_V4):
+        raise PermissionError(f"Actual IPv4 address is not globally routable: {actual_addr}")
 
 
 def fetch_public_ipv4(timeout_sec: float = 3.0) -> str:
@@ -176,6 +196,15 @@ def verify_static_ipv6(
         raise PermissionError(
             f"Static IPv6 mismatch: current egress {actual_addr} != registered {expected_addr}"
         )
+    if (
+        actual_addr.ipv4_mapped is not None
+        or actual_addr.is_loopback
+        or actual_addr.is_link_local
+        or actual_addr.is_multicast
+        or actual_addr.is_unspecified
+        or actual_addr in _ULA_V6
+    ):
+        raise PermissionError(f"Actual IPv6 address is not globally routable: {actual_addr}")
 
 
 class DailyRiskGuard:
@@ -204,24 +233,46 @@ class DailyRiskGuard:
         self._last_stat_ns = -_KILL_STAT_INTERVAL_NS
         self._last_stat_val = False
 
+    @staticmethod
+    def _is_reparse_or_link(st: os.stat_result) -> bool:
+        return stat.S_ISLNK(st.st_mode) or bool(
+            getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
+
+    def _assert_safe_kill_path(self) -> None:
+        # Check every ancestor directory and target for symlinks/Windows junctions.
+        current = Path(self._kill_path.anchor) if self._kill_path.anchor else Path(".")
+        for part in self._kill_path.parts[1:]:
+            current = current / part
+            try:
+                st = os.lstat(current)
+            except FileNotFoundError:
+                break
+            if self._is_reparse_or_link(st):
+                raise PermissionError(f"Refusing to traverse symlink/reparse path: {current}")
+            if current == self._kill_path and not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"Refusing non-regular KILL_SWITCH target: {current}")
+
     def trigger_kill_switch(self) -> None:
         self._manual_halt = True
         self._last_stat_val = True
+        self._assert_safe_kill_path()
         self._kill_path.parent.mkdir(parents=True, exist_ok=True)
+        self._assert_safe_kill_path()
+        tmp_path = self._kill_path.parent / f".{self._kill_path.name}.{os.getpid()}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_path, flags, 0o600)
         try:
-            st = os.lstat(self._kill_path)
-            is_reparse = bool(
-                getattr(st, "st_file_attributes", 0)
-                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-            )
-            if stat.S_ISLNK(st.st_mode) or is_reparse:
-                raise PermissionError(f"Refusing to follow symlink KILL_SWITCH: {self._kill_path}")
-        except FileNotFoundError:
-            pass
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(self._kill_path, flags, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write("STOP\n")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write("STOP\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            self._assert_safe_kill_path()
+            os.replace(tmp_path, self._kill_path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     def _stat_kill_switch_fail_closed(self) -> bool:
         try:

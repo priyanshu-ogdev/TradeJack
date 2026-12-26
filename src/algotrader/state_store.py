@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
+from datetime import date
 from pathlib import Path
 from typing import TypedDict
 
@@ -255,11 +256,15 @@ def _reconcile_pending_entry(
     row = orders_by_id[oid]
     status_str = str(row.get("status") or "").strip().lower()
     fill_qty = _safe_int(row.get("filledshares"))
-    if status_str == "complete" or (status_str in ("cancelled", "rejected") and fill_qty > 0):
+    if status_str == "complete" or (
+        status_str in ("cancelled", "rejected") and (fill_qty > 0 or leg.entry_filled_qty > 0)
+    ):
         avg_px = round(_safe_float(row.get("averageprice")) * 100)
+        if avg_px <= 0 and leg.entry_filled_qty > 0:
+            avg_px = leg.entry_filled_value_paise // leg.entry_filled_qty
         if avg_px <= 0:
             return leg, [], 0, ""
-        effective_qty = fill_qty or leg.qty
+        effective_qty = max(fill_qty, leg.entry_filled_qty) or leg.qty
         delta_qty = max(0, effective_qty - leg.entry_filled_qty)
         new_val = effective_qty * avg_px
         val_delta = (
@@ -584,6 +589,42 @@ def _reconcile_cancelled_exit_row(
     return updated, cancel_intents, False, pnl_delta, charges
 
 
+def _sync_exit_orders(
+    leg: LegPosition,
+    leg_side: OptionType,
+    sl_row: Mapping[str, object] | None,
+    exit_row: Mapping[str, object] | None,
+    cost_config: CostConfig,
+) -> tuple[LegPosition, list[OrderIntent], bool, int, int]:
+    total_pnl = 0
+    total_chg = 0
+    default_sl_reason = ExitReason.TRAILING_SL if leg.trail_active else ExitReason.STOP_LOSS
+    for oid, row, reason in (
+        (leg.sl_order_id, sl_row, default_sl_reason),
+        (leg.exit_order_id, exit_row, leg.exit_reason or ExitReason.MANUAL),
+    ):
+        if oid is None or row is None:
+            continue
+        status_str = str(row.get("status") or "").strip().lower()
+        if status_str == "complete":
+            leg, is_closed, pnl_d, chg_d = _reconcile_complete_exit_row(
+                leg, oid, row, reason, cost_config
+            )
+            total_pnl += pnl_d
+            total_chg += chg_d
+            if is_closed:
+                return leg, [], True, total_pnl, total_chg
+        elif status_str in ("cancelled", "rejected"):
+            leg, cancel_int, is_closed, pnl_d, chg_d = _reconcile_cancelled_exit_row(
+                leg, leg_side, oid, row, reason, cost_config
+            )
+            total_pnl += pnl_d
+            total_chg += chg_d
+            if is_closed or cancel_int:
+                return leg, cancel_int, is_closed, total_pnl, total_chg
+    return leg, [], False, total_pnl, total_chg
+
+
 def _reconcile_leg(
     leg: LegPosition | None,
     leg_side: OptionType,
@@ -591,6 +632,8 @@ def _reconcile_leg(
     strategy_config: StrategyConfig,
     cost_config: CostConfig,
     state_phase: StranglePhase,
+    *,
+    reset_monotonic_timers: bool = True,
 ) -> tuple[LegPosition | None, list[OrderIntent], int, int, str]:
     if leg is None or leg.status is LegStatus.CLOSED:
         return leg, [], 0, 0, ""
@@ -613,36 +656,15 @@ def _reconcile_leg(
     if (sl_done and exit_done) or (unbooked_sl + unbooked_exit > leg.qty):
         return leg, [], 0, 0, "DOUBLE_FILL_DETECTED"
 
-    # Reset monotonic timers after restart/reboot so elapsed math stays valid.
-    cancel_ns = -1 if leg.pending_cancel_sent_ns >= 0 else leg.pending_cancel_sent_ns
-    leg = replace(leg, sl_breached_ts_ns=-1, pending_cancel_sent_ns=cancel_ns)
-    total_pnl = 0
-    total_chg = 0
-    default_sl_reason = ExitReason.TRAILING_SL if leg.trail_active else ExitReason.STOP_LOSS
-    for oid, row, reason in (
-        (leg.sl_order_id, sl_row, default_sl_reason),
-        (leg.exit_order_id, exit_row, leg.exit_reason or ExitReason.MANUAL),
-    ):
-        if oid is None or row is None:
-            continue
-        status_str = str(row.get("status") or "").strip().lower()
-        if status_str == "complete":
-            leg, is_closed, pnl_d, chg_d = _reconcile_complete_exit_row(
-                leg, oid, row, reason, cost_config
-            )
-            total_pnl += pnl_d
-            total_chg += chg_d
-            if is_closed:
-                return leg, [], total_pnl, total_chg, ""
-        elif status_str in ("cancelled", "rejected"):
-            leg, cancel_int, is_closed, pnl_d, chg_d = _reconcile_cancelled_exit_row(
-                leg, leg_side, oid, row, reason, cost_config
-            )
-            total_pnl += pnl_d
-            total_chg += chg_d
-            if is_closed or cancel_int:
-                return leg, cancel_int, total_pnl, total_chg, ""
-
+    if reset_monotonic_timers:
+        # Reset monotonic timers ONLY after restart/reboot (never on in-process periodic reconcile).
+        cancel_ns = -1 if leg.pending_cancel_sent_ns >= 0 else leg.pending_cancel_sent_ns
+        leg = replace(leg, sl_breached_ts_ns=-1, pending_cancel_sent_ns=cancel_ns)
+    leg, sync_intents, is_closed, total_pnl, total_chg = _sync_exit_orders(
+        leg, leg_side, sl_row, exit_row, cost_config
+    )
+    if is_closed or sync_intents:
+        return leg, sync_intents, total_pnl, total_chg, ""
     return leg, _build_repair_intents(leg, leg_side), total_pnl, total_chg, ""
 
 
@@ -779,19 +801,33 @@ def reconcile_with_broker_snapshot(
     order_book: Sequence[Mapping[str, object]],
     strategy_config: StrategyConfig | None = None,
     cost_config: CostConfig | None = None,
+    *,
+    reset_monotonic_timers: bool = True,
 ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
     """Reconcile persisted state against Angel One orderBook after restart/disconnect."""
     cfg = strategy_config or StrategyConfig()
-    costs = cost_config or CostConfig()
+    costs = cost_config or CostConfig.for_trade_date(date.fromisoformat(state.trade_date))
     orders_by_id: dict[str, Mapping[str, object]] = {
         str(r["orderid"]): r for r in order_book if r.get("orderid")
     }
 
     ce_leg, ce_intents, ce_pnl, ce_chg, ce_halt = _reconcile_leg(
-        state.ce_leg, OptionType.CE, orders_by_id, cfg, costs, state.phase
+        state.ce_leg,
+        OptionType.CE,
+        orders_by_id,
+        cfg,
+        costs,
+        state.phase,
+        reset_monotonic_timers=reset_monotonic_timers,
     )
     pe_leg, pe_intents, pe_pnl, pe_chg, pe_halt = _reconcile_leg(
-        state.pe_leg, OptionType.PE, orders_by_id, cfg, costs, state.phase
+        state.pe_leg,
+        OptionType.PE,
+        orders_by_id,
+        cfg,
+        costs,
+        state.phase,
+        reset_monotonic_timers=reset_monotonic_timers,
     )
     ce_leg, pe_leg, ce_intents, pe_intents = _handle_orphan_legs(
         ce_leg, pe_leg, ce_intents, pe_intents
@@ -809,5 +845,5 @@ def reconcile_with_broker_snapshot(
         realized_pnl_paise=state.realized_pnl_paise + ce_pnl + pe_pnl,
         charges_paise=state.charges_paise + ce_chg + pe_chg,
         halt_reason=halt_reason,
-        entry_ts_ns=0,
+        entry_ts_ns=0 if reset_monotonic_timers else state.entry_ts_ns,
     ), tuple(ce_intents + pe_intents)

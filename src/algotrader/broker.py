@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import ipaddress
+import json
 import logging
 import math
 import os
@@ -14,12 +15,13 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from email.message import Message
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from algotrader.broker_errors import (
     BrokerAmbiguousOrderError,
@@ -159,6 +161,10 @@ _SECRET_LOG_PATTERN = re.compile(
 _BEARER_LOG_PATTERN = re.compile(r"(?i)(Bearer\s+)([^'\",}\s]+)")
 _ORDER_TAG = "TRADEJACK"
 _VALID_ORDER_TAG_RE = re.compile(r"^[A-Za-z0-9_-]*$")
+_WS_AUTH_RE = re.compile(
+    r"(?i)\b(?:AG8001|AG8002|AG8003|AB1010|unauthorized|invalid token|token expired|"
+    r"session expired|HTTP\s*(?:401|403)|status[=: ]+(?:401|403))\b"
+)
 _PROXY_ENV_VARS = (
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -245,6 +251,41 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(newurl, code, f"Redirect blocked: {msg}", Message(), None)
 
 
+def _stream_scrip_to_tmp(
+    resp: object,
+    handle: Any,
+    total_deadline: float,
+) -> int:
+    ctype = str(getattr(resp, "headers", {}).get("Content-Type", "")).lower()
+    if ctype and "json" not in ctype and "octet-stream" not in ctype:
+        raise ValueError(f"Unexpected ScripMaster Content-Type: {ctype!r}")
+    total_bytes = 0
+    while True:
+        if time.monotonic() > total_deadline:
+            raise TimeoutError("ScripMaster download exceeded wall-clock deadline")
+        chunk = cast(Any, resp).read(256 * 1024)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > _MAX_SCRIP_DOWNLOAD_BYTES:
+            raise ValueError("Downloaded ScripMaster exceeds size limit")
+        handle.write(chunk)
+    handle.flush()
+    os.fsync(handle.fileno())
+    return total_bytes
+
+
+def _validate_scrip_master_file(tmp_path: Path, total_bytes: int) -> None:
+    if total_bytes < 1024:
+        raise ValueError(f"Downloaded ScripMaster suspiciously small ({total_bytes} bytes)")
+    parsed = json.loads(tmp_path.read_text(encoding="utf-8"))
+    if not isinstance(parsed, list) or not any(
+        isinstance(r, Mapping) and r.get("exch_seg") == "BFO" and r.get("name") == "SENSEX"
+        for r in parsed
+    ):
+        raise ValueError("Downloaded ScripMaster missing valid BFO SENSEX list payload")
+
+
 def download_scrip_master(dest_path: str | Path, timeout_sec: float = 20.0) -> Path:
     """Download Angel One OpenAPIScripMaster JSON atomically (TLSv1.2+, no redirect/proxy)."""
     target = Path(dest_path)
@@ -256,24 +297,23 @@ def download_scrip_master(dest_path: str | Path, timeout_sec: float = 20.0) -> P
         urllib.request.HTTPSHandler(context=ssl_ctx),
         _NoRedirectHandler(),
     )
-    with opener.open(_SCRIP_MASTER_URL, timeout=timeout_sec) as resp:
-        status = getattr(resp, "status", 200)
-        if status != 200:
-            raise RuntimeError(f"ScripMaster download failed with HTTP {status}")
-        raw = resp.read(_MAX_SCRIP_DOWNLOAD_BYTES + 1)
-    if len(raw) > _MAX_SCRIP_DOWNLOAD_BYTES:
-        raise ValueError("Downloaded ScripMaster exceeds size limit")
     fd, tmp_name = tempfile.mkstemp(
         dir=target.parent,
         prefix=f".{target.name}.{os.getpid()}.{threading.get_ident()}.",
         suffix=".tmp",
     )
     tmp_path = Path(tmp_name)
+    total_deadline = time.monotonic() + max(timeout_sec * 3.0, 30.0)
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
+        with (
+            opener.open(_SCRIP_MASTER_URL, timeout=timeout_sec) as resp,
+            os.fdopen(fd, "wb") as handle,
+        ):
+            status = getattr(resp, "status", 200)
+            if status != 200:
+                raise RuntimeError(f"ScripMaster download failed with HTTP {status}")
+            total_bytes = _stream_scrip_to_tmp(resp, handle, total_deadline)
+        _validate_scrip_master_file(tmp_path, total_bytes)
         for attempt in range(3):
             try:
                 os.replace(tmp_path, target)
@@ -282,10 +322,11 @@ def download_scrip_master(dest_path: str | Path, timeout_sec: float = 20.0) -> P
                 if attempt == 2:
                     raise
                 time.sleep(0.05)
+        return target
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
-    return target
 
 
 def _paise_to_rupee_str(paise: int) -> str:
@@ -1216,11 +1257,11 @@ def _map_order_status(raw_status: str) -> OrderStatus:
         return OrderStatus.COMPLETE
     if norm == "rejected":
         return OrderStatus.REJECTED
-    if norm == "cancelled":
+    if norm == "cancelled" or "cancelled after" in norm:
         return OrderStatus.CANCELLED
     if "trigger" in norm:
         return OrderStatus.TRIGGER_PENDING
-    if norm == "open":
+    if norm == "open" or "partially executed" in norm:
         return OrderStatus.OPEN
     return OrderStatus.PENDING
 
@@ -1357,9 +1398,19 @@ class SmartAPIBroker:
             if sess is not None and hasattr(sess, "verify"):
                 sess.verify = True
 
-    def _login_session_locked(self) -> None:
+    def _login_session_locked(self, *, min_interval_ns: int = 0) -> bool:
         self._reject_proxy_or_custom_ca_env()
         with self._auth_lock:
+            if self._ws_stop.is_set() and min_interval_ns > 0:
+                return False
+            now_ns = time.monotonic_ns()
+            if (
+                min_interval_ns > 0
+                and self._last_login_ns > 0
+                and now_ns >= self._last_login_ns
+                and (now_ns - self._last_login_ns) < min_interval_ns
+            ):
+                return False
             _harden_logzero()
             client = self._client
             if client is None:
@@ -1393,16 +1444,14 @@ class SmartAPIBroker:
                 self._refresh_token = str(data.get("refreshToken") or "")
                 self._feed_token = str(client.getfeedToken())
             self._last_login_ns = time.monotonic_ns()
+            return True
 
     def refresh_session(self, *, force: bool = False) -> bool:
-        """Re-authenticate with rate limiting (at most once per 15s unless forced)."""
-        with self._ws_lock:
-            last_ns = self._last_login_ns
-        now_ns = time.monotonic_ns()
-        if not force and last_ns > 0 and (now_ns - last_ns) < _MIN_RELOGIN_INTERVAL_NS:
+        """Re-authenticate with static-IP check & rate limiting (once per 15s unless forced)."""
+        if self._ws_stop.is_set() and not force:
             return False
-        self._login_session_locked()
-        return True
+        self._ensure_static_ip(force=True)
+        return self._login_session_locked(min_interval_ns=0 if force else _MIN_RELOGIN_INTERVAL_NS)
 
     def disconnect(self) -> None:
         with self._ws_lock:
@@ -1820,26 +1869,31 @@ class SmartAPIBroker:
         """Pump SmartWebSocketV2 ticks & embedded 5-level depth into consumer."""
         with self._ws_lock:
             has_tokens = bool(self._jwt_token and self._feed_token)
+            already_alive = self._ws_thread is not None and self._ws_thread.is_alive()
         if not has_tokens:
             raise BrokerAuthError("Cannot start WebSocket before connect() establishes tokens")
-        if self._ws_thread is not None and self._ws_thread.is_alive():
+        if already_alive:
             return
 
         ws_cls = importlib.import_module("SmartApi.smartWebSocketV2").SmartWebSocketV2
         self._ws_stop.clear()
+        self._ws_auth_error_event.clear()
+        self._ws_reconnected_event.clear()
         token_list: list[dict[str, object]] = [{"exchangeType": 4, "tokens": list(bfo_tokens)}]
         if bse_cm_spot_token:
             token_list.append({"exchangeType": 3, "tokens": [bse_cm_spot_token]})
         with self._ws_lock:
             self._ws_token_list = token_list
-
-        self._ws_thread = threading.Thread(
-            target=self._run_ws_loop,
-            args=(ws_cls, token_list, tick_queue, ist_sec_provider, depth_callback),
-            name="smartapi-ws",
-            daemon=True,
-        )
-        self._ws_thread.start()
+            self._ws_last_msg_ns = 0
+            self._ws_last_tick_ns = 0
+            thread = threading.Thread(
+                target=self._run_ws_loop,
+                args=(ws_cls, token_list, tick_queue, ist_sec_provider, depth_callback),
+                name="smartapi-ws",
+                daemon=True,
+            )
+            self._ws_thread = thread
+        thread.start()
 
     def set_subscriptions(
         self,
@@ -1875,17 +1929,20 @@ class SmartAPIBroker:
         """Force recycle of a silent half-open WebSocket during market hours."""
         if not is_market_hours_ist(now_ist_sec) or self._ws_stop.is_set():
             return False
-        last_activity = max(self._ws_last_msg_ns, self._ws_last_tick_ns)
-        stale_ns = round(self._cfg.ws_stale_timeout_sec * 1_000_000_000)
-        if last_activity <= 0 or (now_ns - last_activity) < stale_ns:
-            return False
         with self._ws_lock:
+            last_tick = self._ws_last_tick_ns
+            last_msg = self._ws_last_msg_ns
             ws = self._ws_client
+        # Track tick staleness independently from pong keepalives during market hours.
+        last_activity = last_tick if last_tick > 0 else last_msg
+        stale_ns = round(self._cfg.ws_stale_timeout_sec * 1_000_000_000)
+        if last_activity <= 0 or (now_ns >= last_activity and (now_ns - last_activity) < stale_ns):
+            return False
         if ws is None:
             return False
         logger.warning(
             "SmartWebSocketV2 silent for %.1fs during market hours; forcing reconnect",
-            (now_ns - last_activity) / 1_000_000_000,
+            max(0, now_ns - last_activity) / 1_000_000_000,
         )
         try:
             ws.close_connection()
@@ -1893,12 +1950,25 @@ class SmartAPIBroker:
             logger.warning("WS watchdog close error: %s", exc)
         return True
 
+    @staticmethod
+    def _validate_ws_endpoint_and_headers(root_uri: str, headers: dict[str, str]) -> None:
+        parts = urllib.parse.urlsplit(root_uri)
+        if (
+            parts.scheme != "wss"
+            or parts.hostname != "smartapisocket.angelone.in"
+            or parts.port not in (None, 443)
+            or parts.username is not None
+            or parts.password is not None
+        ):
+            raise ValueError(f"Refusing untrusted WebSocket endpoint: {root_uri!r}")
+        for hk, hv in headers.items():
+            if any(ch in hv for ch in ("\r", "\n", "\x00")):
+                raise ValueError(f"Refusing WS header {hk!r} containing control characters")
+
     def _connect_verified_ws(self, sws: _WsClientProtocol) -> None:
-        """Connect SmartWebSocketV2 with strict TLSv1.2+, wss:// guard & ping timeout."""
+        """Connect SmartWebSocketV2 with strict TLSv1.2+, allowlist & header CRLF guards."""
         ws_mod = importlib.import_module("websocket")
         root_uri = str(getattr(sws, "ROOT_URI", "wss://smartapisocket.angelone.in/smart-stream"))
-        if not root_uri.startswith("wss://"):
-            raise ValueError(f"Refusing non-TLS WebSocket endpoint: {root_uri!r}")
         hb_interval = int(getattr(sws, "HEART_BEAT_INTERVAL", 10))
         with self._ws_lock:
             jwt_tok = self._jwt_token
@@ -1909,18 +1979,22 @@ class SmartAPIBroker:
             "x-client-code": self._cfg.client_code,
             "x-feed-token": feed_tok,
         }
+        self._validate_ws_endpoint_and_headers(root_uri, headers)
         ssl_ctx = ssl.create_default_context()
         ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 
-        def _note_auth_err(detail: object) -> None:
-            low = str(detail).lower()
-            if any(k in low for k in ("401", "403", "unauthorized", "ag8001", "token", "1008")):
+        def _note_auth_err(detail: object, close_code: object = None) -> None:
+            if close_code in (1008, 4001, 4003):
+                self._ws_auth_error_event.set()
+                return
+            txt = str(detail)
+            if _WS_AUTH_RE.search(txt):
                 self._ws_auth_error_event.set()
 
         def _bridge_close(ws: object, code: object = None, msg: object = None) -> None:
             with self._ws_lock:
                 self._ws_connected = False
-            _note_auth_err(f"{code} {msg}")
+            _note_auth_err(msg or "", close_code=code)
             sws.on_close(ws, code, msg)
 
         def _bridge_error(ws: object, error: object = None) -> None:
@@ -2139,7 +2213,7 @@ def _apply_immediate_update(
     state: StrangleState,
     upd: OrderUpdate,
     ts_ns: int,
-    on_state_step: Callable[[StrangleState], None] | None,
+    on_state_step: Callable[[StrangleState], object] | None,
     failures: list[tuple[OrderIntent, Exception]],
     *,
     tag_intent: Callable[[StrangleState, OrderIntent], tuple[StrangleState, OrderIntent]]
@@ -2216,7 +2290,11 @@ def _mark_pending_cancel(
     updated = replace(
         leg,
         pending_cancel_order_id=order_id,
-        pending_cancel_sent_ns=ts_ns,
+        pending_cancel_sent_ns=(
+            leg.pending_cancel_sent_ns
+            if (leg.pending_cancel_order_id == order_id and leg.pending_cancel_sent_ns >= 0)
+            else ts_ns
+        ),
         pending_cancel_reason=parsed_reason,
     )
     return (
@@ -2233,7 +2311,7 @@ def _handle_cancel_updates(
     exec_intent: OrderIntent,
     upds: list[OrderUpdate],
     ts_ns: int,
-    on_state_step: Callable[[StrangleState], None] | None,
+    on_state_step: Callable[[StrangleState], object] | None,
     unconfirmed_cancel_legs: set[OptionType],
     failures: list[tuple[OrderIntent, Exception]],
     *,
@@ -2290,7 +2368,7 @@ def dispatch_intents_safe(
     state: StrangleState,
     intents: tuple[OrderIntent, ...],
     ts_ns: int = 0,
-    on_state_step: Callable[[StrangleState], None] | None = None,
+    on_state_step: Callable[[StrangleState], object] | None = None,
     *,
     tag_intent: Callable[[StrangleState, OrderIntent], tuple[StrangleState, OrderIntent]]
     | None = None,
@@ -2365,7 +2443,7 @@ def dispatch_intents(
     state: StrangleState,
     intents: tuple[OrderIntent, ...],
     ts_ns: int = 0,
-    on_state_step: Callable[[StrangleState], None] | None = None,
+    on_state_step: Callable[[StrangleState], object] | None = None,
 ) -> StrangleState:
     """Execute intents via broker, preventing naked double-exits and stale partial qtys."""
     state, failures = dispatch_intents_safe(

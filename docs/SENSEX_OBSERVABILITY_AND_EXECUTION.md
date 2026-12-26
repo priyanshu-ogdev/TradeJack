@@ -17,7 +17,7 @@ Everything verified live against **Angel One SmartAPI `v2`** (`https://apiconnec
   - `24DEC2026`, `31DEC2026` → **`20`** qty/lot
   - **`07JAN2027` onward** → **`25`** qty/lot *(auto-read dynamically from ScripMaster — never hardcode)*
 - **Tick Size:** **`5` paise (`₹0.05`)** across all Sensex option strikes.
-- **Freeze Quantity:** **`1000`** qty per single order (`50` lots at size 20; `40` lots at size 25). Larger orders are sliced cleanly via `sizing.compute_order_slices()` / `SmartAPIBroker.submit_sliced_intent()`.
+- **Freeze Quantity:** **`1000`** qty per single order (`50` lots at size 20; `40` lots at size 25). Standalone slicing helpers exist in `sizing.compute_order_slices()` / `SmartAPIBroker.submit_sliced_intent()`; live `StrangleEngine` / `TradingSessionRunner` currently caps execution at **1 freeze-qty order per leg**.
 
 ---
 
@@ -140,7 +140,7 @@ Run `.\scripts\preflight.ps1` before `09:15 IST`, then validate live market-hour
 
 ## 7. Dynamic Dip-Trailing Buy-Stop, 50/50 Capital Allocation & Slicing
 
-Implemented in `src/algotrader/sizing.py` and `src/algotrader/dynamic_entry.py` (CLI preview: `tradejack plan-allocation`).
+Implemented in `src/algotrader/sizing.py` (CLI preview: `tradejack plan-allocation`) and standalone `src/algotrader/dynamic_entry.py` *(not yet wired into `runner.py` or `cli.py`)*.
 
 ### A. Dynamic Downward-Ratcheting `BUY STOPLOSS_LIMIT` (`DynamicBuyWatchEngine`)
 - Tracks `lowest_ltp_paise` monotonically downward per leg.

@@ -11,10 +11,10 @@ dependencies = []
 
 [project.optional-dependencies]
 live = [
-    "smartapi-python>=1.5.5",
-    "pyotp>=2.9.0",
-    "websocket-client>=1.8.0",
-    "logzero>=1.7.0",
+    "smartapi-python>=1.5.5,<1.6",
+    "pyotp>=2.9.0,<3.0",
+    "websocket-client>=1.8.0,<2.0",
+    "logzero>=1.7.0,<2.0",
 ]
 dev = [
     "pytest>=9.0",
@@ -35,7 +35,10 @@ line-length = 100
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = ["E", "F", "I", "UP", "B", "SIM", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108"]
 
 [tool.ty.environment]
 python-version = "3.12"

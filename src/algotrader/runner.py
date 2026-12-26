@@ -5,7 +5,7 @@ import queue
 import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
-from typing import Literal
+from typing import Any, Literal, cast
 
 from algotrader.broker import BrokerAdapter, dispatch_intents_safe
 from algotrader.broker_errors import (
@@ -237,6 +237,18 @@ class TradingSessionRunner:
                     key = (side, slot)
                     self._tag_seq[key] = max(self._tag_seq.get(key, 0), int(digits))
 
+    def _restore_empty_or_stale(self) -> StrangleState:
+        is_exp = self._is_trade_date_expiry()
+        base_state = self._engine.initial_state(self._trade_date.isoformat(), is_expiry_day=is_exp)
+        if not self._supports_full_reconcile():
+            return base_state
+        if bool(getattr(self._broker, "is_connected", True)):
+            return self._reconcile_state_snapshot(
+                base_state, allow_repairs=False, reset_monotonic_timers=True
+            )
+        self._reconcile_needed = True
+        return base_state
+
     def _restore_and_reconcile(self) -> StrangleState:
         loaded = self._store.load() if self._store is not None else None
         is_same_day = loaded is not None and loaded.trade_date == self._trade_date.isoformat()
@@ -246,27 +258,19 @@ class TradingSessionRunner:
             and self._product_type == "CARRYFORWARD"
             and self._has_open_exposure(loaded)
         )
-        connected = bool(getattr(self._broker, "is_connected", True))
         if loaded is None or (not is_same_day and not carry_open):
-            is_exp = self._is_trade_date_expiry()
-            base_state = self._engine.initial_state(
-                self._trade_date.isoformat(), is_expiry_day=is_exp
-            )
-            if self._supports_full_reconcile():
-                if connected:
-                    base_state = self._reconcile_state_snapshot(base_state, allow_repairs=False)
-                else:
-                    self._reconcile_needed = True
-            return base_state
+            return self._restore_empty_or_stale()
 
         self._seed_tag_seq_from_state(loaded)
         if carry_open:
             loaded = self._rollover_carryforward_state(loaded)
-        if not connected:
+        if not bool(getattr(self._broker, "is_connected", True)):
             self._reconcile_needed = True
             return loaded
         reconciled = self._reconcile_state_snapshot(
-            loaded, allow_repairs=not self._risk.is_kill_switch_active(force=True)
+            loaded,
+            allow_repairs=not self._risk.is_kill_switch_active(force=True),
+            reset_monotonic_timers=True,
         )
         if self._risk.is_kill_switch_active(force=True):
             reconciled, sq_intents = self._engine.force_squareoff(
@@ -279,7 +283,11 @@ class TradingSessionRunner:
         if reconciled is not loaded:
             self._save_state(reconciled)
         if self._ledger is not None:
-            self._ledger.record_strangle_state(reconciled, self._costs, mode=self._ledger_mode)
+            try:
+                self._ledger.record_strangle_state(reconciled, self._costs, mode=self._ledger_mode)
+            except OSError as exc:
+                self._health.record_alert(f"LEDGER_WRITE_FAILED: {exc}")
+                logger.error("Failed recording startup strangle state to ledger: %s", exc)
         return reconciled
 
     def _reconcile_state_snapshot(
@@ -287,15 +295,14 @@ class TradingSessionRunner:
         target: StrangleState,
         *,
         allow_repairs: bool,
+        reset_monotonic_timers: bool = False,
     ) -> StrangleState:
         self._health.reconciles += 1
         try:
             orders = self._broker.fetch_order_book()
             if self._supports_full_reconcile():
-                fetch_tb = getattr(self._broker, "fetch_" + "trade_book")
-                fetch_pos = getattr(self._broker, "fetch_" + "positions")
-                trades: list[dict[str, object]] = fetch_tb()
-                positions: list[dict[str, object]] = fetch_pos()
+                trades: list[dict[str, object]] = cast(Any, self._broker).fetch_trade_book()
+                positions: list[dict[str, object]] = cast(Any, self._broker).fetch_positions()
                 reconciled, repair_intents = reconcile_full_broker_snapshot(
                     target,
                     orders,
@@ -304,10 +311,15 @@ class TradingSessionRunner:
                     strategy_config=self._cfg,
                     cost_config=self._costs,
                     product_type=self._product_type,
+                    reset_monotonic_timers=reset_monotonic_timers,
                 )
             else:
                 reconciled, repair_intents = reconcile_with_broker_snapshot(
-                    target, orders, self._cfg, self._costs
+                    target,
+                    orders,
+                    self._cfg,
+                    self._costs,
+                    reset_monotonic_timers=reset_monotonic_timers,
                 )
         except BrokerAuthError:
             self._try_refresh_auth()
@@ -388,13 +400,16 @@ class TradingSessionRunner:
         except LookupError:
             return self._trade_date.weekday() == 3
 
-    def _save_state(self, state: StrangleState) -> None:
-        if self._store is not None:
-            try:
-                self._store.save(state)
-            except OSError as exc:
-                self._health.record_alert(f"STATE_SAVE_FAILED: {exc}")
-                logger.error("Failed persisting state JSON: %s", exc)
+    def _save_state(self, state: StrangleState) -> bool:
+        if self._store is None:
+            return True
+        try:
+            self._store.save(state)
+            return True
+        except OSError as exc:
+            self._health.record_alert(f"STATE_SAVE_FAILED: {exc}")
+            logger.error("Failed persisting state JSON: %s", exc)
+            return False
 
     def _try_refresh_auth(self) -> None:
         refresh = getattr(self._broker, "refresh_session", None)
@@ -468,8 +483,12 @@ class TradingSessionRunner:
             cur, t_int = self._tag_intent_and_state(cur, raw)
             tagged.append(t_int)
         # Persist assigned order tags BEFORE any broker write for crash correlation.
-        if cur is not state:
-            self._save_state(cur)
+        if cur is not state and not self._save_state(cur):
+            has_entry = any(i.intent_type is IntentType.PLACE_ENTRY for i in tagged)
+            if has_entry:
+                self._health.record_alert("ABORTED_ENTRY_STATE_SAVE_FAILED")
+                logger.error("Aborting PLACE_ENTRY because pre-write tag persistence failed")
+                return
 
         next_state, failures = dispatch_intents_safe(
             self._engine,
@@ -532,6 +551,28 @@ class TradingSessionRunner:
         prev_legs: dict[OptionType, LegPosition] | None,
     ) -> None:
         self._health.broker_errors += 1
+        if isinstance(exc, BrokerAmbiguousOrderError):
+            self._health.ambiguous_orders += 1
+            self._reconcile_needed = True
+            self._health.record_alert(f"AMBIGUOUS_ORDER: {intent.intent_type} {exc}")
+            logger.error("Ambiguous write %s; deferring to reconcile: %s", intent.intent_type, exc)
+            return
+        if isinstance(exc, BrokerAuthError):
+            self._try_refresh_auth()
+            if (
+                intent.intent_type is IntentType.MODIFY_SL
+                and prev_legs
+                and intent.leg_side in prev_legs
+            ):
+                self._state = self._engine.rollback_modify_sl(
+                    self._state, intent.leg_side, prev_legs[intent.leg_side]
+                )
+            self._enqueue_if_retryable(intent, ts_ns)
+            return
+        if isinstance(exc, BrokerStaticIpError):
+            self._health.record_alert(f"STATIC_IP_BLOCKED: {exc}")
+            logger.error("Static IP blocked %s: %s", intent.intent_type, exc)
+            return
         if (
             intent.intent_type is IntentType.MODIFY_SL
             and prev_legs
@@ -542,23 +583,9 @@ class TradingSessionRunner:
                 self._state, intent.leg_side, prev_legs[intent.leg_side]
             )
             return
-        if isinstance(exc, BrokerAmbiguousOrderError):
-            self._health.ambiguous_orders += 1
-            self._reconcile_needed = True
-            self._health.record_alert(f"AMBIGUOUS_ORDER: {intent.intent_type} {exc}")
-            logger.error("Ambiguous write %s; deferring to reconcile: %s", intent.intent_type, exc)
-            return
-        if isinstance(exc, BrokerAuthError):
-            self._try_refresh_auth()
-            self._enqueue_if_retryable(intent, ts_ns)
-            return
         if isinstance(exc, (BrokerTransientError, BrokerRateLimitError)):
             self._enqueue_if_retryable(intent, ts_ns)
             logger.warning("Queued retryable intent %s: %s", intent.intent_type, exc)
-            return
-        if isinstance(exc, BrokerStaticIpError):
-            self._health.record_alert(f"STATIC_IP_BLOCKED: {exc}")
-            logger.error("Static IP blocked %s: %s", intent.intent_type, exc)
             return
         if isinstance(exc, BrokerRejectedError):
             self._health.record_alert(f"ORDER_REJECTED: {intent.intent_type} {exc}")
@@ -1326,7 +1353,13 @@ class TradingSessionRunner:
                 self._state.ce_leg is not None and self._state.ce_leg.status is LegStatus.CLOSED
             ) or (self._state.pe_leg is not None and self._state.pe_leg.status is LegStatus.CLOSED)
             if self._ledger is not None and has_closed_leg:
-                self._ledger.record_strangle_state(self._state, self._costs, mode=self._ledger_mode)
+                try:
+                    self._ledger.record_strangle_state(
+                        self._state, self._costs, mode=self._ledger_mode
+                    )
+                except OSError as exc:
+                    self._health.record_alert(f"LEDGER_WRITE_FAILED: {exc}")
+                    logger.error("Failed persisting closed leg to ledger: %s", exc)
 
 
 def _leg_sig(leg: LegPosition | None) -> tuple[object, ...]:

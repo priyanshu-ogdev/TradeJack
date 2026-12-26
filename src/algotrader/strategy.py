@@ -324,7 +324,13 @@ class StrangleEngine:
             else _compute_phase(state.phase, ce_leg, pe_leg)
         )
         halt_reason = reason if reason is ExitReason.KILL_SWITCH else state.halt_reason
-        if not intents and next_phase is state.phase and halt_reason == state.halt_reason:
+        if (
+            not intents
+            and next_phase is state.phase
+            and halt_reason == state.halt_reason
+            and ce_leg is state.ce_leg
+            and pe_leg is state.pe_leg
+        ):
             return state, ()
 
         return replace(
@@ -402,7 +408,8 @@ class StrangleEngine:
                     reason=reason,
                 )
                 return replace(leg, exit_reason=reason), (cancel_intent,)
-            return replace(leg, status=LegStatus.CLOSED, qty=0, exit_reason=reason), ()
+            # Keep ambiguous ENTRY_PENDING open so reconcile unwinds late fills.
+            return replace(leg, exit_reason=reason), ()
         return self._close_leg_market(
             leg,
             reason,
@@ -760,8 +767,25 @@ class StrangleEngine:
         if update.status is OrderStatus.COMPLETE:
             return self._on_entry_complete(state, leg_side, leg, update)
         if update.status in (OrderStatus.REJECTED, OrderStatus.CANCELLED):
-            if update.filled_qty > 0:
-                return self._on_entry_complete(state, leg_side, leg, update)
+            if update.filled_qty > 0 or leg.entry_filled_qty > 0:
+                effective_upd = (
+                    update
+                    if update.filled_qty > 0 and update.avg_price_paise > 0
+                    else replace(
+                        update,
+                        filled_qty=max(update.filled_qty, leg.entry_filled_qty),
+                        avg_price_paise=(
+                            update.avg_price_paise
+                            if update.avg_price_paise > 0
+                            else (
+                                leg.entry_filled_value_paise // leg.entry_filled_qty
+                                if leg.entry_filled_qty > 0
+                                else 0
+                            )
+                        ),
+                    )
+                )
+                return self._on_entry_complete(state, leg_side, leg, effective_upd)
             return self._on_entry_failed(state, leg_side, leg, sibling)
         return state, ()
 
@@ -1127,8 +1151,22 @@ class StrangleEngine:
         raw_delta = max(0, update.filled_qty - already) if update.filled_qty > 0 else leg.qty
         fill_qty = min(raw_delta, leg.qty)
         if fill_qty <= 0 and leg.qty > 0 and update.filled_qty < leg.qty:
-            # Cumulative count still leaves shares open; wait for remaining fills.
-            return state, ()
+            # Terminal COMPLETE with fewer shares than opened: clear order ID and re-protect/exit!
+            cleared = replace(
+                leg,
+                sl_order_id=None if is_sl else leg.sl_order_id,
+                exit_order_id=None if not is_sl else leg.exit_order_id,
+                sl_filled_qty=0 if is_sl else leg.sl_filled_qty,
+                sl_filled_value_paise=0 if is_sl else leg.sl_filled_value_paise,
+                exit_filled_qty=0 if not is_sl else leg.exit_filled_qty,
+                exit_filled_value_paise=0 if not is_sl else leg.exit_filled_value_paise,
+                pending_cancel_order_id=(
+                    None
+                    if leg.pending_cancel_order_id == update.order_id
+                    else leg.pending_cancel_order_id
+                ),
+            )
+            return self._recover_unfilled_remainder(state, leg_side, cleared)
         new_ord_qty = already + fill_qty
         new_ord_val = (
             update.filled_qty * exit_px
@@ -1173,7 +1211,7 @@ class StrangleEngine:
                 ),
                 sell_order_count=new_sell_cnt,
             )
-            return self._with_leg(
+            next_partial = self._with_leg(
                 replace(
                     state,
                     realized_pnl_paise=state.realized_pnl_paise + gross_pnl,
@@ -1181,7 +1219,8 @@ class StrangleEngine:
                 ),
                 leg_side,
                 partial_leg,
-            ), ()
+            )
+            return self._recover_unfilled_remainder(next_partial, leg_side, partial_leg)
 
         closed_leg = replace(
             leg,
@@ -1228,6 +1267,52 @@ class StrangleEngine:
             next_state,
             phase=_compute_phase(state.phase, next_state.ce_leg, next_state.pe_leg),
         ), intents
+
+    def _recover_unfilled_remainder(
+        self,
+        state: StrangleState,
+        leg_side: OptionType,
+        leg: LegPosition,
+    ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
+        """Immediately exit or re-protect remaining qty after a partial COMPLETE exit/SL."""
+        if leg.qty <= 0 or leg.status is LegStatus.CLOSED:
+            return state, ()
+        live_ltp = self._last_ltp_by_token.get(leg.contract.token, 0)
+        must_exit = (
+            leg.status is LegStatus.EXIT_PENDING
+            or state.phase in (StranglePhase.EXITING, StranglePhase.HALTED)
+            or (0 < live_ltp <= leg.sl_trigger_paise)
+        )
+        if must_exit:
+            if leg.exit_order_id is not None or leg.sl_order_id is not None:
+                return self._with_leg(state, leg_side, leg), ()
+            reason = leg.exit_reason or ExitReason.SL_REJECTED_EXIT
+            unwound, intents = self._close_leg_market(
+                leg,
+                reason,
+                force_market=True,
+                emergency=(reason is ExitReason.KILL_SWITCH),
+            )
+            next_state = self._with_leg(state, leg_side, unwound)
+            return replace(
+                next_state,
+                phase=_compute_phase(state.phase, next_state.ce_leg, next_state.pe_leg),
+            ), intents
+        if leg.sl_order_id is None and leg.sl_trigger_paise > 0:
+            sl_intent = OrderIntent(
+                intent_type=IntentType.PLACE_SL,
+                leg_side=leg_side,
+                contract=leg.contract,
+                transaction_type=Side.SELL,
+                variety=OrderVariety.STOPLOSS,
+                order_type=OrderType.STOPLOSS_LIMIT,
+                qty=leg.qty,
+                price_paise=leg.sl_limit_paise,
+                trigger_paise=leg.sl_trigger_paise,
+                reason="RECOVER_PARTIAL_SL",
+            )
+            return self._with_leg(state, leg_side, leg), (sl_intent,)
+        return self._with_leg(state, leg_side, leg), ()
 
     def _maybe_move_sibling_sl_to_cost(
         self,

@@ -468,6 +468,12 @@ def _build_session_configs(
     static_v4: str | None,
     static_v6: str | None,
 ) -> tuple[StrategyConfig, RiskConfig, CapitalSizingConfig | None, MoveGateConfig | None]:
+    if args.allow_reentry and args.max_trades < 2:
+        raise ValueError("--allow-reentry requires --max-trades >= 2")
+    if args.capital_inr < 0:
+        raise ValueError("--capital-inr must be >= 0")
+    if args.use_rms_cash and args.capital_inr > 0:
+        raise ValueError("--use-rms-cash and --capital-inr are mutually exclusive")
     s_cfg = StrategyConfig(
         lots=args.lots,
         otm_offset_mode=args.offset_mode,
@@ -484,8 +490,8 @@ def _build_session_configs(
         expected_static_ipv4=static_v4,
         expected_static_ipv6=static_v6,
         require_static_ip_for_live=is_live,
-        max_trades_per_day=max(1, args.max_trades),
-        max_daily_loss_paise=max(100, round(args.max_daily_loss_inr * 100)),
+        max_trades_per_day=args.max_trades,
+        max_daily_loss_paise=round(args.max_daily_loss_inr * 100),
         kill_switch_file=args.kill_switch_file,
     )
     sizing_cfg: CapitalSizingConfig | None = None
@@ -517,12 +523,13 @@ def _has_exit_pending(runner: TradingSessionRunner) -> bool:
 
 
 def _drain_exit_pending_grace(runner: TradingSessionRunner, stop_event: threading.Event) -> None:
+    del stop_event
     if not _has_exit_pending(runner):
         return
     grace_end = time.monotonic() + _EXIT_PENDING_GRACE_SEC
     while _has_exit_pending(runner) and time.monotonic() < grace_end:
-        runner.drain_queue(now_ist_sec=_now_ist_sec())
-        stop_event.wait(0.2)
+        _drain_safe(runner, _now_ist_sec())
+        time.sleep(0.2)
 
 
 def _handle_startup_kill_switch(
@@ -586,6 +593,7 @@ def _run_session_loop(
         sq_state, sq_int = runner._engine.force_squareoff(runner.state, ExitReason.MANUAL)
         if sq_int:
             runner._dispatch_resilient(sq_state, sq_int, time.monotonic_ns())
+            _drain_exit_pending_grace(runner, stop_event)
     if is_live:
         runner.run_reconcile()
 
@@ -728,7 +736,7 @@ def _run_status(args: argparse.Namespace) -> int:
     current_v4: str | None = None
     try:
         current_v4 = fetch_public_ipv4()
-    except PermissionError:
+    except (ConnectionError, OSError):
         current_v4 = None
     current_v6 = fetch_public_ipv6()
     missing = [
