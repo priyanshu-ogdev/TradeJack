@@ -1,6 +1,6 @@
 # TradeJack Daily Operations Runbook (Laptop Mode)
 
-Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** (half algorithm, half manual co-pilot). Always-on workspace rules live in [AGENTS.md](../AGENTS.md), the interactive workflow lives in [`.agents/skills/tradejack-session-copilot/SKILL.md`](../.agents/skills/tradejack-session-copilot/SKILL.md), and incident triage / go-live gates live in [AGENT_LIVE_TRADING_GUIDE.md](AGENT_LIVE_TRADING_GUIDE.md).
+Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** (half algorithm, half manual co-pilot). Always-on workspace rules live in [AGENTS.md](../AGENTS.md), focused interactive skills live under `.agents/skills/` (`tradejack-premarket-entry`, `tradejack-intraday-manage`, `tradejack-incident-triage`, `tradejack-postmarket-audit`), and incident triage / go-live gates live in [AGENT_LIVE_TRADING_GUIDE.md](AGENT_LIVE_TRADING_GUIDE.md).
 
 ---
 

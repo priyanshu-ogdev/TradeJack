@@ -14,9 +14,16 @@
 
 *Not financial advice:* Present data-backed parameter options, fees, breakeven move (`be_ratio`), and worst-case loss — never guarantee profits or pressure an entry.
 
-## 2. Interactive Workflow (Load Skill When Trading)
+## 2. Interactive Workflow (4 Focused Repo Skills)
 
-For any pre-market prep, parameter selection, live/paper session, mid-day adjustment, emergency halt, or post-market wrap-up, activate and follow **[`.agents/skills/tradejack-session-copilot/SKILL.md`](.agents/skills/tradejack-session-copilot/SKILL.md)**.
+Activate the matching skill under `.agents/skills/`:
+
+| Phase | Skill | Key Helper Scripts |
+|---|---|---|
+| Pre-market, strikes, Black-76 IV/Greeks, sizing, Decision Card | [`.agents/skills/tradejack-premarket-entry/SKILL.md`](.agents/skills/tradejack-premarket-entry/SKILL.md) | `scripts/calc_strangle_card.py`, `scripts/fetch_sensex_history.py` |
+| Launch, monitoring, mid-trade hold/trail/cut math, safe code edits | [`.agents/skills/tradejack-intraday-manage/SKILL.md`](.agents/skills/tradejack-intraday-manage/SKILL.md) | `scripts/calc_midtrade_payoff.py` |
+| `KILL_SWITCH`, ambiguous orders, SL-gap/static-IP triage | [`.agents/skills/tradejack-incident-triage/SKILL.md`](.agents/skills/tradejack-incident-triage/SKILL.md) | `scripts/triage_log_scan.py` |
+| EOD flatness, tax CSV, contract-note fee diff, `ML-03` IV log | [`.agents/skills/tradejack-postmarket-audit/SKILL.md`](.agents/skills/tradejack-postmarket-audit/SKILL.md) | `scripts/audit_contract_note.py`, `scripts/summarize_iv_gate_log.py` |
 
 ## 3. Rules for Changing Python Code & Parameters Around Live Trading
 

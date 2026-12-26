@@ -160,6 +160,12 @@ def _add_session_args(cmd: argparse.ArgumentParser, *, include_mode: bool) -> No
         help="Square off open legs on Ctrl+C/SIGTERM (default leaves exchange SL intact)",
     )
     cmd.add_argument(
+        "--max-combined-premium-inr",
+        type=float,
+        default=20_000.0,
+        help="Hard cap on combined CE+PE entry premium in INR (default 20000)",
+    )
+    cmd.add_argument(
         "--capital-inr",
         type=float,
         default=0.0,
@@ -195,8 +201,8 @@ def _add_session_args(cmd: argparse.ArgumentParser, *, include_mode: bool) -> No
     cmd.add_argument(
         "--entry-limit-slippage-bps",
         type=int,
-        default=50,
-        help="Marketable LIMIT buy buffer above ask in bps (default 50)",
+        default=100,
+        help="Marketable LIMIT buy buffer above ask in bps (default 100)",
     )
     cmd.add_argument(
         "--exit-order-type",
@@ -362,7 +368,10 @@ def _add_strategy_args(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument("--offset-mode", choices=("points", "percent"), default="points")
     cmd.add_argument("--offset-value", type=float, default=500.0)
     cmd.add_argument("--sl-pct", type=float, default=0.50)
+    cmd.add_argument("--sl-limit-buffer-bps", type=int, default=500)
     cmd.add_argument("--tp-multiplier", type=float, default=None)
+    cmd.add_argument("--trail-activate-pct", type=float, default=None)
+    cmd.add_argument("--trail-distance-pct", type=float, default=0.25)
     cmd.add_argument("--expiry-squareoff", default="12:00:00")
     cmd.add_argument("--squareoff", default="15:10:00")
     cmd.add_argument("--stagnation-sec", type=int, default=None)
@@ -548,6 +557,24 @@ def _validate_fy_tag(fy: str) -> str:
     return fy
 
 
+def _validate_session_numeric_args(args: argparse.Namespace) -> None:
+    for label, val in (
+        ("--capital-inr", args.capital_inr),
+        ("--max-daily-loss-inr", args.max_daily_loss_inr),
+        ("--max-combined-premium-inr", args.max_combined_premium_inr),
+        ("--dyn-max-entry-price-inr", args.dyn_max_entry_price_inr),
+        ("--dyn-min-entry-price-inr", args.dyn_min_entry_price_inr),
+    ):
+        if not math.isfinite(val):
+            raise ValueError(f"{label} must be finite, got {val}")
+    if args.max_combined_premium_inr <= 0:
+        raise ValueError("--max-combined-premium-inr must be > 0")
+    if args.capital_inr < 0:
+        raise ValueError("--capital-inr must be >= 0")
+    if args.use_rms_cash and args.capital_inr > 0:
+        raise ValueError("--use-rms-cash and --capital-inr are mutually exclusive")
+
+
 def _build_session_configs(
     args: argparse.Namespace,
     *,
@@ -557,18 +584,7 @@ def _build_session_configs(
 ) -> tuple[StrategyConfig, RiskConfig, CapitalSizingConfig | None, MoveGateConfig | None]:
     if args.allow_reentry and args.max_trades < 2:
         raise ValueError("--allow-reentry requires --max-trades >= 2")
-    for label, val in (
-        ("--capital-inr", args.capital_inr),
-        ("--max-daily-loss-inr", args.max_daily_loss_inr),
-        ("--dyn-max-entry-price-inr", args.dyn_max_entry_price_inr),
-        ("--dyn-min-entry-price-inr", args.dyn_min_entry_price_inr),
-    ):
-        if not math.isfinite(val):
-            raise ValueError(f"{label} must be finite, got {val}")
-    if args.capital_inr < 0:
-        raise ValueError("--capital-inr must be >= 0")
-    if args.use_rms_cash and args.capital_inr > 0:
-        raise ValueError("--use-rms-cash and --capital-inr are mutually exclusive")
+    _validate_session_numeric_args(args)
     mg_csv = args.move_gate_csv.strip() if args.move_gate_csv is not None else None
     if args.move_gate_csv is not None and not mg_csv:
         raise ValueError("--move-gate-csv cannot be empty or whitespace")
@@ -603,7 +619,10 @@ def _build_session_configs(
         balance_premium_max_steps=args.balance_premium_max_steps,
         balance_premium_max_skew_bps=args.balance_premium_max_skew_bps,
         sl_pct=args.sl_pct,
+        sl_limit_buffer_bps=args.sl_limit_buffer_bps,
         tp_multiplier=args.tp_multiplier,
+        trail_activate_pct=args.trail_activate_pct,
+        trail_distance_pct=args.trail_distance_pct,
         expiry_day_squareoff_ist=args.expiry_squareoff,
         squareoff_ist=args.squareoff,
         stagnation_check_sec=args.stagnation_sec,
@@ -624,6 +643,7 @@ def _build_session_configs(
         require_static_ip_for_live=is_live,
         max_trades_per_day=args.max_trades,
         max_daily_loss_paise=round(args.max_daily_loss_inr * 100),
+        max_combined_premium_paise=round(args.max_combined_premium_inr * 100),
         kill_switch_file=args.kill_switch_file,
     )
     sizing_cfg: CapitalSizingConfig | None = None
@@ -1135,7 +1155,10 @@ def _run_backtest_cmd(args: argparse.Namespace) -> int:
         balance_premium_max_steps=args.balance_premium_max_steps,
         balance_premium_max_skew_bps=args.balance_premium_max_skew_bps,
         sl_pct=args.sl_pct,
+        sl_limit_buffer_bps=args.sl_limit_buffer_bps,
         tp_multiplier=args.tp_multiplier,
+        trail_activate_pct=args.trail_activate_pct,
+        trail_distance_pct=args.trail_distance_pct,
         expiry_day_squareoff_ist=args.expiry_squareoff,
         squareoff_ist=args.squareoff,
         stagnation_check_sec=args.stagnation_sec,

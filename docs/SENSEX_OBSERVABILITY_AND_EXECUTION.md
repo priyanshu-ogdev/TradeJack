@@ -1,6 +1,6 @@
 # Sensex Real-Time Observability, Order Mechanics & Execution Reference
 
-Everything verified live against **Angel One SmartAPI `v2`** (`https://apiconnect-v2.angelone.in`, SDK `smartapi-python 1.5.5`), **`data/scrip_master_bfo.json`**, and **TradeJack** source code.
+SmartAPI endpoint reference for Angel One (`v1` IPv4 `https://apiconnect.angelone.in` by default; dual-stack `v2` IPv6 `https://apiconnect-v2.angelone.in` verified live when `ANGEL_USE_IPV6_ENDPOINT=true`, SDK `smartapi-python 1.5.5`), **`data/scrip_master_bfo.json`**, and **TradeJack** source code.
 
 ---
 
