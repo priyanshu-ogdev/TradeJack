@@ -23,6 +23,7 @@ from algotrader.costs import compute_order_charges_paise, round_to_tick
 from algotrader.dynamic_entry import WatchStatus
 from algotrader.dynamic_pair import DynamicPairCoordinator, DynamicPairState, PairStatus
 from algotrader.ledger import LedgerMode, TradeLedger
+from algotrader.limit_ladder import resolve_reference_price_paise, select_ladder_price_paise
 from algotrader.models import (
     EntryQuotes,
     ExitReason,
@@ -66,7 +67,7 @@ from algotrader.strategy import StrangleEngine
 logger = logging.getLogger(__name__)
 _OR5_START_SEC = 9 * 3600 + 15 * 60
 _OR5_END_SEC = 9 * 3600 + 20 * 60
-_OR5_LATE_START_SEC = 9 * 3600 + 16 * 60
+_OR5_LATE_START_SEC = 9 * 3600 + 15 * 60 + 5
 _ONE_SEC_NS = 1_000_000_000
 _CANCEL_ALERT_NS = 5_000_000_000
 _FUNDS_CACHE_TTL_NS = 5_000_000_000
@@ -170,6 +171,7 @@ class TradingSessionRunner:
         self._health = SessionHealthStats()
         self._last_poll_ns = 0
         self._last_reconcile_ns = 0
+        self._last_stuck_cancel_reconcile_ns = 0
         self._last_rest_poll_ns = 0
         self._last_funds_ns = 0
         self._cached_funds_cash_paise = 0
@@ -193,8 +195,53 @@ class TradingSessionRunner:
         )
         self._pair_state: DynamicPairState | None = None
         self._init_move_gate()
+        self._restore_gate_decision()
         self._state = self._restore_and_reconcile()
         self._restore_dynamic_pair()
+
+    def _restore_gate_decision(self) -> None:
+        if self._move_gate_cfg is None or self._store is None:
+            return
+        try:
+            loaded = self._store.load_gate_decision(self._trade_date)
+        except (OSError, ValueError) as exc:
+            self._health.record_alert(f"GATE_RESTORE_FAILED: {exc}")
+            logger.warning("Failed loading persisted gate decision: %s", exc)
+            return
+        if loaded is not None:
+            self._gate_decision = loaded
+
+    def _sync_pair_order_ids_from_state(self) -> None:
+        pair = self._pair_state
+        if self._pair_coord is None or pair is None:
+            return
+        ce_leg, pe_leg = self._state.ce_leg, self._state.pe_leg
+        if (
+            ce_leg is not None
+            and pe_leg is not None
+            and ce_leg.status is not LegStatus.ENTRY_PENDING
+            and pe_leg.status is not LegStatus.ENTRY_PENDING
+        ):
+            self._pair_state = None
+            self._save_pair_state()
+            return
+        updated = pair
+        changed = False
+        for side, w, leg in (
+            (OptionType.CE, pair.ce_watch, ce_leg),
+            (OptionType.PE, pair.pe_watch, pe_leg),
+        ):
+            if (
+                leg is not None
+                and leg.status is LegStatus.ENTRY_PENDING
+                and w.order_id is None
+                and leg.entry_order_id is not None
+            ):
+                updated = self._pair_coord.attach_order_id(updated, side, leg.entry_order_id)
+                changed = True
+        if changed:
+            self._pair_state = updated
+            self._save_pair_state()
 
     def _restore_dynamic_pair(self) -> None:
         if self._pair_coord is None or self._store is None:
@@ -207,6 +254,7 @@ class TradingSessionRunner:
             return
         if loaded_pair is not None:
             self._pair_state = self._pair_coord.reset_monotonic_timers(loaded_pair)
+            self._sync_pair_order_ids_from_state()
 
     def _save_pair_state(self) -> None:
         if self._store is None:
@@ -324,29 +372,35 @@ class TradingSessionRunner:
             PairStatus.BOTH_FILLED,
             PairStatus.ABORTED,
         ):
-            if (
-                self._pair_state.status is PairStatus.ABORTED
-                and self._state.phase is StranglePhase.ENTERING
-            ):
-                self._state = replace(
-                    self._state,
-                    phase=StranglePhase.CLOSED,
-                    last_exit_reason=ExitReason.ORPHAN_UNWIND,
-                )
+            if self._pair_state.status is PairStatus.ABORTED:
+                self._close_unfilled_pair_legs(self._pair_state)
+                ce_l, pe_l = self._state.ce_leg, self._state.pe_leg
+                if (
+                    ce_l is not None
+                    and pe_l is not None
+                    and ce_l.status is LegStatus.CLOSED
+                    and pe_l.status is LegStatus.CLOSED
+                ):
+                    next_phase = (
+                        StranglePhase.HALTED
+                        if self._state.phase is StranglePhase.HALTED
+                        else StranglePhase.CLOSED
+                    )
+                    self._state = replace(
+                        self._state,
+                        phase=next_phase,
+                        last_exit_reason=ExitReason.ORPHAN_UNWIND,
+                    )
+                elif self._state.phase is StranglePhase.ENTERING:
+                    self._state = replace(
+                        self._state,
+                        phase=StranglePhase.EXITING,
+                        last_exit_reason=ExitReason.ORPHAN_UNWIND,
+                    )
             self._pair_state = None
         self._save_pair_state()
 
-    def _maybe_unwind_pair_orphan(self, ts_ns: int) -> None:
-        pair = self._pair_state
-        if pair is None or pair.status is not PairStatus.UNWINDING_ORPHAN:
-            return
-        unfilled_settled = all(
-            w.status in (WatchStatus.FILLED, WatchStatus.CANCELLED, WatchStatus.EXPIRED)
-            for w in (pair.ce_watch, pair.pe_watch)
-        )
-        if not unfilled_settled:
-            return
-        # Close any confirmed-unfilled watch leg in StrangleState so phase reaches CLOSED.
+    def _close_unfilled_pair_legs(self, pair: DynamicPairState) -> None:
         for side, w in ((OptionType.CE, pair.ce_watch), (OptionType.PE, pair.pe_watch)):
             leg = self._state.ce_leg if side is OptionType.CE else self._state.pe_leg
             if (
@@ -363,6 +417,19 @@ class TradingSessionRunner:
                     if side is OptionType.CE
                     else replace(self._state, pe_leg=closed_leg)
                 )
+
+    def _maybe_unwind_pair_orphan(self, ts_ns: int) -> None:
+        pair = self._pair_state
+        if pair is None or pair.status is not PairStatus.UNWINDING_ORPHAN:
+            return
+        unfilled_settled = all(
+            w.status in (WatchStatus.FILLED, WatchStatus.CANCELLED, WatchStatus.EXPIRED)
+            for w in (pair.ce_watch, pair.pe_watch)
+        )
+        if not unfilled_settled:
+            return
+        # Close any confirmed-unfilled watch leg in StrangleState so phase reaches CLOSED.
+        self._close_unfilled_pair_legs(pair)
         self._state, sq_ints = self._engine.force_squareoff(self._state, ExitReason.ORPHAN_UNWIND)
         if sq_ints:
             self._dispatch_resilient(self._state, sq_ints, ts_ns)
@@ -579,6 +646,22 @@ class TradingSessionRunner:
             return target
 
         self._reconcile_needed = False
+        now_rearm_ns = time.monotonic_ns()
+        for leg_side in (OptionType.CE, OptionType.PE):
+            leg = reconciled.ce_leg if leg_side is OptionType.CE else reconciled.pe_leg
+            if (
+                leg is not None
+                and leg.status is LegStatus.EXIT_PENDING
+                and leg.exit_order_is_limit
+                and leg.exit_order_id is not None
+                and leg.exit_order_sent_ns < 0
+            ):
+                rearmed = replace(leg, exit_order_sent_ns=now_rearm_ns)
+                reconciled = (
+                    replace(reconciled, ce_leg=rearmed)
+                    if leg_side is OptionType.CE
+                    else replace(reconciled, pe_leg=rearmed)
+                )
         if reconciled.phase is StranglePhase.HALTED and reconciled.halt_reason:
             self._health.record_alert(f"HALTED: {reconciled.halt_reason}")
         if allow_repairs and repair_intents:
@@ -628,6 +711,7 @@ class TradingSessionRunner:
         prev = self._state
         kill_active = self._risk.is_kill_switch_active(force=True)
         self._state = self._reconcile_state_snapshot(self._state, allow_repairs=not kill_active)
+        self._sync_pair_order_ids_from_state()
         if kill_active and self._state.phase is not StranglePhase.HALTED:
             self._state, sq_intents = self._engine.force_squareoff(
                 self._state, ExitReason.KILL_SWITCH
@@ -862,7 +946,11 @@ class TradingSessionRunner:
         kill_active: bool = False,
     ) -> bool:
         if leg.status is LegStatus.CLOSED:
-            return True
+            return not (
+                intent.intent_type is IntentType.CANCEL_ORDER
+                and intent.order_id is not None
+                and intent.order_id == leg.pending_cancel_order_id
+            )
         if intent.intent_type is IntentType.PLACE_ENTRY:
             return (
                 kill_active
@@ -887,7 +975,12 @@ class TradingSessionRunner:
                 or leg.pending_cancel_order_id is not None
             )
         if intent.intent_type is IntentType.CANCEL_ORDER:
-            active_ids = (leg.entry_order_id, leg.sl_order_id, leg.exit_order_id)
+            active_ids = (
+                leg.entry_order_id,
+                leg.sl_order_id,
+                leg.exit_order_id,
+                leg.pending_cancel_order_id,
+            )
             return intent.order_id is None or intent.order_id not in active_ids
         return False
 
@@ -972,7 +1065,11 @@ class TradingSessionRunner:
         ts = time.monotonic_ns() if now_ns is None else now_ns
         tracked: list[str] = []
         for leg in (self._state.ce_leg, self._state.pe_leg):
-            if leg is None or leg.status is LegStatus.CLOSED:
+            if leg is None:
+                continue
+            if leg.status is LegStatus.CLOSED:
+                if leg.pending_cancel_order_id:
+                    tracked.append(leg.pending_cancel_order_id)
                 continue
             tracked.extend(
                 oid
@@ -998,6 +1095,64 @@ class TradingSessionRunner:
         self._repair_missing_exchange_orders(ts)
         self._persist_structural_change(prev_state)
 
+    def _build_repair_exit_intent(
+        self,
+        leg_side: OptionType,
+        leg: LegPosition,
+        now_ns: int,
+    ) -> OrderIntent:
+        if leg.sl_order_id is not None:
+            return OrderIntent(
+                intent_type=IntentType.CANCEL_ORDER,
+                leg_side=leg_side,
+                contract=leg.contract,
+                transaction_type=Side.SELL,
+                variety=OrderVariety.STOPLOSS,
+                order_type=OrderType.STOPLOSS_LIMIT,
+                qty=leg.qty,
+                order_id=leg.sl_order_id,
+                reason=leg.exit_reason or ExitReason.SL_REJECTED_EXIT,
+            )
+        if self._cfg.allow_raw_market_orders:
+            exit_type, exit_px = OrderType.MARKET, 0
+        else:
+            quote = self._quotes.get(leg.contract.token)
+            fresh = quote is not None and not self._is_quote_stale(now_ns, quote.ts_ns)
+            ref_px = (
+                resolve_reference_price_paise(
+                    Side.SELL,
+                    bid_paise=quote.bid_paise if (fresh and quote) else 0,
+                    ltp_paise=quote.ltp_paise if (fresh and quote) else 0,
+                )
+                or leg.entry_price_paise
+                or leg.contract.tick_size_paise
+            )
+            exit_type, exit_px = select_ladder_price_paise(
+                Side.SELL,
+                ref_px,
+                leg.exit_ladder_step,
+                leg.contract.tick_size_paise,
+                self._cfg.limit_ladder,
+                is_entry=False,
+            )
+            updated_leg = replace(leg, exit_order_is_limit=(exit_type is OrderType.LIMIT))
+            self._state = (
+                replace(self._state, ce_leg=updated_leg)
+                if leg_side is OptionType.CE
+                else replace(self._state, pe_leg=updated_leg)
+            )
+        return OrderIntent(
+            intent_type=IntentType.EXIT_MARKET,
+            leg_side=leg_side,
+            contract=leg.contract,
+            transaction_type=Side.SELL,
+            variety=OrderVariety.NORMAL,
+            order_type=exit_type,
+            qty=leg.qty,
+            price_paise=exit_px,
+            reason=leg.exit_reason or ExitReason.MANUAL,
+        )
+
     def _repair_missing_exchange_orders(self, now_ns: int) -> None:
         if self._reconcile_needed or self._state.phase is StranglePhase.HALTED:
             return
@@ -1012,10 +1167,15 @@ class TradingSessionRunner:
                 and leg.pending_cancel_sent_ns >= 0
                 and (now_ns - leg.pending_cancel_sent_ns) >= _CANCEL_ALERT_NS
             ):
-                self._health.record_alert(
-                    f"STUCK_CANCEL: {leg.contract.symbol} {leg.pending_cancel_order_id}"
-                )
-                self._reconcile_needed = True
+                if (
+                    self._last_stuck_cancel_reconcile_ns == 0
+                    or (now_ns - self._last_stuck_cancel_reconcile_ns) >= _CANCEL_ALERT_NS
+                ):
+                    self._last_stuck_cancel_reconcile_ns = now_ns
+                    self._health.record_alert(
+                        f"STUCK_CANCEL: {leg.contract.symbol} {leg.pending_cancel_order_id}"
+                    )
+                    self._reconcile_needed = True
                 continue
             if (
                 leg.status is LegStatus.EXIT_PENDING
@@ -1024,29 +1184,7 @@ class TradingSessionRunner:
                 and not self._pending.has_key(leg_side, IntentType.EXIT_MARKET)
                 and not self._pending.has_key(leg_side, IntentType.EMERGENCY_UNWIND)
             ):
-                if leg.sl_order_id is not None:
-                    intent = OrderIntent(
-                        intent_type=IntentType.CANCEL_ORDER,
-                        leg_side=leg_side,
-                        contract=leg.contract,
-                        transaction_type=Side.SELL,
-                        variety=OrderVariety.STOPLOSS,
-                        order_type=OrderType.STOPLOSS_LIMIT,
-                        qty=leg.qty,
-                        order_id=leg.sl_order_id,
-                        reason=leg.exit_reason or ExitReason.SL_REJECTED_EXIT,
-                    )
-                else:
-                    intent = OrderIntent(
-                        intent_type=IntentType.EXIT_MARKET,
-                        leg_side=leg_side,
-                        contract=leg.contract,
-                        transaction_type=Side.SELL,
-                        variety=OrderVariety.NORMAL,
-                        order_type=OrderType.MARKET,
-                        qty=leg.qty,
-                        reason=leg.exit_reason or ExitReason.MANUAL,
-                    )
+                intent = self._build_repair_exit_intent(leg_side, leg, now_ns)
                 self._dispatch_resilient(self._state, (intent,), now_ns)
                 continue
             if (
@@ -1224,12 +1362,26 @@ class TradingSessionRunner:
                 self._health.gap_escalations += 1
                 self._dispatch_resilient(self._state, gap_intents, refreshed_ns)
             self._check_mtm_daily_loss(refreshed_ns)
-        if not self._reconcile_needed:
+        if not self._reconcile_needed and (
+            self._state.phase is not StranglePhase.HALTED
+            or self._state.halt_reason in ("", ExitReason.KILL_SWITCH)
+        ):
             self._state, esc_intents = self._engine.check_limit_order_escalations(
                 self._state, refreshed_ns
             )
             if esc_intents:
                 self._dispatch_resilient(self._state, esc_intents, refreshed_ns)
+
+    def _cancel_dynamic_pair_on_kill(self, now_ns: int) -> None:
+        if self._reconcile_needed or self._pair_coord is None or self._pair_state is None:
+            return
+        prev_pair = self._pair_state
+        self._pair_state, cancel_ints = self._pair_coord.force_cancel_pair(
+            prev_pair, reason="KILL_SWITCH"
+        )
+        if cancel_ints:
+            self._dispatch_pair_intents(cancel_ints, now_ns, prev_pair=prev_pair)
+        self._maybe_unwind_pair_orphan(now_ns)
 
     def drain_queue(self, now_ist_sec: int | None = None) -> None:
         prev_state = self._state
@@ -1243,13 +1395,7 @@ class TradingSessionRunner:
         now_ns = time.monotonic_ns()
         kill_active = self._risk.is_kill_switch_active(force=True)
         if kill_active:
-            if self._pair_coord is not None and self._pair_state is not None:
-                prev_pair = self._pair_state
-                self._pair_state, cancel_ints = self._pair_coord.force_cancel_pair(
-                    prev_pair, reason="KILL_SWITCH"
-                )
-                if cancel_ints:
-                    self._dispatch_pair_intents(cancel_ints, now_ns, prev_pair=prev_pair)
+            self._cancel_dynamic_pair_on_kill(now_ns)
             if not self._reconcile_needed and not self._has_queued_exit(self._state):
                 self._state, intents = self._engine.force_squareoff(
                     self._state, ExitReason.KILL_SWITCH
@@ -1346,8 +1492,19 @@ class TradingSessionRunner:
             reason=reason,
         )
 
+    def _save_gate_decision(self) -> None:
+        if self._store is None or self._gate_decision is None:
+            return
+        try:
+            self._store.save_gate_decision(self._gate_decision)
+        except OSError as exc:
+            self._health.record_alert(f"GATE_SAVE_FAILED: {exc}")
+            logger.warning("Failed persisting gate decision: %s", exc)
+
     def _evaluate_or5_decision(self) -> None:
         assert self._move_gate_cfg is not None  # noqa: S101 — guarded by caller
+        if self._gate_decision is not None:
+            return
         if self._trade_date.weekday() in self._move_gate_cfg.skip_weekdays:
             self._gate_decision = LiveGateDecision(
                 trade_date=self._trade_date,
@@ -1359,18 +1516,22 @@ class TradingSessionRunner:
                 train_days=0,
                 reason="SKIPPED_WEEKDAY",
             )
+            self._save_gate_decision()
             return
         if self._gate_load_reason is not None and self._prepared_gate is None:
             self._gate_decision = self._missing_gate_decision(self._gate_load_reason)
+            self._save_gate_decision()
             return
         if self._gate_history is None:
             self._gate_decision = self._missing_gate_decision("NO_HISTORY_DATA")
+            self._save_gate_decision()
             return
         if not self._or5_prices:
             self._gate_decision = self._missing_gate_decision("NO_OR5_DATA")
             return
         if self._prepared_gate is None:
             self._gate_decision = self._missing_gate_decision("INSUFFICIENT_HISTORY")
+            self._save_gate_decision()
             return
         if (
             len(self._or5_prices) < 2
@@ -1404,6 +1565,7 @@ class TradingSessionRunner:
             logger.warning("Move-gate scoring failed: %s", exc)
             self._gate_decision = self._missing_gate_decision("SCORE_FAILED")
             return
+        self._save_gate_decision()
         logger.info(
             "Move-gate decision: allow=%s p=%.3f exp=%.1fbps reason=%s",
             self._gate_decision.allow_trade,
@@ -1436,6 +1598,13 @@ class TradingSessionRunner:
         return out
 
     def _feed_broker_option_tick(self, tick: Tick) -> None:
+        self._engine.record_tick_ltp(
+            tick.token,
+            tick.ltp_paise,
+            bid_paise=tick.bid_paise,
+            ts_ns=tick.ts_ns,
+            is_rest_fallback=tick.is_rest_fallback,
+        )
         update_depth = getattr(self._broker, "update_depth", None)
         if callable(update_depth):
             if tick.is_rest_fallback:
@@ -1455,7 +1624,14 @@ class TradingSessionRunner:
             if pair_ints:
                 self._dispatch_pair_intents(pair_ints, tick.ts_ns, prev_pair=prev_pair)
             self._maybe_unwind_pair_orphan(tick.ts_ns)
-            return
+            matching_handed_off = any(
+                leg is not None
+                and leg.contract.token == tick.token
+                and leg.status in (LegStatus.OPEN, LegStatus.EXIT_PENDING)
+                for leg in (self._state.ce_leg, self._state.pe_leg)
+            )
+            if not matching_handed_off:
+                return
         prev_legs = self._snapshot_open_legs()
         self._state, intents = self._engine.on_option_tick(self._state, tick)
         if intents:
@@ -1475,9 +1651,13 @@ class TradingSessionRunner:
         if self._risk.is_kill_switch_active():
             if tick.token != self._spot_token:
                 self._feed_broker_option_tick(tick)
-            self._state, intents = self._engine.force_squareoff(self._state, ExitReason.KILL_SWITCH)
-            if intents:
-                self._dispatch_resilient(self._state, intents, tick.ts_ns)
+            self._cancel_dynamic_pair_on_kill(tick.ts_ns)
+            if not self._reconcile_needed and not self._has_queued_exit(self._state):
+                self._state, intents = self._engine.force_squareoff(
+                    self._state, ExitReason.KILL_SWITCH
+                )
+                if intents:
+                    self._dispatch_resilient(self._state, intents, tick.ts_ns)
             self._persist_structural_change(prev_state)
             return
 
@@ -1547,6 +1727,16 @@ class TradingSessionRunner:
 
     def _entry_buy_price(self, quote: Tick, tick_size_paise: int) -> int:
         px = quote.ask_paise or quote.ltp_paise
+        if not self._cfg.allow_raw_market_orders:
+            _, limit_px = select_ladder_price_paise(
+                Side.BUY,
+                px,
+                0,
+                tick_size_paise,
+                self._cfg.limit_ladder,
+                is_entry=True,
+            )
+            return limit_px
         if self._cfg.entry_order_type == "LIMIT":
             return round_to_tick(
                 px + (px * self._cfg.entry_limit_slippage_bps) // 10_000,

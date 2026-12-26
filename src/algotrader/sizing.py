@@ -313,6 +313,12 @@ def slice_intent(intent: OrderIntent) -> tuple[OrderIntent, ...]:
         raise ValueError(
             "Cannot slice an intent bound to an existing order_id; modify/cancel per child order"
         )
+    max_suffix_len = len(f"S{len(slices)}")
+    if intent.order_tag and len(intent.order_tag) + max_suffix_len > 19:
+        raise ValueError(
+            f"order_tag {intent.order_tag!r} leaves insufficient room for slice suffix "
+            f"(max base len {19 - max_suffix_len})"
+        )
     return tuple(
         OrderIntent(
             intent_type=intent.intent_type,
@@ -326,11 +332,7 @@ def slice_intent(intent: OrderIntent) -> tuple[OrderIntent, ...]:
             trigger_paise=intent.trigger_paise,
             order_id=intent.order_id,
             reason=intent.reason,
-            order_tag=(
-                f"{intent.order_tag[: max(0, 19 - len(f'S{idx}'))]}S{idx}"
-                if intent.order_tag
-                else ""
-            ),
+            order_tag=f"{intent.order_tag}S{idx}" if intent.order_tag else "",
         )
         for idx, sq in enumerate(slices, start=1)
     )

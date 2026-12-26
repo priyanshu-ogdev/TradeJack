@@ -305,7 +305,8 @@ def test_paper_broker_buy_stop_limit_and_broker_sliced_submission() -> None:
     assert [i.qty for i in slice_intent(big)] == [1000, 1000, 400]
     res = broker.submit_sliced_intent(big, ts_ns=1_000)
     assert res.order_ids == ("SLICE_1", "SLICE_2")
-    assert res.submitted_qty == 2000 and res.failed_qty == 400
+    assert res.submitted_qty == 2000 and res.ambiguous_qty == 400 and res.failed_qty == 0
+    assert res.error_type == "BrokerAmbiguousOrderError"
     assert res.error is not None and "slice 3" in res.error
 
 

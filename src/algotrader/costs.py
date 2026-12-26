@@ -84,7 +84,11 @@ def compute_order_charges_breakdown(
     *,
     include_flat_brokerage: bool = True,
 ) -> ChargeBreakdown:
-    """Compute itemized integer BSE options charges (paise) for accounting & tax ledgers."""
+    """Compute itemized integer BSE options charges (paise) for accounting & tax ledgers.
+
+    Note: STT and stamp duty use per-order floor-paise integer division; actual broker
+    contract notes apply day-level nearest-rupee rounding.
+    """
     if turnover_paise <= 0:
         return ChargeBreakdown()
     brokerage = config.brokerage_per_order_paise if include_flat_brokerage else 0

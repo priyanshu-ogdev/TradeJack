@@ -70,27 +70,40 @@ class TokenBucketRateLimiter:
         self._timestamps: deque[int] = deque()
         self._lock = threading.Lock()
 
+    @property
+    def max_ops(self) -> int:
+        return self._max_ops
+
     def _evict_expired_locked(self, now_ns: int) -> None:
         cutoff = now_ns - _ONE_SEC_NS
         while self._timestamps and self._timestamps[0] <= cutoff:
             self._timestamps.popleft()
 
-    def try_acquire(self, tokens: int = 1) -> bool:
+    def try_acquire(self, tokens: int = 1, *, reserve_headroom: int = 0) -> bool:
         if tokens <= 0:
             raise ValueError("tokens must be >= 1")
-        if tokens > self._max_ops:
+        if reserve_headroom < 0:
+            raise ValueError("reserve_headroom must be >= 0")
+        cap = max(0, self._max_ops - reserve_headroom)
+        if tokens > cap:
             return False
         with self._lock:
             now_ns = self._clock_ns()
             self._evict_expired_locked(now_ns)
-            if len(self._timestamps) + tokens > self._max_ops:
+            if len(self._timestamps) + tokens > cap:
                 return False
             self._timestamps.extend([now_ns] * tokens)
             return True
 
-    def acquire_or_raise(self, tokens: int = 1, max_wait_sec: float = 0.0) -> None:
+    def acquire_or_raise(
+        self,
+        tokens: int = 1,
+        max_wait_sec: float = 0.0,
+        *,
+        reserve_headroom: int = 0,
+    ) -> None:
         deadline_ns = self._clock_ns() + round(max_wait_sec * _ONE_SEC_NS)
-        while not self.try_acquire(tokens):
+        while not self.try_acquire(tokens, reserve_headroom=reserve_headroom):
             if max_wait_sec <= 0.0 or self._clock_ns() >= deadline_ns:
                 raise RateLimitExceeded(f"Order rate limit exceeded (max_ops={self._max_ops}/sec)")
             time.sleep(0.025)

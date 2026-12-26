@@ -65,6 +65,7 @@ class StrategyConfig:
     limit_ladder: LimitLadderConfig = field(default_factory=LimitLadderConfig)
     entry_mode: Literal["immediate", "dynamic_buy_stop"] = "immediate"
     dynamic_pair: DynamicPairConfig | None = None
+    ltp_max_age_ns: int = 10_000_000_000
 
     # Precomputed integer hot-path thresholds (derived in __post_init__).
     entry_start_sec: int = field(init=False)
@@ -183,8 +184,8 @@ class StrategyConfig:
             raise ValueError("trail_distance_pct must be in (0, 1)")
         if self.trail_step_ticks < 1 or self.max_exit_retries < 1:
             raise ValueError("trail_step_ticks >= 1 and max_exit_retries >= 1 required")
-        if self.trail_modify_cooldown_ns < 0:
-            raise ValueError("trail_modify_cooldown_ns must be >= 0")
+        if self.trail_modify_cooldown_ns < 0 or self.ltp_max_age_ns < 0:
+            raise ValueError("trail_modify_cooldown_ns and ltp_max_age_ns must be >= 0")
         if self.reentry_cooldown_sec < 0 or self.max_order_qty <= 0:
             raise ValueError("reentry_cooldown_sec >= 0 and max_order_qty > 0 required")
         if self.exit_order_type not in ("MARKET", "LIMIT") or not (

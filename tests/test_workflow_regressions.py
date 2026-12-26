@@ -182,16 +182,24 @@ def test_exit_pending_sl_cancel_deadlock_and_urgent_limit_escalation() -> None:
     )
     halted, kill_intents = engine.force_squareoff(resting, ExitReason.KILL_SWITCH)
     assert halted.phase is StranglePhase.HALTED
-    assert [i.intent_type for i in kill_intents] == [
-        IntentType.CANCEL_ORDER,
-        IntentType.EMERGENCY_UNWIND,
-    ]
-    assert kill_intents[1].order_type is OrderType.MARKET
+    # BS-HIGH-8: emit CANCEL_ORDER only first so a resting LIMIT exit cannot double-SELL.
+    assert [i.intent_type for i in kill_intents] == [IntentType.CANCEL_ORDER]
+    assert halted.ce_leg is not None and halted.ce_leg.pending_cancel_order_id == "EX_LIM"
+
+    # Once resting LIMIT exit is confirmed cancelled, escalate to EMERGENCY_UNWIND MARKET.
+    halted_after_cancel, unwind_intents = engine.on_order_update(
+        halted, OrderUpdate("EX_LIM", ce.token, OrderStatus.CANCELLED, 0, 0, 2_500)
+    )
+    assert len(unwind_intents) == 1
+    assert unwind_intents[0].intent_type is IntentType.EMERGENCY_UNWIND
+    assert unwind_intents[0].order_type is OrderType.MARKET
 
     # Once market exit ID is attached, repeating KILL_SWITCH must not re-emit duplicate cancel
     from algotrader.models import OrderSlot
 
-    halted_with_id = engine.attach_order_id(halted, OptionType.CE, "EX_KILL", OrderSlot.EXIT)
+    halted_with_id = engine.attach_order_id(
+        halted_after_cancel, OptionType.CE, "EX_KILL", OrderSlot.EXIT
+    )
     _, dup_intents = engine.force_squareoff(halted_with_id, ExitReason.KILL_SWITCH)
     assert dup_intents == ()
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # TradeJack — Oracle Cloud Always Free (ap-mumbai-1) WireGuard Split-Tunnel Bootstrap
 # Run on a fresh Ubuntu 22.04/24.04 VM with a Reserved Public IPv4 attached.
-# Usage: sudo bash server-setup.sh [WG_PORT]
+# Usage: sudo bash server-setup.sh [WG_PORT] [CLIENT_PUBLIC_KEY]
 set -euo pipefail
 
 WG_PORT="${1:-51820}"
@@ -68,9 +68,15 @@ if [[ ! -f "${WG_DIR}/server_private.key" ]]; then
   wg genkey | tee "${WG_DIR}/server_private.key" | wg pubkey > "${WG_DIR}/server_public.key"
 fi
 if [[ -n "${CLIENT_PUB_ARG}" ]]; then
+  if ! [[ "${CLIENT_PUB_ARG}" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+    echo "ERROR: CLIENT_PUBLIC_KEY must be a valid 44-char base64 WireGuard public key" >&2
+    exit 1
+  fi
   CLIENT_PUB="${CLIENT_PUB_ARG}"
   CLIENT_PRIV="<GENERATE_ON_WINDOWS_CLIENT>"
 else
+  echo "WARNING [SEC-07]: No CLIENT_PUBLIC_KEY supplied; generating client key on VM." >&2
+  echo "WARNING [SEC-07]: After download, run: sudo rm -f ${WG_DIR}/client_private.key /root/tradejack-mumbai.conf" >&2
   if [[ ! -f "${WG_DIR}/client_private.key" ]]; then
     wg genkey | tee "${WG_DIR}/client_private.key" | wg pubkey > "${WG_DIR}/client_public.key"
   fi

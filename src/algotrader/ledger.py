@@ -267,9 +267,14 @@ class TradeLedger:
         mode: LedgerMode | None = None,
         strict: bool = False,
     ) -> TaxSummary:
+        """Aggregate FY P&L & ICAI turnover (charges use per-leg floor paise approximation)."""
         if strict and self.count_corrupt_lines() > 0:
             raise ValueError(f"Ledger {self._path} contains corrupt lines")
         entries = self.load_entries(fy=fy, mode=mode)
+        if mode is None:
+            modes = sorted({e.mode for e in entries})
+            if len(modes) > 1:
+                logger.warning("Mixing multiple ledger modes %s in %s summary", modes, fy)
         return TaxSummary(
             financial_year=fy,
             total_legs=len(entries),
@@ -297,6 +302,10 @@ class TradeLedger:
         if strict and self.count_corrupt_lines() > 0:
             raise ValueError(f"Ledger {self._path} contains corrupt lines")
         entries = self.load_entries(fy=fy, mode=mode)
+        if mode is None:
+            modes = sorted({e.mode for e in entries})
+            if len(modes) > 1:
+                logger.warning("Mixing multiple ledger modes %s in CSV export %s", modes, dest_path)
         target = Path(dest_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         col_names = [f.name for f in fields(LedgerEntry)]

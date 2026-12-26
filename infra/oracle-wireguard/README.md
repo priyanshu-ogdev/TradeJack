@@ -24,23 +24,28 @@ Keeps **TradeJack** running 100% locally on your Windows laptop while routing **
 
 ---
 
-## Step 2 — Bootstrap WireGuard on the VM
+## Step 2 — Bootstrap WireGuard on the VM (Recommended: Local Client Keygen)
 
-Copy and run [server-setup.sh](server-setup.sh) on the VM:
+Generate your **client keypair locally on Windows** first so the client private key never leaves your laptop:
+
+1. In **WireGuard for Windows**, click **Add Tunnel → Add empty tunnel...** and copy the shown **Public key** (`<CLIENT_PUBLIC_KEY>`).
+2. Copy and run [server-setup.sh](server-setup.sh) on the VM with that public key:
 
 ```powershell
 # From your Windows PC (PowerShell):
 scp -i "$HOME\.ssh\tradejack-oci.key" D:\AlgoTrader\infra\oracle-wireguard\server-setup.sh ubuntu@<ORACLE_RESERVED_IP>:~/
-ssh -i "$HOME\.ssh\tradejack-oci.key" ubuntu@<ORACLE_RESERVED_IP> "sudo bash ~/server-setup.sh 51820"
+ssh -i "$HOME\.ssh\tradejack-oci.key" ubuntu@<ORACLE_RESERVED_IP> "sudo bash ~/server-setup.sh 51820 <CLIENT_PUBLIC_KEY>"
 ```
 
-Download the generated client config securely, then delete it from the VM:
+Download the generated client config template (contains `<GENERATE_ON_WINDOWS_CLIENT>` — paste your local private key inside WireGuard for Windows), then delete it from the VM:
 
 ```powershell
 scp -i "$HOME\.ssh\tradejack-oci.key" ubuntu@<ORACLE_RESERVED_IP>:/root/tradejack-mumbai.conf "$HOME\Downloads\tradejack-mumbai.conf"
 # (If root scp is disabled, copy via sudo: ssh ... "sudo cat /root/tradejack-mumbai.conf" > "$HOME\Downloads\tradejack-mumbai.conf")
-ssh -i "$HOME\.ssh\tradejack-oci.key" ubuntu@<ORACLE_RESERVED_IP> "sudo rm -f /root/tradejack-mumbai.conf"
+ssh -i "$HOME\.ssh\tradejack-oci.key" ubuntu@<ORACLE_RESERVED_IP> "sudo rm -f /root/tradejack-mumbai.conf /etc/wireguard/client_private.key"
 ```
+
+*(If you omit `<CLIENT_PUBLIC_KEY>`, the script falls back to VM-side keygen with a `[SEC-07]` warning — always delete `/etc/wireguard/client_private.key` too after importing.)*
 
 ---
 

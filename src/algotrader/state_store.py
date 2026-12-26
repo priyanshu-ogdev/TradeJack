@@ -15,6 +15,7 @@ from typing import TypedDict
 from algotrader.config import CostConfig, StrategyConfig
 from algotrader.costs import compute_order_charges_paise, compute_sl_limit_paise, round_to_tick
 from algotrader.dynamic_pair import DynamicPairState, pair_from_dict, pair_to_dict
+from algotrader.limit_ladder import select_ladder_price_paise
 from algotrader.models import (
     ExitReason,
     IntentType,
@@ -29,6 +30,7 @@ from algotrader.models import (
     StranglePhase,
     StrangleState,
 )
+from algotrader.move_gate import LiveGateDecision
 
 
 class OrderBookRow(TypedDict, total=False):
@@ -39,6 +41,40 @@ class OrderBookRow(TypedDict, total=False):
 
 
 _MAX_STATE_FILE_BYTES = 16 * 1024 * 1024
+_BLOCKING_EXIT_REASONS = (
+    ExitReason.ORPHAN_UNWIND,
+    ExitReason.SL_REJECTED_EXIT,
+    ExitReason.KILL_SWITCH,
+)
+
+
+def _safe_exit_pricing(
+    leg: LegPosition,
+    strategy_config: StrategyConfig,
+) -> tuple[OrderType, int]:
+    if strategy_config.allow_raw_market_orders:
+        return OrderType.MARKET, 0
+    ref_px = (
+        leg.entry_price_paise
+        or leg.highest_ltp_paise
+        or leg.sl_trigger_paise
+        or leg.contract.tick_size_paise
+    )
+    return select_ladder_price_paise(
+        Side.SELL,
+        ref_px,
+        leg.exit_ladder_step,
+        leg.contract.tick_size_paise,
+        strategy_config.limit_ladder,
+        is_entry=False,
+    )
+
+
+def _sl_variety_from_row(row: Mapping[str, object] | None) -> OrderVariety:
+    if row is None:
+        return OrderVariety.STOPLOSS
+    var_str = str(row.get("variety") or "STOPLOSS").strip().upper()
+    return OrderVariety.NORMAL if var_str == "NORMAL" else OrderVariety.STOPLOSS
 
 
 def _safe_float(raw: object) -> float:
@@ -235,6 +271,66 @@ class JsonStateStore:
             raise ValueError("Persisted dynamic pair root must be a JSON object")
         return pair_from_dict(raw)
 
+    def _gate_path(self) -> Path:
+        return self._path.with_name(f"{self._path.stem}_gate.json")
+
+    def save_gate_decision(self, decision: LiveGateDecision) -> None:
+        target = self._gate_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {
+                "trade_date": decision.trade_date.isoformat(),
+                "threshold_bps": decision.threshold_bps,
+                "cutoff": decision.cutoff,
+                "p_move": decision.p_move,
+                "expected_excursion_bps": decision.expected_excursion_bps,
+                "allow_trade": decision.allow_trade,
+                "train_days": decision.train_days,
+                "reason": decision.reason,
+            },
+            separators=(",", ":"),
+        )
+        fd, tmp_name = tempfile.mkstemp(
+            dir=target.parent,
+            prefix=f".{target.name}.{os.getpid()}.{threading.get_ident()}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def load_gate_decision(self, trade_date: date) -> LiveGateDecision | None:
+        target = self._gate_path()
+        if not target.exists():
+            return None
+        if target.stat().st_size > _MAX_STATE_FILE_BYTES:
+            raise ValueError(
+                f"Gate decision file {target} exceeds max size {_MAX_STATE_FILE_BYTES}"
+            )
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise ValueError("Persisted gate decision root must be a JSON object")
+        dec_date = date.fromisoformat(str(raw["trade_date"]))
+        if dec_date != trade_date:
+            return None
+        return LiveGateDecision(
+            trade_date=dec_date,
+            threshold_bps=int(str(raw["threshold_bps"])),
+            cutoff=float(str(raw["cutoff"])),
+            p_move=float(str(raw["p_move"])),
+            expected_excursion_bps=float(str(raw["expected_excursion_bps"])),
+            allow_trade=bool(raw["allow_trade"]),
+            train_days=int(str(raw["train_days"])),
+            reason=str(raw["reason"]),
+        )
+
     def load(self) -> StrangleState | None:
         if not self._path.exists():
             return None
@@ -333,7 +429,7 @@ def _reconcile_pending_entry(
                 if state_phase is StranglePhase.HALTED
                 else (leg.exit_reason or ExitReason.ORPHAN_UNWIND)
             )
-            unwound = replace(
+            base_unwound = replace(
                 leg,
                 qty=effective_qty,
                 entry_price_paise=avg_px,
@@ -345,14 +441,17 @@ def _reconcile_pending_entry(
                 entry_filled_value_paise=new_val,
                 buy_order_count=buy_ord_cnt,
             )
+            exit_type, exit_px = _safe_exit_pricing(base_unwound, strategy_config)
+            unwound = replace(base_unwound, exit_order_is_limit=(exit_type is OrderType.LIMIT))
             intent = OrderIntent(
                 intent_type=IntentType.EMERGENCY_UNWIND,
                 leg_side=leg_side,
                 contract=leg.contract,
                 transaction_type=Side.SELL,
                 variety=OrderVariety.NORMAL,
-                order_type=OrderType.MARKET,
+                order_type=exit_type,
                 qty=effective_qty,
+                price_paise=exit_px,
                 reason=reason,
             )
             return unwound, [intent], charges, ""
@@ -399,9 +498,14 @@ def _reconcile_pending_entry(
     return leg, [], 0, ""
 
 
-def _build_repair_intents(leg: LegPosition, leg_side: OptionType) -> list[OrderIntent]:
+def _build_repair_intents(
+    leg: LegPosition,
+    leg_side: OptionType,
+    strategy_config: StrategyConfig,
+    orders_by_id: Mapping[str, Mapping[str, object]],
+) -> tuple[LegPosition, list[OrderIntent]]:
     if leg.status is LegStatus.OPEN and leg.sl_order_id is None and leg.sl_trigger_paise > 0:
-        return [
+        return leg, [
             OrderIntent(
                 intent_type=IntentType.PLACE_SL,
                 leg_side=leg_side,
@@ -417,34 +521,41 @@ def _build_repair_intents(leg: LegPosition, leg_side: OptionType) -> list[OrderI
         ]
     if leg.status is LegStatus.EXIT_PENDING and leg.exit_order_id is None:
         if leg.pending_cancel_order_id is not None:
-            return []
+            return leg, []
         if leg.sl_order_id is not None:
-            return [
+            sl_variety = _sl_variety_from_row(orders_by_id.get(leg.sl_order_id))
+            return leg, [
                 OrderIntent(
                     intent_type=IntentType.CANCEL_ORDER,
                     leg_side=leg_side,
                     contract=leg.contract,
                     transaction_type=Side.SELL,
-                    variety=OrderVariety.STOPLOSS,
-                    order_type=OrderType.STOPLOSS_LIMIT,
+                    variety=sl_variety,
+                    order_type=(
+                        OrderType.STOPLOSS_LIMIT
+                        if sl_variety is OrderVariety.STOPLOSS
+                        else OrderType.LIMIT
+                    ),
                     qty=leg.qty,
                     order_id=leg.sl_order_id,
                     reason=leg.exit_reason or ExitReason.SL_REJECTED_EXIT,
                 )
             ]
-        return [
+        exit_type, exit_px = _safe_exit_pricing(leg, strategy_config)
+        return replace(leg, exit_order_is_limit=(exit_type is OrderType.LIMIT)), [
             OrderIntent(
                 intent_type=IntentType.EXIT_MARKET,
                 leg_side=leg_side,
                 contract=leg.contract,
                 transaction_type=Side.SELL,
                 variety=OrderVariety.NORMAL,
-                order_type=OrderType.MARKET,
+                order_type=exit_type,
                 qty=leg.qty,
+                price_paise=exit_px,
                 reason=leg.exit_reason or ExitReason.MANUAL,
             )
         ]
-    return []
+    return leg, []
 
 
 def _reconcile_complete_exit_row(
@@ -493,6 +604,8 @@ def _reconcile_complete_exit_row(
             closed_exit_value_paise=cum_val,
             sl_order_id=None if is_sl else leg.sl_order_id,
             exit_order_id=None if not is_sl else leg.exit_order_id,
+            exit_order_is_limit=False if not is_sl else leg.exit_order_is_limit,
+            exit_order_sent_ns=-1 if not is_sl else leg.exit_order_sent_ns,
             # Reset per-order cumulative trackers when retiring a finished partial order ID.
             sl_filled_qty=0 if is_sl else leg.sl_filled_qty,
             sl_filled_value_paise=0 if is_sl else leg.sl_filled_value_paise,
@@ -511,6 +624,8 @@ def _reconcile_complete_exit_row(
         sl_order_id=None,
         closed_exit_qty=cum_qty,
         closed_exit_value_paise=cum_val,
+        exit_order_is_limit=False,
+        exit_order_sent_ns=-1,
         sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
         sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
         exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
@@ -549,6 +664,8 @@ def _reconcile_cancelled_exit_row(
             else replace(
                 leg,
                 exit_order_id=None,
+                exit_order_is_limit=False,
+                exit_order_sent_ns=-1,
                 exit_filled_qty=0,
                 exit_filled_value_paise=0,
                 pending_cancel_order_id=None
@@ -583,6 +700,8 @@ def _reconcile_cancelled_exit_row(
             sl_order_id=None,
             closed_exit_qty=cum_qty,
             closed_exit_value_paise=cum_val,
+            exit_order_is_limit=False,
+            exit_order_sent_ns=-1,
             sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
             sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
             exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
@@ -600,6 +719,8 @@ def _reconcile_cancelled_exit_row(
         closed_exit_value_paise=cum_val,
         sl_order_id=None if is_sl else leg.sl_order_id,
         exit_order_id=None if not is_sl else leg.exit_order_id,
+        exit_order_is_limit=False if not is_sl else leg.exit_order_is_limit,
+        exit_order_sent_ns=-1 if not is_sl else leg.exit_order_sent_ns,
         # Reset per-order cumulative trackers when retiring a cancelled partial order ID.
         sl_filled_qty=0 if is_sl else leg.sl_filled_qty,
         sl_filled_value_paise=0 if is_sl else leg.sl_filled_value_paise,
@@ -630,6 +751,69 @@ def _reconcile_cancelled_exit_row(
         else []
     )
     return updated, cancel_intents, False, pnl_delta, charges
+
+
+def _reconcile_partial_open_exit_row(
+    leg: LegPosition,
+    oid: str,
+    row: Mapping[str, object],
+    reason: ExitReason,
+    cost_config: CostConfig,
+) -> tuple[LegPosition, bool, int, int]:
+    fill_qty = _safe_int(row.get("filledshares"))
+    is_sl = oid == leg.sl_order_id
+    already = leg.sl_filled_qty if is_sl else leg.exit_filled_qty
+    prev_val = leg.sl_filled_value_paise if is_sl else leg.exit_filled_value_paise
+    delta_fill = max(0, fill_qty - already)
+    avg_px = round(_safe_float(row.get("averageprice")) * 100)
+    if delta_fill <= 0 or avg_px <= 0:
+        return leg, False, 0, 0
+    partial_qty = min(delta_fill, leg.qty)
+    new_ord_qty = already + partial_qty
+    new_ord_val = fill_qty * avg_px if fill_qty == new_ord_qty else prev_val + partial_qty * avg_px
+    val_delta = max(0, new_ord_val - prev_val)
+    pnl_delta = val_delta - partial_qty * leg.entry_price_paise
+    charges = compute_order_charges_paise(
+        Side.SELL, val_delta, cost_config, include_flat_brokerage=(already == 0)
+    )
+    new_sell_cnt = leg.sell_order_count + (1 if already == 0 else 0)
+    remaining = leg.qty - partial_qty
+    cum_qty = leg.closed_exit_qty + partial_qty
+    cum_val = leg.closed_exit_value_paise + val_delta
+    if remaining <= 0:
+        closed = replace(
+            leg,
+            qty=cum_qty,
+            status=LegStatus.CLOSED,
+            exit_order_id=oid,
+            exit_price_paise=cum_val // cum_qty if cum_qty > 0 else avg_px,
+            exit_reason=reason,
+            sl_order_id=None,
+            closed_exit_qty=cum_qty,
+            closed_exit_value_paise=cum_val,
+            exit_order_is_limit=False,
+            exit_order_sent_ns=-1,
+            sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
+            sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
+            exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
+            exit_filled_value_paise=new_ord_val if not is_sl else leg.exit_filled_value_paise,
+            pending_cancel_order_id=None,
+            sell_order_count=new_sell_cnt,
+        )
+        return closed, True, pnl_delta, charges
+    updated = replace(
+        leg,
+        qty=remaining,
+        exit_price_paise=cum_val // cum_qty if cum_qty > 0 else avg_px,
+        closed_exit_qty=cum_qty,
+        closed_exit_value_paise=cum_val,
+        sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
+        sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
+        exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
+        exit_filled_value_paise=new_ord_val if not is_sl else leg.exit_filled_value_paise,
+        sell_order_count=new_sell_cnt,
+    )
+    return updated, False, pnl_delta, charges
 
 
 def _sync_exit_orders(
@@ -665,8 +849,19 @@ def _sync_exit_orders(
             total_chg += chg_d
             if is_closed or cancel_int:
                 return leg, cancel_int, is_closed, total_pnl, total_chg
-        elif status_str == "open" and oid == leg.sl_order_id and not leg.sl_triggered:
-            leg = replace(leg, sl_triggered=True)
+        elif status_str == "open":
+            leg, is_closed, pnl_d, chg_d = _reconcile_partial_open_exit_row(
+                leg, oid, row, reason, cost_config
+            )
+            total_pnl += pnl_d
+            total_chg += chg_d
+            if is_closed:
+                return leg, [], True, total_pnl, total_chg
+            if oid == leg.sl_order_id and not leg.sl_triggered:
+                breach_ns = (
+                    leg.sl_breached_ts_ns if leg.sl_breached_ts_ns >= 0 else time.monotonic_ns()
+                )
+                leg = replace(leg, sl_triggered=True, sl_breached_ts_ns=breach_ns)
     return leg, [], False, total_pnl, total_chg
 
 
@@ -704,35 +899,55 @@ def _reconcile_leg(
     if reset_monotonic_timers:
         # Reset monotonic timers ONLY after restart/reboot (never on in-process periodic reconcile).
         cancel_ns = -1 if leg.pending_cancel_sent_ns >= 0 else leg.pending_cancel_sent_ns
-        leg = replace(leg, sl_breached_ts_ns=-1, pending_cancel_sent_ns=cancel_ns)
+        exit_ns = -1 if leg.exit_order_sent_ns >= 0 else leg.exit_order_sent_ns
+        leg = replace(
+            leg,
+            sl_breached_ts_ns=-1,
+            pending_cancel_sent_ns=cancel_ns,
+            exit_order_sent_ns=exit_ns,
+        )
     leg, sync_intents, is_closed, total_pnl, total_chg = _sync_exit_orders(
         leg, leg_side, sl_row, exit_row, cost_config
     )
     if is_closed or sync_intents:
         return leg, sync_intents, total_pnl, total_chg, ""
-    return leg, _build_repair_intents(leg, leg_side), total_pnl, total_chg, ""
+    repaired_leg, repairs = _build_repair_intents(leg, leg_side, strategy_config, orders_by_id)
+    return repaired_leg, repairs, total_pnl, total_chg, ""
 
 
 def _unwind_orphan_intents(
     leg: LegPosition,
     leg_side: OptionType,
+    strategy_config: StrategyConfig,
+    orders_by_id: Mapping[str, Mapping[str, object]],
 ) -> tuple[LegPosition, list[OrderIntent]]:
     intents: list[OrderIntent] = []
     if leg.sl_order_id is not None:
+        sl_variety = _sl_variety_from_row(orders_by_id.get(leg.sl_order_id))
         intents.append(
             OrderIntent(
                 intent_type=IntentType.CANCEL_ORDER,
                 leg_side=leg_side,
                 contract=leg.contract,
                 transaction_type=Side.SELL,
-                variety=OrderVariety.STOPLOSS,
-                order_type=OrderType.STOPLOSS_LIMIT,
+                variety=sl_variety,
+                order_type=(
+                    OrderType.STOPLOSS_LIMIT
+                    if sl_variety is OrderVariety.STOPLOSS
+                    else OrderType.LIMIT
+                ),
                 qty=leg.qty,
                 order_id=leg.sl_order_id,
                 reason=ExitReason.ORPHAN_UNWIND,
             )
         )
-    unwound = replace(leg, status=LegStatus.EXIT_PENDING, exit_reason=ExitReason.ORPHAN_UNWIND)
+    exit_type, exit_px = _safe_exit_pricing(leg, strategy_config)
+    unwound = replace(
+        leg,
+        status=LegStatus.EXIT_PENDING,
+        exit_reason=ExitReason.ORPHAN_UNWIND,
+        exit_order_is_limit=(exit_type is OrderType.LIMIT),
+    )
     intents.append(
         OrderIntent(
             intent_type=IntentType.EMERGENCY_UNWIND,
@@ -740,8 +955,9 @@ def _unwind_orphan_intents(
             contract=leg.contract,
             transaction_type=Side.SELL,
             variety=OrderVariety.NORMAL,
-            order_type=OrderType.MARKET,
+            order_type=exit_type,
             qty=leg.qty,
+            price_paise=exit_px,
             reason=ExitReason.ORPHAN_UNWIND,
         )
     )
@@ -753,14 +969,20 @@ def _handle_orphan_legs(
     pe_leg: LegPosition | None,
     ce_intents: list[OrderIntent],
     pe_intents: list[OrderIntent],
+    strategy_config: StrategyConfig,
+    orders_by_id: Mapping[str, Mapping[str, object]],
 ) -> tuple[LegPosition | None, LegPosition | None, list[OrderIntent], list[OrderIntent]]:
     if ce_leg is None or pe_leg is None:
         return ce_leg, pe_leg, ce_intents, pe_intents
     if ce_leg.status is LegStatus.OPEN and pe_leg.status is LegStatus.CLOSED and pe_leg.qty == 0:
-        ce_leg, unwind = _unwind_orphan_intents(ce_leg, OptionType.CE)
+        ce_leg, unwind = _unwind_orphan_intents(
+            ce_leg, OptionType.CE, strategy_config, orders_by_id
+        )
         return ce_leg, pe_leg, unwind, pe_intents
     if pe_leg.status is LegStatus.OPEN and ce_leg.status is LegStatus.CLOSED and ce_leg.qty == 0:
-        pe_leg, unwind = _unwind_orphan_intents(pe_leg, OptionType.PE)
+        pe_leg, unwind = _unwind_orphan_intents(
+            pe_leg, OptionType.PE, strategy_config, orders_by_id
+        )
         return ce_leg, pe_leg, ce_intents, unwind
     if (
         ce_leg.status is LegStatus.ENTRY_PENDING
@@ -875,8 +1097,18 @@ def reconcile_with_broker_snapshot(
         reset_monotonic_timers=reset_monotonic_timers,
     )
     ce_leg, pe_leg, ce_intents, pe_intents = _handle_orphan_legs(
-        ce_leg, pe_leg, ce_intents, pe_intents
+        ce_leg, pe_leg, ce_intents, pe_intents, cfg, orders_by_id
     )
+    last_reason = state.last_exit_reason
+    for prev_l, cur_l in ((state.ce_leg, ce_leg), (state.pe_leg, pe_leg)):
+        if (
+            cur_l is not None
+            and cur_l.status is LegStatus.CLOSED
+            and (prev_l is None or prev_l.status is not LegStatus.CLOSED)
+            and cur_l.exit_reason is not None
+            and last_reason not in _BLOCKING_EXIT_REASONS
+        ):
+            last_reason = cur_l.exit_reason
     halt_reason = ce_halt or pe_halt or state.halt_reason
     next_phase = _resolve_reconciled_phase(
         state.phase, ce_leg, pe_leg, halted=bool(ce_halt or pe_halt)
@@ -891,4 +1123,5 @@ def reconcile_with_broker_snapshot(
         charges_paise=state.charges_paise + ce_chg + pe_chg,
         halt_reason=halt_reason,
         entry_ts_ns=0 if reset_monotonic_timers else state.entry_ts_ns,
+        last_exit_reason=last_reason,
     ), tuple(ce_intents + pe_intents)

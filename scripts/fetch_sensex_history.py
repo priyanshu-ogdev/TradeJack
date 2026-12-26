@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import csv
 import importlib
+import math
 import os
 import re
 import tempfile
@@ -84,16 +85,65 @@ def _fetch_chunk(
     raise RuntimeError(f"Rate-limit retries exhausted for {start_d}..{end_d}")
 
 
+_REQUIRED_CSV_COLS = ("timestamp", "open", "high", "low", "close", "volume")
+
+
+def _validate_candle_row(
+    ts: object,
+    o_raw: object,
+    h_raw: object,
+    lo_raw: object,
+    c_raw: object,
+    v_raw: object,
+) -> tuple[str, float, float, float, float, float] | None:
+    ts_str = str(ts).strip()
+    if not ts_str:
+        return None
+    try:
+        datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        o, h, lo, c, v = (
+            float(str(o_raw)),
+            float(str(h_raw)),
+            float(str(lo_raw)),
+            float(str(c_raw)),
+            float(str(v_raw)),
+        )
+    except ValueError:
+        return None
+    if not all(math.isfinite(x) for x in (o, h, lo, c, v)):
+        return None
+    if lo <= 0 or v < 0 or lo > min(o, c) or h < max(o, c):
+        return None
+    return ts_str, o, h, lo, c, v
+
+
 def _load_existing_rows(
     out_path: Path,
 ) -> dict[str, tuple[object, object, object, object, object]]:
     rows_by_ts: dict[str, tuple[object, object, object, object, object]] = {}
     if not out_path.exists():
         return rows_by_ts
+    skipped = 0
     with out_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        for rec in csv.reader(handle):
-            if len(rec) >= 6 and rec[0] != "timestamp":
-                rows_by_ts[rec[0]] = (rec[1], rec[2], rec[3], rec[4], rec[5])
+        reader = csv.DictReader(handle)
+        headers = set(reader.fieldnames or ())
+        if not set(_REQUIRED_CSV_COLS).issubset(headers):
+            raise ValueError(f"Existing CSV {out_path} missing required columns: {headers}")
+        for rec in reader:
+            valid = _validate_candle_row(
+                rec["timestamp"],
+                rec["open"],
+                rec["high"],
+                rec["low"],
+                rec["close"],
+                rec["volume"],
+            )
+            if valid is None:
+                skipped += 1
+                continue
+            rows_by_ts[valid[0]] = valid[1:]
+    if skipped:
+        print(f"  WARNING: skipped {skipped} invalid existing rows in {out_path}")
     return rows_by_ts
 
 
@@ -171,9 +221,18 @@ def fetch_sensex_history(
             batch = _fetch_chunk(client, cur, chunk_end, interval, sleep_sec)
             if not batch and _has_weekday(cur, chunk_end):
                 print(f"  WARNING: empty weekday chunk {cur}..{chunk_end}")
+            skipped = 0
             for rec in batch:
-                if isinstance(rec, list) and len(rec) >= 6:
-                    rows_by_ts[str(rec[0])] = (rec[1], rec[2], rec[3], rec[4], rec[5])
+                if not isinstance(rec, list) or len(rec) < 6:
+                    skipped += 1
+                    continue
+                valid = _validate_candle_row(rec[0], rec[1], rec[2], rec[3], rec[4], rec[5])
+                if valid is None:
+                    skipped += 1
+                    continue
+                rows_by_ts[valid[0]] = valid[1:]
+            if skipped:
+                print(f"  WARNING: skipped {skipped} invalid API rows in {cur}..{chunk_end}")
             print(f"fetched {cur}..{chunk_end}: {len(batch)} rows (unique={len(rows_by_ts)})")
             cur = chunk_end + timedelta(days=1)
     finally:
@@ -201,6 +260,8 @@ def main() -> int:
     parser.add_argument("--merge", action="store_true", help="Merge into existing output CSV")
     args = parser.parse_args()
 
+    if not math.isfinite(args.sleep_sec) or args.sleep_sec < 0.0:
+        raise ValueError(f"--sleep-sec must be finite >= 0, got {args.sleep_sec}")
     count = fetch_sensex_history(
         date.fromisoformat(args.start),
         date.fromisoformat(args.end),

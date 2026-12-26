@@ -4,6 +4,7 @@ import argparse
 import ipaddress
 import logging
 import re
+import secrets
 import sys
 import threading
 import time
@@ -359,6 +360,8 @@ def _add_strategy_args(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument("--expiry-squareoff", default="12:00:00")
     cmd.add_argument("--squareoff", default="15:10:00")
     cmd.add_argument("--stagnation-sec", type=int, default=None)
+    cmd.add_argument("--balance-premium-max-steps", type=int, default=0)
+    cmd.add_argument("--balance-premium-max-skew-bps", type=int, default=2500)
 
 
 def run_parameter_sweep(
@@ -572,6 +575,8 @@ def _build_session_configs(
         lots=args.lots,
         otm_offset_mode=args.offset_mode,
         otm_offset_value=args.offset_value,
+        balance_premium_max_steps=args.balance_premium_max_steps,
+        balance_premium_max_skew_bps=args.balance_premium_max_skew_bps,
         sl_pct=args.sl_pct,
         tp_multiplier=args.tp_multiplier,
         expiry_day_squareoff_ist=args.expiry_squareoff,
@@ -763,7 +768,7 @@ def _build_exec_broker(
 ) -> tuple[PaperBroker | SmartAPIBroker, PaperBroker | None, LedgerMode]:
     if is_live:
         return live_feed, None, "LIVE"
-    run_tag = now_ist_datetime().strftime("S%H%M%S_")
+    run_tag = f"{now_ist_datetime().strftime('S%H%M%S_')}{secrets.token_hex(2)}_"
     sim_cfg = (
         PaperSimConfig(id_prefix=run_tag, reject_market_orders=args.sim_reject_market)
         if args.ideal_paper
@@ -1055,6 +1060,13 @@ def _run_tax_report(args: argparse.Namespace) -> int:
     )
     ledger = TradeLedger(args.ledger)
     corrupt = ledger.count_corrupt_lines()
+    if args.mode is None:
+        modes = sorted({e.mode for e in ledger.load_entries(fy=fy)})
+        if len(modes) > 1:
+            print(
+                f"warning=MIXED_LEDGER_MODES modes={','.join(modes)} fy={fy}",
+                file=sys.stderr,
+            )
     summary = ledger.summarize_fy(fy, mode=args.mode)
     if args.export_csv:
         ledger.export_csv(args.export_csv, fy=fy, mode=args.mode)
@@ -1079,6 +1091,8 @@ def _run_backtest_cmd(args: argparse.Namespace) -> int:
         lots=args.lots,
         otm_offset_mode=args.offset_mode,
         otm_offset_value=args.offset_value,
+        balance_premium_max_steps=args.balance_premium_max_steps,
+        balance_premium_max_skew_bps=args.balance_premium_max_skew_bps,
         sl_pct=args.sl_pct,
         tp_multiplier=args.tp_multiplier,
         expiry_day_squareoff_ist=args.expiry_squareoff,

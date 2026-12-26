@@ -287,13 +287,15 @@ class SensexScripMaster:
             min_option_premium_paise,
         )
         best_pair: tuple[OptionContract, OptionContract] = (base_ce, base_pe)
-        best_score: tuple[int, int] | None = None
-        for d_ce, cand_ce in ce_cands:
-            for d_pe, cand_pe in pe_cands:
+        best_score: tuple[int, int, int, int] | None = None
+        for d_ce, inw_ce, cand_ce in ce_cands:
+            for d_pe, inw_pe, cand_pe in pe_cands:
                 c_ltp = ltp_by_token[cand_ce.token]
                 p_ltp = ltp_by_token[cand_pe.token]
                 diff = abs(c_ltp - p_ltp)
-                score = (diff, d_ce + d_pe)
+                cand_skew_bps = (diff * 10_000) // max(c_ltp, p_ltp)
+                # Prefer relative skew balance, minimal drift, outward tie-break, smaller abs gap.
+                score = (cand_skew_bps, d_ce + d_pe, int(inw_ce) + int(inw_pe), diff)
                 if best_score is None or score < best_score:
                     best_score = score
                     best_pair = (cand_ce, cand_pe)
@@ -309,8 +311,8 @@ class SensexScripMaster:
         chain: dict[tuple[int, OptionType], OptionContract],
         ltp_by_token: Mapping[str, int],
         min_option_premium_paise: int = 0,
-    ) -> list[tuple[int, OptionContract]]:
-        candidates: list[tuple[int, OptionContract]] = []
+    ) -> list[tuple[int, bool, OptionContract]]:
+        candidates: list[tuple[int, bool, OptionContract]] = []
         floor_px = max(0, min_option_premium_paise)
         for delta in range(-max_steps, max_steps + 1):
             idx = base_idx + delta
@@ -326,7 +328,10 @@ class SensexScripMaster:
                 continue
             ltp = ltp_by_token.get(contract.token, 0)
             if ltp > 0 and ltp >= floor_px:
-                candidates.append((abs(delta), contract))
+                is_inward = (opt_type is OptionType.CE and delta < 0) or (
+                    opt_type is OptionType.PE and delta > 0
+                )
+                candidates.append((abs(delta), is_inward, contract))
         return candidates
 
     def _quoted_otm_candidates(

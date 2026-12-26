@@ -10,6 +10,7 @@ import os
 import queue
 import random
 import re
+import secrets
 import ssl
 import tempfile
 import threading
@@ -122,6 +123,8 @@ class SlicedOrderResult:
     submitted_qty: int
     failed_qty: int
     error: str | None = None
+    ambiguous_qty: int = 0
+    error_type: str = ""
 
 
 class _WsClientProtocol(Protocol):
@@ -645,6 +648,7 @@ class PaperBroker:
             TokenBucketRateLimiter(self._sim.max_ops) if self._sim.max_ops is not None else None
         )
         self._seq = 0
+        self._run_nonce = secrets.token_hex(2)
         self._last_order_id: str | None = None
         self._last_ticks: dict[str, Tick] = {}
         self._depth_bids: dict[str, tuple[DepthLevel, ...]] = {}
@@ -758,7 +762,11 @@ class PaperBroker:
 
     def _next_id(self, prefix: str) -> str:
         self._seq += 1
-        tag = f"{self._sim.id_prefix}{prefix}" if self._sim.id_prefix else prefix
+        tag = (
+            f"{self._sim.id_prefix}{prefix}"
+            if self._sim.id_prefix
+            else f"{prefix}_{self._run_nonce}"
+        )
         oid = f"{tag}_{self._seq}"
         self._last_order_id = oid
         return oid
@@ -1644,11 +1652,16 @@ class SmartAPIBroker:
                 self._feed_token = ""
                 self._ws_connected = False
 
-    def fetch_order_book(self) -> list[OrderBookRow]:
+    def _acquire_read(self, *, allow_reserved: bool = False) -> None:
+        self._read_limiter.acquire_or_raise(max_wait_sec=0.5)
+        headroom = 0 if allow_reserved else min(2, max(0, self._limiter.max_ops - 1))
+        self._limiter.acquire_or_raise(max_wait_sec=0.5, reserve_headroom=headroom)
+
+    def fetch_order_book(self, *, _allow_reserved: bool = False) -> list[OrderBookRow]:
         if self._client is None:
             return []
         try:
-            self._read_limiter.acquire_or_raise(max_wait_sec=0.5)
+            self._acquire_read(allow_reserved=_allow_reserved)
             resp = self._client.orderBook()
         except Exception as exc:
             raise classify_broker_exception(exc, "orderBook") from exc
@@ -1674,7 +1687,7 @@ class SmartAPIBroker:
         if self._client is None:
             return []
         try:
-            self._read_limiter.acquire_or_raise(max_wait_sec=0.5)
+            self._acquire_read()
             resp = getattr(self._client, method_name)()
         except Exception as exc:
             raise classify_broker_exception(exc, method_name) from exc
@@ -1691,7 +1704,7 @@ class SmartAPIBroker:
         if self._client is None:
             raise BrokerAuthError("SmartAPIBroker is not connected")
         try:
-            self._read_limiter.acquire_or_raise(max_wait_sec=0.5)
+            self._acquire_read()
             resp = self._client.rmsLimit()
         except Exception as exc:
             raise classify_broker_exception(exc, "rmsLimit") from exc
@@ -1733,7 +1746,7 @@ class SmartAPIBroker:
         if self._client is None:
             raise BrokerAuthError("SmartAPIBroker is not connected")
         try:
-            self._read_limiter.acquire_or_raise(max_wait_sec=0.5)
+            self._acquire_read()
             resp = self._client.ltpData(exchange, symbol, token)
         except Exception as exc:
             raise classify_broker_exception(exc, f"ltpData({symbol})") from exc
@@ -1777,7 +1790,12 @@ class SmartAPIBroker:
         if filled_qty < 0:
             filled_qty = 0
         variety_str = str(row.get("variety") or "NORMAL").upper()
-        variety = OrderVariety.STOPLOSS if variety_str == "STOPLOSS" else OrderVariety.NORMAL
+        ordertype_str = str(row.get("ordertype") or "").upper()
+        variety = (
+            OrderVariety.STOPLOSS
+            if (variety_str == "STOPLOSS" or ordertype_str in ("STOPLOSS_LIMIT", "STOPLOSS_MARKET"))
+            else OrderVariety.NORMAL
+        )
         is_terminal = status in (OrderStatus.COMPLETE, OrderStatus.REJECTED, OrderStatus.CANCELLED)
         is_partial_open = status is OrderStatus.OPEN and filled_qty > 0
         is_triggered_sl_open = status is OrderStatus.OPEN and variety is OrderVariety.STOPLOSS
@@ -1867,6 +1885,7 @@ class SmartAPIBroker:
             IntentType.EXIT_MARKET,
             IntentType.EMERGENCY_UNWIND,
             IntentType.PLACE_SL,
+            IntentType.MODIFY_SL,
         )
         for child in children:
             try:
@@ -1874,6 +1893,17 @@ class SmartAPIBroker:
                     self._ensure_static_ip()
                 self._limiter.acquire_or_raise(max_wait_sec=pace_wait_sec)
                 oid, child_upds = self._execute_child_intent(child)
+            except BrokerAmbiguousOrderError as exc:
+                return SlicedOrderResult(
+                    order_ids=tuple(order_ids),
+                    updates=tuple(updates),
+                    requested_qty=intent.qty,
+                    submitted_qty=submitted,
+                    failed_qty=max(0, intent.qty - submitted - child.qty),
+                    error=str(exc),
+                    ambiguous_qty=child.qty,
+                    error_type=type(exc).__name__,
+                )
             except (OSError, RuntimeError, ValueError) as exc:
                 return SlicedOrderResult(
                     order_ids=tuple(order_ids),
@@ -1882,6 +1912,7 @@ class SmartAPIBroker:
                     submitted_qty=submitted,
                     failed_qty=intent.qty - submitted,
                     error=str(exc),
+                    error_type=type(exc).__name__,
                 )
             if oid:
                 order_ids.append(oid)
@@ -1918,7 +1949,7 @@ class SmartAPIBroker:
         self._last_order_id = intent.order_id
         # Single orderBook() fetch per attempt; return terminal state immediately if present.
         for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
-            rows = self.fetch_order_book()
+            rows = self.fetch_order_book(_allow_reserved=True)
             matching = [r for r in rows if str(r.get("orderid") or "") == intent.order_id]
             if matching:
                 upd = self._row_to_order_update(

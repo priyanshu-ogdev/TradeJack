@@ -95,9 +95,11 @@ def _row_matches_slot(
     if str(row.get("transactiontype") or "").strip().upper() != side_str:
         return False
     row_variety = str(row.get("variety") or "NORMAL").strip().upper()
-    if is_sl and row_variety != "STOPLOSS":
+    row_ordertype = str(row.get("ordertype") or "").strip().upper()
+    is_sl_row = row_variety == "STOPLOSS" or row_ordertype in ("STOPLOSS_LIMIT", "STOPLOSS_MARKET")
+    if is_sl and not is_sl_row:
         return False
-    if not is_sl and slot_attr == "exit_order_id" and row_variety == "STOPLOSS":
+    if not is_sl and slot_attr == "exit_order_id" and is_sl_row:
         return False
     row_tag = _order_tag_of(row)
     if want_tag:
@@ -156,50 +158,140 @@ def _bfo_netqty_by_token(
     return out, other_prod
 
 
-def _tradebook_sell_vwap_by_token(
+def _tradebook_sell_stats_by_token(
     trade_book: Sequence[Mapping[str, object]],
-) -> dict[str, int]:
-    """Fallback sell VWAP per BFO token from tradeBook rows (handles lagging orderBook)."""
+) -> dict[str, tuple[int, int, frozenset[str]]]:
+    """Return token -> (total_sell_qty, total_sell_value_paise, distinct_order_ids)."""
     qty_by_tok: dict[str, int] = {}
     val_by_tok: dict[str, int] = {}
+    oids_by_tok: dict[str, set[str]] = {}
     for row in trade_book:
         tok = str(row.get("symboltoken") or "").strip()
         side = str(row.get("transactiontype") or "").strip().upper()
         if not tok or side != "SELL":
             continue
-        qty = _safe_int(row.get("fillsize"))
-        px = _safe_paise(row.get("fillprice"))
+        raw_qty = row.get("fillsize")
+        if raw_qty in (None, ""):
+            raw_qty = row.get("filledshares")
+        qty = _safe_int(raw_qty)
+        px = _safe_paise(row.get("fillprice") or row.get("averageprice") or row.get("price"))
         if qty <= 0 or px <= 0:
             continue
         qty_by_tok[tok] = qty_by_tok.get(tok, 0) + qty
         val_by_tok[tok] = val_by_tok.get(tok, 0) + qty * px
-    return {tok: val_by_tok[tok] // q for tok, q in qty_by_tok.items() if q > 0}
+        oid = str(row.get("orderid") or "").strip()
+        oids_by_tok.setdefault(tok, set()).add(oid or f"anon_{len(oids_by_tok.get(tok, ()))}")
+    return {
+        tok: (qty_by_tok[tok], val_by_tok[tok], frozenset(oids_by_tok.get(tok, ())))
+        for tok in qty_by_tok
+        if qty_by_tok[tok] > 0
+    }
 
 
-def _has_sell_trade_for_leg(
+def _match_sell_for_order_id(
+    leg: LegPosition,
+    oid: str,
+    trade_vwaps: dict[str, tuple[int, int]],
+) -> tuple[int, bool] | None:
+    if oid not in trade_vwaps:
+        return None
+    t_qty, t_vwap = trade_vwaps[oid]
+    is_sl = oid == leg.sl_order_id
+    already = leg.sl_filled_qty if is_sl else leg.exit_filled_qty
+    prev_val = leg.sl_filled_value_paise if is_sl else leg.exit_filled_value_paise
+    if t_qty - already < leg.qty:
+        return None
+    delta_val = t_qty * t_vwap - prev_val
+    if delta_val <= 0:
+        return None
+    return delta_val, (already == 0)
+
+
+def _match_sell_by_tags(
     leg: LegPosition,
     orders: Sequence[Mapping[str, object]],
     trade_vwaps: dict[str, tuple[int, int]],
-    sell_vwap_by_tok: dict[str, int],
-) -> int | None:
-    """Return corroborated sell exit VWAP from tradeBook/orderBook if present."""
-    for oid in (leg.exit_order_id, leg.sl_order_id):
-        if oid and oid in trade_vwaps:
-            return trade_vwaps[oid][1]
+) -> tuple[int, bool] | None:
+    want_tags = {t.strip().upper() for t in (leg.exit_tag, leg.sl_tag) if t.strip()}
+    if not want_tags:
+        return None
     for row in reversed(orders):
         if str(row.get("symboltoken") or "") != leg.contract.token:
             continue
         if str(row.get("transactiontype") or "").strip().upper() != "SELL":
             continue
+        if _order_tag_of(row) not in want_tags:
+            continue
         oid = str(row.get("orderid") or "").strip()
         if oid and oid in trade_vwaps:
-            return trade_vwaps[oid][1]
+            t_qty, t_vwap = trade_vwaps[oid]
+            if t_qty >= leg.qty:
+                return leg.qty * t_vwap, True
         status_str = str(row.get("status") or "").strip().lower()
-        if status_str == "complete" and _safe_int(row.get("filledshares")) > 0:
+        if status_str == "complete" and _safe_int(row.get("filledshares")) >= leg.qty:
             px = _safe_paise(row.get("averageprice"))
             if px > 0:
-                return px
-    return sell_vwap_by_tok.get(leg.contract.token)
+                return leg.qty * px, True
+    return None
+
+
+def _match_single_complete_sell_order(
+    leg: LegPosition,
+    orders: Sequence[Mapping[str, object]],
+) -> tuple[int, bool] | None:
+    complete_sells = [
+        row
+        for row in orders
+        if str(row.get("symboltoken") or "") == leg.contract.token
+        and str(row.get("transactiontype") or "").strip().upper() == "SELL"
+        and str(row.get("status") or "").strip().lower() == "complete"
+        and _safe_int(row.get("filledshares")) >= leg.qty
+        and _safe_paise(row.get("averageprice")) > 0
+    ]
+    if len(complete_sells) == 1:
+        return leg.qty * _safe_paise(complete_sells[0].get("averageprice")), True
+    return None
+
+
+def _match_sell_for_leg(
+    leg: LegPosition,
+    orders: Sequence[Mapping[str, object]],
+    trade_vwaps: dict[str, tuple[int, int]],
+    sell_stats_by_tok: dict[str, tuple[int, int, frozenset[str]]],
+    *,
+    trades_today: int,
+) -> tuple[int, bool] | None:
+    """Return (marginal_fill_val_paise, is_new_order) strictly avoiding cross-trade mixing."""
+    for oid in (leg.exit_order_id, leg.sl_order_id):
+        if oid:
+            matched = _match_sell_for_order_id(leg, oid, trade_vwaps)
+            if matched is not None:
+                return matched
+    tag_match = _match_sell_by_tags(leg, orders, trade_vwaps)
+    if tag_match is not None:
+        return tag_match
+    if trades_today > 1:
+        return None
+    stats = sell_stats_by_tok.get(leg.contract.token)
+    if stats is None:
+        return _match_single_complete_sell_order(leg, orders)
+    tok_qty, tok_val, tok_oids = stats
+    if len(tok_oids) != 1:
+        return None
+    if leg.closed_exit_qty > 0:
+        if tok_qty - leg.closed_exit_qty != leg.qty or tok_val <= leg.closed_exit_value_paise:
+            return None
+        return tok_val - leg.closed_exit_value_paise, False
+    return ((tok_val // tok_qty) * leg.qty, True) if (tok_qty >= leg.qty and tok_val > 0) else None
+
+
+def _sl_cancel_variety(orders: Sequence[Mapping[str, object]], sl_oid: str) -> OrderVariety:
+    for row in orders:
+        if str(row.get("orderid") or "").strip() == sl_oid:
+            if str(row.get("variety") or "").strip().upper() == "NORMAL":
+                return OrderVariety.NORMAL
+            break
+    return OrderVariety.STOPLOSS
 
 
 def _handle_flat_position_leg(
@@ -207,22 +299,30 @@ def _handle_flat_position_leg(
     leg_side: OptionType,
     orders: Sequence[Mapping[str, object]],
     trade_vwaps: dict[str, tuple[int, int]],
-    sell_vwap_by_tok: dict[str, int],
+    sell_stats_by_tok: dict[str, tuple[int, int, frozenset[str]]],
     cost_config: CostConfig,
+    *,
+    trades_today: int,
 ) -> tuple[LegPosition, list[OrderIntent], int, int, str]:
-    corroborated_px = _has_sell_trade_for_leg(leg, orders, trade_vwaps, sell_vwap_by_tok)
-    if corroborated_px is None:
-        # Explicit netqty==0 with no matching sell fill: halt instead of fabricating 0 P&L!
+    matched = _match_sell_for_leg(
+        leg, orders, trade_vwaps, sell_stats_by_tok, trades_today=trades_today
+    )
+    if matched is None:
+        # Explicit netqty==0 with no unambiguous matching sell fill: halt!
         return leg, [], 0, 0, "EXTERNAL_CLOSE_PRICE_UNKNOWN"
+    fill_val_delta, is_new_order = matched
+    corroborated_px = fill_val_delta // leg.qty if leg.qty > 0 else 0
     intents: list[OrderIntent] = []
+    pending_cancel_oid: str | None = leg.pending_cancel_order_id
     if leg.sl_order_id is not None:
+        pending_cancel_oid = leg.sl_order_id
         intents.append(
             OrderIntent(
                 intent_type=IntentType.CANCEL_ORDER,
                 leg_side=leg_side,
                 contract=leg.contract,
                 transaction_type=Side.SELL,
-                variety=OrderVariety.STOPLOSS,
+                variety=_sl_cancel_variety(orders, leg.sl_order_id),
                 order_type=OrderType.STOPLOSS_LIMIT,
                 qty=leg.qty,
                 order_id=leg.sl_order_id,
@@ -230,6 +330,7 @@ def _handle_flat_position_leg(
             )
         )
     if leg.exit_order_id is not None and leg.exit_order_is_limit:
+        pending_cancel_oid = pending_cancel_oid or leg.exit_order_id
         intents.append(
             OrderIntent(
                 intent_type=IntentType.CANCEL_ORDER,
@@ -243,12 +344,12 @@ def _handle_flat_position_leg(
                 reason=ExitReason.MANUAL,
             )
         )
-    pnl_delta = (
-        (corroborated_px - leg.entry_price_paise) * leg.qty if leg.entry_price_paise > 0 else 0
+    pnl_delta = fill_val_delta - leg.entry_price_paise * leg.qty if leg.entry_price_paise > 0 else 0
+    chg_delta = compute_order_charges_paise(
+        Side.SELL, fill_val_delta, cost_config, include_flat_brokerage=is_new_order
     )
-    chg_delta = compute_order_charges_paise(Side.SELL, leg.qty * corroborated_px, cost_config)
     cum_qty = leg.closed_exit_qty + leg.qty
-    cum_val = leg.closed_exit_value_paise + leg.qty * corroborated_px
+    cum_val = leg.closed_exit_value_paise + fill_val_delta
     closed = replace(
         leg,
         qty=cum_qty,
@@ -260,8 +361,10 @@ def _handle_flat_position_leg(
         closed_exit_qty=cum_qty,
         closed_exit_value_paise=cum_val,
         exit_order_is_limit=False,
-        pending_cancel_order_id=None,
-        sell_order_count=leg.sell_order_count + 1,
+        exit_order_sent_ns=-1,
+        # Preserve pending_cancel_order_id on CLOSED leg so transient cancel retries survive!
+        pending_cancel_order_id=pending_cancel_oid,
+        sell_order_count=leg.sell_order_count + (1 if is_new_order else 0),
     )
     return closed, intents, pnl_delta, chg_delta, ""
 
@@ -273,8 +376,10 @@ def _apply_position_crosscheck_for_leg(
     other_prod_tokens: set[str],
     orders: Sequence[Mapping[str, object]],
     trade_vwaps: dict[str, tuple[int, int]],
-    sell_vwap_by_tok: dict[str, int],
+    sell_stats_by_tok: dict[str, tuple[int, int, frozenset[str]]],
     cost_config: CostConfig,
+    *,
+    trades_today: int,
 ) -> tuple[LegPosition | None, list[OrderIntent], int, int, str]:
     if leg is None or leg.status is LegStatus.CLOSED or leg.status is LegStatus.ENTRY_PENDING:
         return leg, [], 0, 0, ""
@@ -291,7 +396,13 @@ def _apply_position_crosscheck_for_leg(
         return leg, [], 0, 0, ""
     if actual_net == 0:
         return _handle_flat_position_leg(
-            leg, leg_side, orders, trade_vwaps, sell_vwap_by_tok, cost_config
+            leg,
+            leg_side,
+            orders,
+            trade_vwaps,
+            sell_stats_by_tok,
+            cost_config,
+            trades_today=trades_today,
         )
     if actual_net > leg.qty:
         return leg, [], 0, 0, "POSITION_SIZE_MISMATCH"
@@ -315,7 +426,7 @@ def reconcile_full_broker_snapshot(
     costs = cost_config or CostConfig()
     netqty_by_tok, other_prod_tokens = _bfo_netqty_by_token(positions, product_type)
     trade_vwaps = _tradebook_vwap_by_order(trade_book)
-    sell_vwap_by_tok = _tradebook_sell_vwap_by_token(trade_book)
+    sell_stats_by_tok = _tradebook_sell_stats_by_token(trade_book)
     enriched_orders = _enrich_order_book_with_trades(order_book, trade_book)
 
     # Fresh-start / flat-state check: never enter on top of untracked live BFO positions.
@@ -352,8 +463,9 @@ def reconcile_full_broker_snapshot(
         other_prod_tokens,
         enriched_orders,
         trade_vwaps,
-        sell_vwap_by_tok,
+        sell_stats_by_tok,
         costs,
+        trades_today=reconciled.trades_today,
     )
     pe_leg, pe_pos_int, pe_pnl, pe_chg, pe_halt = _apply_position_crosscheck_for_leg(
         reconciled.pe_leg,
@@ -362,10 +474,17 @@ def reconcile_full_broker_snapshot(
         other_prod_tokens,
         enriched_orders,
         trade_vwaps,
-        sell_vwap_by_tok,
+        sell_stats_by_tok,
         costs,
+        trades_today=reconciled.trades_today,
     )
     if ce_halt or pe_halt:
+        # Apply any non-halting flat sibling state BEFORE emitting flat_cancels so cancel
+        # confirmation can NEVER trigger SL_REJECTED_EXIT naked short SELL!
+        next_ce = ce_leg if not ce_halt else reconciled.ce_leg
+        next_pe = pe_leg if not pe_halt else reconciled.pe_leg
+        pnl_add = (ce_pnl if not ce_halt else 0) + (pe_pnl if not pe_halt else 0)
+        chg_add = (ce_chg if not ce_halt else 0) + (pe_chg if not pe_halt else 0)
         flat_cancels = tuple(
             it
             for it in (ce_pos_int + pe_pos_int)
@@ -379,6 +498,10 @@ def reconcile_full_broker_snapshot(
             reconciled,
             phase=StranglePhase.HALTED,
             halt_reason=ce_halt or pe_halt,
+            ce_leg=next_ce,
+            pe_leg=next_pe,
+            realized_pnl_paise=reconciled.realized_pnl_paise + pnl_add,
+            charges_paise=reconciled.charges_paise + chg_add,
         ), flat_cancels
 
     # Suppress duplicate repair intents on legs already closed by position() sync.
@@ -396,6 +519,21 @@ def reconcile_full_broker_snapshot(
             and pe_leg.status is not LegStatus.CLOSED
         )
     )
+    last_reason = reconciled.last_exit_reason
+    for prev_l, cur_l in ((reconciled.ce_leg, ce_leg), (reconciled.pe_leg, pe_leg)):
+        if (
+            cur_l is not None
+            and cur_l.status is LegStatus.CLOSED
+            and (prev_l is None or prev_l.status is not LegStatus.CLOSED)
+            and cur_l.exit_reason is not None
+            and last_reason
+            not in (
+                ExitReason.ORPHAN_UNWIND,
+                ExitReason.SL_REJECTED_EXIT,
+                ExitReason.KILL_SWITCH,
+            )
+        ):
+            last_reason = cur_l.exit_reason
     final_phase = _compute_reconciled_phase(reconciled.phase, ce_leg, pe_leg)
     return replace(
         reconciled,
@@ -404,6 +542,7 @@ def reconcile_full_broker_snapshot(
         pe_leg=pe_leg,
         realized_pnl_paise=reconciled.realized_pnl_paise + ce_pnl + pe_pnl,
         charges_paise=reconciled.charges_paise + ce_chg + pe_chg,
+        last_exit_reason=last_reason,
     ), tuple(ce_pos_int + pe_pos_int) + kept_repairs
 
 

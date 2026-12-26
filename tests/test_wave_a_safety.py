@@ -318,7 +318,21 @@ def test_p0_07_08_pending_queue_coalescing_and_order_tag_len_19() -> None:
 
     base_tag = build_order_tag("2026-12-28", OptionType.CE, OrderSlot.ENTRY, 999, "abcd")
     assert len(base_tag) <= 15
-    big = OrderIntent(
+    big_ok = OrderIntent(
+        IntentType.PLACE_ENTRY,
+        OptionType.CE,
+        ce,
+        Side.BUY,
+        OrderVariety.NORMAL,
+        OrderType.MARKET,
+        2400,
+        order_tag=base_tag,
+    )
+    sliced = slice_intent(big_ok)
+    assert [c.order_tag for c in sliced] == [f"{base_tag}S1", f"{base_tag}S2", f"{base_tag}S3"]
+    assert all(len(c.order_tag) <= 19 for c in sliced)
+
+    big_overlong = OrderIntent(
         IntentType.PLACE_ENTRY,
         OptionType.CE,
         ce,
@@ -328,8 +342,9 @@ def test_p0_07_08_pending_queue_coalescing_and_order_tag_len_19() -> None:
         2400,
         order_tag="TJ28ABCDCE123456789",
     )
-    for child in slice_intent(big):
-        assert len(child.order_tag) <= 19
+    # BS-LOW-16: refuse silent truncation of attempt digits on overlong base tags.
+    with pytest.raises(ValueError, match="insufficient room for slice suffix"):
+        slice_intent(big_overlong)
     with pytest.raises(ValueError, match="order_tag"):
         validate_bfo_order_intent(
             OrderIntent(
