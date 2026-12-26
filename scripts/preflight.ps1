@@ -53,7 +53,7 @@ try {
     }
 
     $battery = Get-CimInstance -ClassName Win32_Battery -OperationTimeoutSec 5 -ErrorAction SilentlyContinue
-    if ($null -ne $battery -and ($battery.BatteryStatus -in 1, 4, 5)) {
+    if ($null -ne $battery -and (@($battery | Where-Object { $_.BatteryStatus -in 1, 4, 5 }).Count -gt 0)) {
         Write-Warning "Laptop is on BATTERY! Plug in AC power before 09:00-15:30 IST live session."
     } else {
         Write-Host "[OK] Power status ready (AC / desktop)." -ForegroundColor Green

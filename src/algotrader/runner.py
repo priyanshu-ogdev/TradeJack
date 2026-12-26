@@ -407,47 +407,71 @@ class TradingSessionRunner:
         for leg_side in newly_filled:
             w = next_pair.ce_watch if leg_side is OptionType.CE else next_pair.pe_watch
             self._state, sl_ints = self._engine.hand_off_filled_entry(
-                self._state, leg_side, w.filled_qty, w.avg_fill_paise, w.order_id
+                self._state,
+                leg_side,
+                w.filled_qty,
+                w.avg_fill_paise,
+                w.order_id,
+                ts_ns=update.ts_ns,
             )
-            self._pair_state = coord.mark_handed_off(self._pair_state, leg_side)
+            post_leg = self._state.ce_leg if leg_side is OptionType.CE else self._state.pe_leg
+            if post_leg is not None and post_leg.status is not LegStatus.ENTRY_PENDING:
+                self._pair_state = coord.mark_handed_off(self._pair_state, leg_side)
             if sl_ints:
                 self._dispatch_resilient(self._state, sl_ints, update.ts_ns)
         if intents:
             self._dispatch_pair_intents(intents, update.ts_ns, prev_pair=pair)
         self._maybe_unwind_pair_orphan(update.ts_ns)
-        if self._pair_state is not None and self._pair_state.status in (
-            PairStatus.BOTH_FILLED,
-            PairStatus.ABORTED,
-        ):
-            if self._pair_state.status is PairStatus.ABORTED:
-                self._close_unfilled_pair_legs(self._pair_state)
-                ce_l, pe_l = self._state.ce_leg, self._state.pe_leg
-                if (
-                    ce_l is not None
-                    and pe_l is not None
-                    and ce_l.status is LegStatus.CLOSED
-                    and pe_l.status is LegStatus.CLOSED
-                ):
-                    next_phase = (
-                        StranglePhase.HALTED
-                        if self._state.phase is StranglePhase.HALTED
-                        else StranglePhase.CLOSED
-                    )
-                    self._state = replace(
-                        self._state,
-                        phase=next_phase,
-                        last_exit_reason=ExitReason.ORPHAN_UNWIND,
-                    )
-                elif self._state.phase is StranglePhase.ENTERING:
-                    self._state = replace(
-                        self._state,
-                        phase=StranglePhase.EXITING,
-                        last_exit_reason=ExitReason.ORPHAN_UNWIND,
-                    )
-            self._pair_state = None
+        self._finalize_terminal_pair()
         self._save_pair_state()
 
-    def _close_unfilled_pair_legs(self, pair: DynamicPairState) -> None:
+    def _finalize_terminal_pair(self) -> None:
+        pair = self._pair_state
+        if pair is None or pair.status not in (PairStatus.BOTH_FILLED, PairStatus.ABORTED):
+            return
+        if pair.status is PairStatus.ABORTED:
+            had_fill = pair.ce_watch.filled_qty > 0 or pair.pe_watch.filled_qty > 0
+            clean_non_fill = not had_fill and pair.abort_reason in (
+                "ENTRY_WINDOW_EXPIRED",
+                "BELOW_MIN_PREMIUM_FLOOR",
+            )
+            abort_reason: ExitReason | None = None if clean_non_fill else ExitReason.ORPHAN_UNWIND
+            self._close_unfilled_pair_legs(pair, exit_reason=abort_reason)
+            ce_l, pe_l = self._state.ce_leg, self._state.pe_leg
+            if (
+                ce_l is not None
+                and pe_l is not None
+                and ce_l.status is LegStatus.CLOSED
+                and pe_l.status is LegStatus.CLOSED
+            ):
+                next_phase = (
+                    StranglePhase.HALTED
+                    if self._state.phase is StranglePhase.HALTED
+                    else StranglePhase.CLOSED
+                )
+                self._state = replace(
+                    self._state,
+                    phase=next_phase,
+                    last_exit_reason=(
+                        abort_reason if abort_reason is not None else self._state.last_exit_reason
+                    ),
+                )
+            elif self._state.phase is StranglePhase.ENTERING:
+                self._state = replace(
+                    self._state,
+                    phase=StranglePhase.EXITING,
+                    last_exit_reason=(
+                        abort_reason if abort_reason is not None else self._state.last_exit_reason
+                    ),
+                )
+        self._pair_state = None
+
+    def _close_unfilled_pair_legs(
+        self,
+        pair: DynamicPairState,
+        *,
+        exit_reason: ExitReason | None = ExitReason.ORPHAN_UNWIND,
+    ) -> None:
         for side, w in ((OptionType.CE, pair.ce_watch), (OptionType.PE, pair.pe_watch)):
             leg = self._state.ce_leg if side is OptionType.CE else self._state.pe_leg
             if (
@@ -456,9 +480,7 @@ class TradingSessionRunner:
                 and w.status in (WatchStatus.CANCELLED, WatchStatus.EXPIRED)
                 and w.filled_qty == 0
             ):
-                closed_leg = replace(
-                    leg, qty=0, status=LegStatus.CLOSED, exit_reason=ExitReason.ORPHAN_UNWIND
-                )
+                closed_leg = replace(leg, qty=0, status=LegStatus.CLOSED, exit_reason=exit_reason)
                 self._state = (
                     replace(self._state, ce_leg=closed_leg)
                     if side is OptionType.CE
@@ -719,6 +741,28 @@ class TradingSessionRunner:
             self._state = reconciled
             self._dispatch_resilient(self._state, repair_intents, time.monotonic_ns())
             return self._state
+        if not allow_repairs and repair_intents:
+            flat_cancels = tuple(
+                intent
+                for intent in repair_intents
+                if intent.intent_type is IntentType.CANCEL_ORDER
+                and (
+                    (
+                        intent.leg_side is OptionType.CE
+                        and reconciled.ce_leg is not None
+                        and reconciled.ce_leg.status is LegStatus.CLOSED
+                    )
+                    or (
+                        intent.leg_side is OptionType.PE
+                        and reconciled.pe_leg is not None
+                        and reconciled.pe_leg.status is LegStatus.CLOSED
+                    )
+                )
+            )
+            if flat_cancels:
+                self._state = reconciled
+                self._dispatch_resilient(self._state, flat_cancels, time.monotonic_ns())
+                return self._state
         return reconciled
 
     def _rollover_carryforward_state(self, loaded: StrangleState) -> StrangleState:
@@ -744,6 +788,12 @@ class TradingSessionRunner:
                 sl_filled_value_paise=0,
                 exit_filled_qty=0,
                 exit_filled_value_paise=0,
+                sl_tag="",
+                exit_tag="",
+                sl_triggered=False,
+                sl_breached_ts_ns=-1,
+                exit_order_is_limit=False,
+                exit_order_sent_ns=-1,
             )
 
         return replace(
@@ -751,6 +801,10 @@ class TradingSessionRunner:
             trade_date=today_iso,
             is_expiry_day=is_exp,
             trades_today=0,
+            realized_pnl_paise=0,
+            charges_paise=0,
+            last_closed_ist_sec=-1,
+            last_exit_reason=None,
             ce_leg=_clear_day_orders(loaded.ce_leg),
             pe_leg=_clear_day_orders(loaded.pe_leg),
         )
@@ -1416,6 +1470,8 @@ class TradingSessionRunner:
                 if pair_ints:
                     self._dispatch_pair_intents(pair_ints, refreshed_ns, prev_pair=prev_pair)
                 self._maybe_unwind_pair_orphan(refreshed_ns)
+                self._finalize_terminal_pair()
+                self._save_pair_state()
             self._state, gap_intents = self._engine.check_gap_escalation_timeouts(
                 self._state, refreshed_ns
             )
@@ -1443,6 +1499,8 @@ class TradingSessionRunner:
         if cancel_ints:
             self._dispatch_pair_intents(cancel_ints, now_ns, prev_pair=prev_pair)
         self._maybe_unwind_pair_orphan(now_ns)
+        self._finalize_terminal_pair()
+        self._save_pair_state()
 
     def drain_queue(self, now_ist_sec: int | None = None) -> None:
         prev_state = self._state
@@ -1703,6 +1761,8 @@ class TradingSessionRunner:
             if pair_ints:
                 self._dispatch_pair_intents(pair_ints, tick.ts_ns, prev_pair=prev_pair)
             self._maybe_unwind_pair_orphan(tick.ts_ns)
+            self._finalize_terminal_pair()
+            self._save_pair_state()
             matching_handed_off = any(
                 leg is not None
                 and leg.contract.token == tick.token

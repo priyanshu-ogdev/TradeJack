@@ -124,7 +124,6 @@ _NON_PUBLIC_V4 = tuple(
         "240.0.0.0/4",
     )
 )
-_ULA_V6 = ipaddress.IPv6Network("fc00::/7")
 
 
 def verify_static_ip(
@@ -165,7 +164,10 @@ def fetch_public_ipv4(timeout_sec: float = 3.0) -> str:
             with opener.open(url, timeout=timeout_sec) as resp:
                 if getattr(resp, "status", 200) != 200:
                     continue
-                ip_text = resp.read(64).decode("ascii", errors="strict").strip()
+                raw = resp.read(65)
+                if len(raw) > 64:
+                    continue
+                ip_text = raw.decode("ascii", errors="strict").strip()
                 ipaddress.IPv4Address(ip_text)
                 return ip_text
         except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -181,7 +183,10 @@ def fetch_public_ipv6(timeout_sec: float = 3.0) -> str | None:
             with opener.open(url, timeout=timeout_sec) as resp:
                 if getattr(resp, "status", 200) != 200:
                     continue
-                ip_text = resp.read(64).decode("ascii", errors="strict").strip()
+                raw = resp.read(65)
+                if len(raw) > 64:
+                    continue
+                ip_text = raw.decode("ascii", errors="strict").strip()
                 return str(ipaddress.IPv6Address(ip_text))
         except (urllib.error.URLError, OSError, ValueError):
             continue
@@ -210,14 +215,7 @@ def verify_static_ipv6(
         raise PermissionError(
             f"Static IPv6 mismatch: current egress {actual_addr} != registered {expected_addr}"
         )
-    if (
-        actual_addr.ipv4_mapped is not None
-        or actual_addr.is_loopback
-        or actual_addr.is_link_local
-        or actual_addr.is_multicast
-        or actual_addr.is_unspecified
-        or actual_addr in _ULA_V6
-    ):
+    if actual_addr.ipv4_mapped is not None or not actual_addr.is_global:
         raise PermissionError(f"Actual IPv6 address is not globally routable: {actual_addr}")
 
 
@@ -254,6 +252,10 @@ class DailyRiskGuard:
         )
 
     def _assert_safe_kill_path(self) -> None:
+        if ".." in self._kill_path.parts:
+            raise PermissionError(
+                f"Refusing path traversal in KILL_SWITCH target: {self._kill_path}"
+            )
         # Check every ancestor directory and target for symlinks/Windows junctions.
         current = Path(self._kill_path.anchor) if self._kill_path.anchor else Path(".")
         for part in self._kill_path.parts[1:]:
@@ -285,7 +287,14 @@ class DailyRiskGuard:
                 handle.flush()
                 os.fsync(handle.fileno())
             self._assert_safe_kill_path()
-            os.replace(tmp_path, self._kill_path)
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_path, self._kill_path)
+                    break
+                except PermissionError:
+                    if attempt >= 4:
+                        raise
+                    time.sleep(0.02 * (2**attempt))
         except BaseException:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)

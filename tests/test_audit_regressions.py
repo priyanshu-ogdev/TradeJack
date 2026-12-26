@@ -107,18 +107,25 @@ def test_broker_product_type_ordertag_ltp_int_and_preflight_validation() -> None
         totp_secret="SECRET",
         use_ipv6_endpoint=True,
     )
-    risk = RiskConfig(expected_static_ipv6="2001:db8::1", require_static_ip_for_live=True)
+    risk = RiskConfig(
+        expected_static_ipv6="2606:2800:220:1:248:1893:25c8:1946", require_static_ip_for_live=True
+    )
     broker = SmartAPIBroker(
         cfg,
         risk,
         TokenBucketRateLimiter(8),
-        SmartAPIDeps(client, lambda _s: "123456", lambda: "203.0.113.1", lambda: "2001:db8::1"),
+        SmartAPIDeps(
+            client,
+            lambda _s: "123456",
+            lambda: "203.0.113.1",
+            lambda: "2606:2800:220:1:248:1893:25c8:1946",
+        ),
     )
     broker.connect()
     assert "TJDEMO01" not in repr(cfg)
 
     ok, current = broker.check_static_ip_status()
-    assert ok is True and current == "2001:db8::1"
+    assert ok is True and current == "2606:2800:220:1:248:1893:25c8:1946"
 
     # Integer rupee LTP must scale to paise (80000 -> 8_000_000), not 80000 paise!
     assert broker.fetch_ltp_paise("BSE", "SENSEX", "99919000") == 8_000_000

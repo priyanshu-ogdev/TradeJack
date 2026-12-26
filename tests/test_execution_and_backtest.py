@@ -257,8 +257,8 @@ def test_smartapi_broker_static_ip_ws_parsing_and_cancel_race() -> None:
         {
             "token": "802",
             "last_traded_price": 12505,
-            "best_5_buy_data": [{"price": 12495}],
-            "best_5_sell_data": [{"price": 12515}],
+            "best_5_buy_data": [{"price": 12495, "quantity": 20}],
+            "best_5_sell_data": [{"price": 12515, "quantity": 20}],
         },
         ts_ns=100,
         ist_sec=34_000,

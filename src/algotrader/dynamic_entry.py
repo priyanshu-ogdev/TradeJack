@@ -325,7 +325,18 @@ class DynamicBuyWatchEngine:
                 else watch
             ), ()
 
+        step_paise = self._cfg.step_ticks * watch.contract.tick_size_paise
+        cooled_down = watch.last_modify_ts_ns < 0 or (
+            ts_ns >= watch.last_modify_ts_ns
+            and (ts_ns - watch.last_modify_ts_ns) >= self._cfg.modify_cooldown_ns
+        )
         if watch.status is WatchStatus.WATCHING:
+            if not cooled_down:
+                return (
+                    replace(watch, lowest_ltp_paise=new_low)
+                    if new_low != watch.lowest_ltp_paise
+                    else watch
+                ), ()
             intent = OrderIntent(
                 intent_type=IntentType.PLACE_ENTRY,
                 leg_side=watch.contract.option_type,
@@ -350,11 +361,6 @@ class DynamicBuyWatchEngine:
                 (intent,),
             )
 
-        step_paise = self._cfg.step_ticks * watch.contract.tick_size_paise
-        cooled_down = watch.last_modify_ts_ns < 0 or (
-            ts_ns >= watch.last_modify_ts_ns
-            and (ts_ns - watch.last_modify_ts_ns) >= self._cfg.modify_cooldown_ns
-        )
         if (
             not watch.order_triggered
             and new_trigger <= watch.trigger_paise - step_paise
@@ -412,19 +418,23 @@ class DynamicBuyWatchEngine:
         if update.status is OrderStatus.COMPLETE or (
             update.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED) and update.filled_qty > 0
         ):
-            if update.filled_qty > 0 and update.avg_price_paise <= 0:
+            eff_qty = max(watch.filled_qty, update.filled_qty)
+            if update.filled_qty > watch.filled_qty and update.avg_price_paise <= 0:
                 return watch
-            qty = update.filled_qty if update.filled_qty > 0 else watch.qty
+            eff_avg = update.avg_price_paise if update.avg_price_paise > 0 else watch.avg_fill_paise
+            if (eff_qty > 0 or update.status is OrderStatus.COMPLETE) and eff_avg <= 0:
+                return watch
+            qty = eff_qty if eff_qty > 0 else watch.qty
             new_val = (
-                max(watch.filled_value_paise, qty * update.avg_price_paise)
-                if update.avg_price_paise > 0
+                max(watch.filled_value_paise, qty * eff_avg)
+                if eff_avg > 0
                 else watch.filled_value_paise
             )
             return replace(
                 watch,
                 status=WatchStatus.FILLED,
                 filled_qty=qty,
-                avg_fill_paise=update.avg_price_paise,
+                avg_fill_paise=eff_avg,
                 filled_value_paise=new_val,
                 pending_cancel_reason="",
             )
@@ -524,8 +534,10 @@ def watch_from_dict(raw: Mapping[str, object]) -> LegEntryWatch:
         or last_modify_ts_ns < -1
     ):
         raise ValueError("Invalid persisted watch numeric invariants")
-    if trigger_paise > 0 and limit_paise > 0 and limit_paise < trigger_paise:
+    if trigger_paise > 0 and limit_paise < trigger_paise:
         raise ValueError("Invalid persisted BUY SL limit below trigger")
+    if status in (WatchStatus.CANCELLED, WatchStatus.EXPIRED) and filled_qty > 0:
+        raise ValueError("Persisted cancelled/expired watch cannot hold filled_qty > 0")
     if status is WatchStatus.FILLED and (filled_qty <= 0 or avg_fill_paise <= 0):
         raise ValueError("Persisted FILLED watch requires positive filled_qty and avg_fill_paise")
     order_id_raw = raw.get("order_id")

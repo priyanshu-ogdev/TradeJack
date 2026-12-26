@@ -20,6 +20,9 @@ WG_IF="wg0"
 SERVER_TUN_IP="10.88.0.1"
 CLIENT_TUN_IP="10.88.0.2"
 WG_DIR="/etc/wireguard"
+TMP_WG=""
+TMP_CLI=""
+trap 'rm -f "${TMP_WG:-}" "${TMP_CLI:-}"' EXIT
 
 # Current Angel One SmartAPI IPv4 endpoints (re-verify periodically with Resolve-DnsName / dig).
 # Note: apiconnect-v2.angelone.in also serves IPv6 and smartapisocket uses Cloudflare anycast IPs.
@@ -36,7 +39,7 @@ if ! [[ "${PRIMARY_NIC}" =~ ^[a-zA-Z0-9._-]+$ ]]; then
   echo "ERROR: invalid detected PRIMARY_NIC '${PRIMARY_NIC}'" >&2
   exit 1
 fi
-PUBLIC_IPV4="$(curl -4 -fsS --noproxy '*' --proto '=https' --tlsv1.2 --max-time 5 https://api.ipify.org || curl -4 -fsS --noproxy '*' --proto '=https' --tlsv1.2 --max-time 5 https://checkip.amazonaws.com)"
+PUBLIC_IPV4="$(curl -4 -fsS --noproxy '*' --proto '=https' --tlsv1.2 --max-redirs 0 --max-time 5 https://api.ipify.org || curl -4 -fsS --noproxy '*' --proto '=https' --tlsv1.2 --max-redirs 0 --max-time 5 https://checkip.amazonaws.com)"
 PUBLIC_IPV4="$(echo "${PUBLIC_IPV4}" | tr -d '[:space:]')"
 
 if [[ -z "${PRIMARY_NIC}" || -z "${PUBLIC_IPV4}" ]]; then
@@ -64,6 +67,7 @@ sysctl --system >/dev/null
 echo "==> Generating WireGuard keys in ${WG_DIR} (mode 0600)..."
 umask 077
 mkdir -p "${WG_DIR}"
+chmod 700 "${WG_DIR}"
 if [[ ! -f "${WG_DIR}/server_private.key" ]]; then
   wg genkey | tee "${WG_DIR}/server_private.key" | wg pubkey > "${WG_DIR}/server_public.key"
 fi
@@ -98,43 +102,38 @@ cat >"${TMP_WG}" <<EOF
 Address = ${SERVER_TUN_IP}/24
 ListenPort = ${WG_PORT}
 PrivateKey = ${SERVER_PRIV}
-PostUp = iptables -w -C INPUT -p udp --dport ${WG_PORT} -j ACCEPT || iptables -w -I INPUT 1 -p udp --dport ${WG_PORT} -j ACCEPT
+PostUp = iptables -w -C INPUT -i ${PRIMARY_NIC} -p udp --dport ${WG_PORT} -j ACCEPT || iptables -w -I INPUT 1 -i ${PRIMARY_NIC} -p udp --dport ${WG_PORT} -j ACCEPT
 PostUp = iptables -w -C INPUT -i ${WG_IF} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT || iptables -w -I INPUT 2 -i ${WG_IF} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 PostUp = iptables -w -C INPUT -i ${WG_IF} -j DROP || iptables -w -I INPUT 3 -i ${WG_IF} -j DROP
+PostUp = ip6tables -w -C INPUT -i ${WG_IF} -j DROP || ip6tables -w -I INPUT 1 -i ${WG_IF} -j DROP
 PostUp = ip6tables -w -C FORWARD -i ${WG_IF} -j DROP || ip6tables -w -I FORWARD 1 -i ${WG_IF} -j DROP
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 169.254.0.0/16 -j DROP || iptables -w -I FORWARD 1 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 169.254.0.0/16 -j DROP
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 100.64.0.0/10 -j DROP || iptables -w -I FORWARD 2 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 100.64.0.0/10 -j DROP
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 10.0.0.0/8 -j DROP || iptables -w -I FORWARD 3 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 10.0.0.0/8 -j DROP
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 172.16.0.0/12 -j DROP || iptables -w -I FORWARD 4 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 172.16.0.0/12 -j DROP
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 192.168.0.0/16 -j DROP || iptables -w -I FORWARD 5 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 192.168.0.0/16 -j DROP
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 127.0.0.0/8 -j DROP || iptables -w -I FORWARD 6 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 127.0.0.0/8 -j DROP
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 0.0.0.0/8 -j DROP || iptables -w -I FORWARD 7 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 0.0.0.0/8 -j DROP
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 224.0.0.0/4 -j DROP || iptables -w -I FORWARD 8 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 224.0.0.0/4 -j DROP
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 240.0.0.0/4 -j DROP || iptables -w -I FORWARD 9 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 240.0.0.0/4 -j DROP
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -p tcp --dport 443 -d ${ANGEL_CIDRS[0]} -j ACCEPT || iptables -w -I FORWARD 10 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -p tcp --dport 443 -d ${ANGEL_CIDRS[0]} -j ACCEPT
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -p tcp --dport 443 -d ${ANGEL_CIDRS[1]} -j ACCEPT || iptables -w -I FORWARD 11 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -p tcp --dport 443 -d ${ANGEL_CIDRS[1]} -j ACCEPT
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -p tcp --dport 443 -d ${ANGEL_CIDRS[2]} -j ACCEPT || iptables -w -I FORWARD 12 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -p tcp --dport 443 -d ${ANGEL_CIDRS[2]} -j ACCEPT
-PostUp = iptables -w -C FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -j DROP || iptables -w -I FORWARD 13 -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -j DROP
-PostUp = iptables -w -C FORWARD -o ${WG_IF} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || iptables -w -I FORWARD 14 -o ${WG_IF} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+PostUp = iptables -w -N TRADEJACK_WG_FWD 2>/dev/null || iptables -w -F TRADEJACK_WG_FWD
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 169.254.0.0/16 -j DROP
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 100.64.0.0/10 -j DROP
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 10.0.0.0/8 -j DROP
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 172.16.0.0/12 -j DROP
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 192.168.0.0/16 -j DROP
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 127.0.0.0/8 -j DROP
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 0.0.0.0/8 -j DROP
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 224.0.0.0/4 -j DROP
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 240.0.0.0/4 -j DROP
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -p tcp --dport 443 -d ${ANGEL_CIDRS[0]} -j ACCEPT
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -p tcp --dport 443 -d ${ANGEL_CIDRS[1]} -j ACCEPT
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -p tcp --dport 443 -d ${ANGEL_CIDRS[2]} -j ACCEPT
+PostUp = iptables -w -A TRADEJACK_WG_FWD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -j DROP
+PostUp = iptables -w -A TRADEJACK_WG_FWD -o ${WG_IF} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+PostUp = iptables -w -C FORWARD -i ${WG_IF} -j TRADEJACK_WG_FWD || iptables -w -I FORWARD 1 -i ${WG_IF} -j TRADEJACK_WG_FWD
+PostUp = iptables -w -C FORWARD -o ${WG_IF} -j TRADEJACK_WG_FWD || iptables -w -I FORWARD 2 -o ${WG_IF} -j TRADEJACK_WG_FWD
 PostUp = iptables -w -t nat -C POSTROUTING -s ${CLIENT_TUN_IP}/32 -o ${PRIMARY_NIC} -j MASQUERADE || iptables -w -t nat -A POSTROUTING -s ${CLIENT_TUN_IP}/32 -o ${PRIMARY_NIC} -j MASQUERADE
-PostDown = iptables -w -D INPUT -p udp --dport ${WG_PORT} -j ACCEPT || true
+PostDown = iptables -w -D INPUT -i ${PRIMARY_NIC} -p udp --dport ${WG_PORT} -j ACCEPT || true
 PostDown = iptables -w -D INPUT -i ${WG_IF} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT || true
 PostDown = iptables -w -D INPUT -i ${WG_IF} -j DROP || true
+PostDown = ip6tables -w -D INPUT -i ${WG_IF} -j DROP || true
 PostDown = ip6tables -w -D FORWARD -i ${WG_IF} -j DROP || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 169.254.0.0/16 -j DROP || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 100.64.0.0/10 -j DROP || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 10.0.0.0/8 -j DROP || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 172.16.0.0/12 -j DROP || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 192.168.0.0/16 -j DROP || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 127.0.0.0/8 -j DROP || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 0.0.0.0/8 -j DROP || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 224.0.0.0/4 -j DROP || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -d 240.0.0.0/4 -j DROP || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -p tcp --dport 443 -d ${ANGEL_CIDRS[0]} -j ACCEPT || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -p tcp --dport 443 -d ${ANGEL_CIDRS[1]} -j ACCEPT || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -p tcp --dport 443 -d ${ANGEL_CIDRS[2]} -j ACCEPT || true
-PostDown = iptables -w -D FORWARD -i ${WG_IF} -s ${CLIENT_TUN_IP}/32 -j DROP || true
-PostDown = iptables -w -D FORWARD -o ${WG_IF} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || true
+PostDown = iptables -w -D FORWARD -i ${WG_IF} -j TRADEJACK_WG_FWD || true
+PostDown = iptables -w -D FORWARD -o ${WG_IF} -j TRADEJACK_WG_FWD || true
+PostDown = iptables -w -F TRADEJACK_WG_FWD || true
+PostDown = iptables -w -X TRADEJACK_WG_FWD || true
 PostDown = iptables -w -t nat -D POSTROUTING -s ${CLIENT_TUN_IP}/32 -o ${PRIMARY_NIC} -j MASQUERADE || true
 
 [Peer]

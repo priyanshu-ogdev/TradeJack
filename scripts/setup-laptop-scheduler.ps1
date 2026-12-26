@@ -28,7 +28,7 @@ $PreDt = [datetime]::ParseExact($PreflightTime, 'HH:mm', [System.Globalization.C
 $RepDt = [datetime]::ParseExact($ReportTime, 'HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
 
 $ResolvedRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
-if ($ResolvedRoot -match '["`$\r\n;&|]') {
+if ($ResolvedRoot -match '["`$\r\n;&|%^\(\)!<>'']') {
     Write-Error "RepoRoot contains unsafe shell characters: $ResolvedRoot"
     exit 1
 }

@@ -194,11 +194,22 @@ class Backtester:
             last_px = leg.exit_price_paise or leg.highest_ltp_paise or leg.entry_price_paise
             if last_px <= 0:
                 continue
-            flush_tick = Tick(leg.contract.token, last_px, 0, 0, flush_ns, 55_200)
+            flush_tick = Tick(leg.contract.token, last_px, last_px, last_px, flush_ns, 55_200)
             for upd in broker.on_tick(flush_tick):
                 state, follow = engine.on_order_update(state, upd)
                 if follow:
                     state = dispatch_intents(engine, broker, state, follow, flush_ns)
+            if (
+                self._sim_cfg is not None
+                and self._sim_cfg.require_trade_through_for_limit
+                and leg.contract.tick_size_paise > 0
+            ):
+                tt_px = max(leg.contract.tick_size_paise, last_px - leg.contract.tick_size_paise)
+                tt_tick = Tick(leg.contract.token, tt_px, tt_px, tt_px, flush_ns + 1_000, 55_201)
+                for upd in broker.on_tick(tt_tick):
+                    state, follow = engine.on_order_update(state, upd)
+                    if follow:
+                        state = dispatch_intents(engine, broker, state, follow, flush_ns + 1_000)
         return state
 
     def _finalize_day(
@@ -288,23 +299,16 @@ class Backtester:
     ) -> tuple[StrangleState, OptionContract | None, OptionContract | None]:
         if not (self._cfg.entry_start_sec <= ist_sec <= self._cfg.entry_end_sec):
             return state, None, None
+        if self._cfg.balance_premium_max_steps > 0:
+            raise ValueError(
+                "Backtester row-only CSV lacks option-chain LTPs required for "
+                "balance_premium_max_steps > 0"
+            )
         try:
             expiry = self._master.select_expiry(trade_d, self._cfg.min_dte, self._cfg.max_dte)
-            if self._cfg.balance_premium_max_steps > 0:
-                ce, pe = self._master.select_balanced_strangle_contracts(
-                    expiry=expiry,
-                    spot_paise=row.spot_paise,
-                    offset_mode=self._cfg.otm_offset_mode,
-                    offset_value=self._cfg.otm_offset_value,
-                    ltp_by_token={},
-                    max_adjust_steps=self._cfg.balance_premium_max_steps,
-                    max_skew_bps=self._cfg.balance_premium_max_skew_bps,
-                    min_option_premium_paise=self._cfg.min_option_premium_paise,
-                )
-            else:
-                ce, pe = self._master.select_strangle_contracts(
-                    expiry, row.spot_paise, self._cfg.otm_offset_mode, self._cfg.otm_offset_value
-                )
+            ce, pe = self._master.select_strangle_contracts(
+                expiry, row.spot_paise, self._cfg.otm_offset_mode, self._cfg.otm_offset_value
+            )
             ce_tick, pe_tick = _row_to_ticks(row, ce.token, pe.token, ist_sec, ts_ns)
             broker.on_tick(ce_tick)
             broker.on_tick(pe_tick)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime
@@ -27,14 +28,17 @@ def parse_expiry_date(raw: str) -> date:
 def _parse_strike_paise(raw_strike: object) -> int:
     if raw_strike is None or isinstance(raw_strike, bool):
         raise ValueError(f"Invalid strike value: {raw_strike!r}")
-    return round(float(str(raw_strike)))
+    val = float(str(raw_strike))
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite strike value: {raw_strike!r}")
+    return round(val)
 
 
 def _parse_tick_size_paise(raw_tick: object) -> int:
     if raw_tick is None or isinstance(raw_tick, bool):
         return 5
     val = float(str(raw_tick))
-    if val <= 0:
+    if not math.isfinite(val) or val <= 0:
         return 5
     # Values < 1.0 represent rupees (0.05 -> 5 paise); >= 1.0 already represent paise.
     return round(val * 100) if val < 1.0 else round(val)
@@ -131,12 +135,19 @@ class SensexScripMaster:
 
         exp_date = parse_expiry_date(expiry_raw)
         strike_paise = _parse_strike_paise(strike_raw)
-        lot_size = round(float(str(lot_raw)))
+        lot_val = float(str(lot_raw))
+        if not math.isfinite(lot_val):
+            return None
+        lot_size = round(lot_val)
         if lot_size <= 0 or strike_paise <= 0:
             return None
 
         freeze_raw = row.get("freeze_qty")
-        freeze_qty = round(float(str(freeze_raw))) if freeze_raw not in (None, "") else 1000
+        if freeze_raw not in (None, ""):
+            freeze_val = float(str(freeze_raw))
+            freeze_qty = round(freeze_val) if math.isfinite(freeze_val) and freeze_val > 0 else 1000
+        else:
+            freeze_qty = 1000
         if freeze_qty <= 0:
             freeze_qty = 1000
 

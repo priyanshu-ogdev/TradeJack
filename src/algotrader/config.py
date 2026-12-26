@@ -287,18 +287,18 @@ class BrokerConfig:
     product_type: Literal["INTRADAY", "CARRYFORWARD"] = "INTRADAY"
 
     def __post_init__(self) -> None:
-        if self.ws_reconnect_base_sec <= 0:
-            raise ValueError("ws_reconnect_base_sec must be > 0")
+        for val in (
+            self.ws_reconnect_base_sec,
+            self.ws_reconnect_max_sec,
+            self.ws_ping_timeout_sec,
+            self.ws_stale_timeout_sec,
+            self.rest_fallback_after_sec,
+            self.ip_recheck_interval_sec,
+        ):
+            if not math.isfinite(val) or val <= 0:
+                raise ValueError("BrokerConfig timeout/interval settings must be finite > 0")
         if self.ws_reconnect_max_sec < self.ws_reconnect_base_sec:
             raise ValueError("ws_reconnect_max_sec must be >= ws_reconnect_base_sec")
-        if (
-            self.ws_ping_timeout_sec <= 0
-            or self.ws_stale_timeout_sec <= 0
-            or self.rest_fallback_after_sec <= 0
-        ):
-            raise ValueError("WebSocket timeout and REST fallback thresholds must be > 0")
-        if self.ip_recheck_interval_sec <= 0:
-            raise ValueError("ip_recheck_interval_sec must be > 0")
         if self.product_type not in ("INTRADAY", "CARRYFORWARD"):
             raise ValueError(
                 f"product_type must be 'INTRADAY' or 'CARRYFORWARD', got {self.product_type!r}"

@@ -34,6 +34,7 @@ from algotrader.broker_errors import (
     BrokerTransientError,
     classify_broker_exception,
     classify_smartapi_response,
+    redact_secret_text,
 )
 from algotrader.config import BrokerConfig, CostConfig, RiskConfig
 from algotrader.costs import apply_slippage_paise, round_to_tick
@@ -156,29 +157,17 @@ _SCRIP_MASTER_URL = (
     "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 )
 _MAX_SCRIP_DOWNLOAD_BYTES = 250 * 1024 * 1024
-_SECRET_LOG_PATTERN = re.compile(
-    r"(?i)(X-PrivateKey|x-api-key|x-feed-token|x-client-code|api_?key|client_?code|"
-    r"totp_?secret|Authorization|password|totp|pin|jwtToken|refresh_?Token|feedToken|"
-    r"set-cookie|cookie)"
-    r"(['\"]?\s*[:=]\s*)"
-    r"(?:'[^']*'|\"[^\"]*\"|[^'\",;\r\n}\s]+)"
-)
-_BEARER_LOG_PATTERN = re.compile(r"(?i)((?:Bearer|Basic)\s+)([^'\",;\r\n}\s]+)")
+_MAX_EPOCH_MS = 4_102_444_800_000  # 2100-01-01 UTC
 _ORDER_TAG = "TRADEJACK"
 _VALID_ORDER_TAG_RE = re.compile(r"^[A-Za-z0-9_-]*$")
 _WS_AUTH_RE = re.compile(
     r"(?i)\b(?:AG8001|AG8002|AG8003|AB1010|unauthorized|invalid token|token expired|"
     r"session expired|HTTP\s*(?:401|403)|status[=: ]+(?:401|403))\b"
 )
-_PROXY_ENV_VARS = (
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
+_PROXY_ENV_KEYS_LOWER = frozenset({"http_proxy", "https_proxy", "all_proxy"})
+_CUSTOM_CA_ENV_KEYS_LOWER = frozenset(
+    {"requests_ca_bundle", "ssl_cert_file", "ssl_cert_dir", "curl_ca_bundle"}
 )
-_CUSTOM_CA_ENV_VARS = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE")
 _CANCEL_VERIFY_ATTEMPTS = 3
 _CANCEL_VERIFY_SLEEP_SEC = 0.25
 _WS_STABLE_OPEN_NS = 15_000_000_000
@@ -187,8 +176,7 @@ _RNG = random.SystemRandom()
 
 
 def _redact_text(text: str) -> str:
-    redacted = _BEARER_LOG_PATTERN.sub(r"\1[REDACTED]", text)
-    return _SECRET_LOG_PATTERN.sub(r"\1\2[REDACTED]", redacted)
+    return redact_secret_text(text)
 
 
 class _SecretRedactingFilter(logging.Filter):
@@ -209,7 +197,7 @@ class _SecretRedactingFilter(logging.Filter):
                 record.exc_text = _redact_text(record.exc_text)
             if record.stack_info:
                 record.stack_info = _redact_text(record.stack_info)
-        except (TypeError, ValueError):
+        except Exception:  # noqa: BLE001 — fail closed so secrets never leak via formatter errors
             record.msg = "[REDACTED_LOG_RECORD]"
             record.args = ()
             record.exc_info = None
@@ -309,26 +297,29 @@ def download_scrip_master(dest_path: str | Path, timeout_sec: float = 20.0) -> P
     )
     tmp_path = Path(tmp_name)
     total_deadline = time.monotonic() + max(timeout_sec * 3.0, 30.0)
+    fd_owned = True
     try:
-        with (
-            opener.open(_SCRIP_MASTER_URL, timeout=timeout_sec) as resp,
-            os.fdopen(fd, "wb") as handle,
-        ):
+        with opener.open(_SCRIP_MASTER_URL, timeout=timeout_sec) as resp:
             status = getattr(resp, "status", 200)
             if status != 200:
                 raise RuntimeError(f"ScripMaster download failed with HTTP {status}")
-            total_bytes = _stream_scrip_to_tmp(resp, handle, total_deadline)
+            fd_owned = False
+            with os.fdopen(fd, "wb") as handle:
+                total_bytes = _stream_scrip_to_tmp(resp, handle, total_deadline)
         _validate_scrip_master_file(tmp_path, total_bytes)
-        for attempt in range(3):
+        for attempt in range(5):
             try:
                 os.replace(tmp_path, target)
                 break
             except PermissionError:
-                if attempt == 2:
+                if attempt == 4:
                     raise
-                time.sleep(0.05)
+                time.sleep(0.05 * (attempt + 1))
         return target
     except BaseException:
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(OSError):
             tmp_path.unlink(missing_ok=True)
         raise
@@ -345,7 +336,8 @@ def _parse_rupee_str_paise(raw_val: object) -> int:
     if not text:
         return 0
     val = float(text)
-    return round(val * 100.0) if math.isfinite(val) else 0
+    scaled = val * 100.0
+    return round(scaled) if math.isfinite(scaled) else 0
 
 
 def _parse_price_paise(raw_val: object) -> int | None:
@@ -354,16 +346,17 @@ def _parse_price_paise(raw_val: object) -> int | None:
     if isinstance(raw_val, int):
         return raw_val if raw_val > 0 else None
     if isinstance(raw_val, float):
-        if not math.isfinite(raw_val) or raw_val <= 0.0:
+        scaled = raw_val * 100.0
+        if not math.isfinite(scaled) or scaled <= 0.0:
             return None
-        return round(raw_val * 100.0)
+        return round(scaled)
     if isinstance(raw_val, str):
         stripped = raw_val.strip()
         if not stripped:
             return None
         if "." in stripped:
-            parsed = float(stripped)
-            return round(parsed * 100.0) if math.isfinite(parsed) and parsed > 0 else None
+            scaled = float(stripped) * 100.0
+            return round(scaled) if math.isfinite(scaled) and scaled > 0.0 else None
         parsed_int = int(stripped)
         return parsed_int if parsed_int > 0 else None
     return None
@@ -371,6 +364,8 @@ def _parse_price_paise(raw_val: object) -> int | None:
 
 def parse_ws_tick_paise(message: Mapping[str, object]) -> tuple[str, int] | None:
     """Extract (token, ltp_paise) from Angel One SmartWebSocketV2 tick payload."""
+    if not isinstance(message, Mapping):
+        return None
     token = message.get("token") or message.get("tk")
     raw_ltp = message.get("last_traded_price")
     if raw_ltp is None:
@@ -399,7 +394,7 @@ def _extract_depth_levels(depth_list: object) -> tuple[DepthLevel, ...]:
     if not isinstance(depth_list, list) or not depth_list:
         return ()
     levels: list[DepthLevel] = []
-    for item in depth_list:
+    for item in depth_list[:5]:
         if not isinstance(item, Mapping):
             continue
         px = _parse_price_paise(item.get("price"))
@@ -423,14 +418,10 @@ def _best_depth_price_paise(
     if not isinstance(raw_list, list):
         return 0
     prices: list[int] = []
-    for item in raw_list:
+    for item in raw_list[:5]:
         if not isinstance(item, Mapping):
             continue
-        if (
-            "quantity" in item
-            and item.get("quantity") is not None
-            and _safe_depth_qty(item.get("quantity")) <= 0
-        ):
+        if _safe_depth_qty(item.get("quantity")) <= 0:
             continue
         px = _parse_price_paise(item.get("price"))
         if px is not None:
@@ -445,8 +436,10 @@ def _parse_exchange_ts_ms(message: Mapping[str, object]) -> int:
     if raw is None or isinstance(raw, bool):
         return 0
     try:
-        val = int(str(raw).strip())
-        return val if val > 0 else 0
+        val_f = float(str(raw).strip())
+        if not math.isfinite(val_f) or val_f <= 0 or val_f > _MAX_EPOCH_MS:
+            return 0
+        return int(val_f)
     except ValueError:
         return 0
 
@@ -456,7 +449,7 @@ _MIN_EPOCH_MS = 1_000_000_000_000
 
 
 def _exchange_ist_sec(exchange_ts_ms: int, fallback_ist_sec: int) -> int:
-    if exchange_ts_ms < _MIN_EPOCH_MS:
+    if not (_MIN_EPOCH_MS <= exchange_ts_ms <= _MAX_EPOCH_MS):
         return fallback_ist_sec
     try:
         dt = datetime.fromtimestamp(exchange_ts_ms / 1000.0, tz=_IST)
@@ -500,7 +493,9 @@ def extract_ws_depth(
     token = message.get("token") or message.get("tk")
     if token is None:
         return None
-    has_keys = "best_5_buy_data" in message or "best_5_sell_data" in message
+    has_keys = isinstance(message.get("best_5_buy_data"), list) or isinstance(
+        message.get("best_5_sell_data"), list
+    )
     bids = _extract_depth_levels(message.get("best_5_buy_data"))
     asks = _extract_depth_levels(message.get("best_5_sell_data"))
     if not bids and not asks and not has_keys:
@@ -1544,13 +1539,17 @@ class SmartAPIBroker:
     def _reject_proxy_or_custom_ca_env(self) -> None:
         if not self._risk.require_static_ip_for_live:
             return
-        active_proxies = [k for k in _PROXY_ENV_VARS if os.environ.get(k)]
+        active_proxies = [
+            k for k, v in os.environ.items() if k.lower() in _PROXY_ENV_KEYS_LOWER and v
+        ]
         if active_proxies:
             raise BrokerStaticIpError(
                 f"Refusing live SmartAPI session with proxy env vars set: "
                 f"{','.join(sorted(active_proxies))}"
             )
-        active_ca = [k for k in _CUSTOM_CA_ENV_VARS if os.environ.get(k)]
+        active_ca = [
+            k for k, v in os.environ.items() if k.lower() in _CUSTOM_CA_ENV_KEYS_LOWER and v
+        ]
         if active_ca:
             # Note: Conda sets SSL_CERT_FILE automatically; warn and force trust_env=False below.
             logger.warning(
@@ -1610,10 +1609,13 @@ class SmartAPIBroker:
             data = resp.get("data")
             if not isinstance(data, Mapping) or "jwtToken" not in data:
                 raise BrokerAuthError("SmartAPI login response missing data/jwtToken payload")
+            feed_tok = str(client.getfeedToken())
             with self._ws_lock:
+                if self._ws_stop.is_set() and min_interval_ns > 0:
+                    return False
                 self._jwt_token = str(data["jwtToken"])
                 self._refresh_token = str(data.get("refreshToken") or "")
-                self._feed_token = str(client.getfeedToken())
+                self._feed_token = feed_tok
             self._last_login_ns = time.monotonic_ns()
             return True
 
@@ -1660,8 +1662,9 @@ class SmartAPIBroker:
 
     def _acquire_read(self, *, allow_reserved: bool = False) -> None:
         headroom = 0 if allow_reserved else min(2, max(0, self._limiter.max_ops - 1))
+        if not allow_reserved:
+            self._read_limiter.acquire_or_raise(max_wait_sec=0.5)
         self._limiter.acquire_or_raise(max_wait_sec=0.5, reserve_headroom=headroom)
-        self._read_limiter.acquire_or_raise(max_wait_sec=0.5)
 
     def fetch_order_book(self, *, _allow_reserved: bool = False) -> list[OrderBookRow]:
         if self._client is None:
@@ -1678,7 +1681,7 @@ class SmartAPIBroker:
             return []
         if not isinstance(data, list):
             raise BrokerTransientError("SmartAPI orderBook returned non-list data")
-        return list(data)
+        return [cast(OrderBookRow, dict(item)) for item in data if isinstance(item, Mapping)]
 
     def fetch_trade_book(self) -> list[dict[str, object]]:
         return self._fetch_list_endpoint("tradeBook")
@@ -1955,7 +1958,12 @@ class SmartAPIBroker:
         self._last_order_id = intent.order_id
         # Single orderBook() fetch per attempt; return terminal state immediately if present.
         for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
-            rows = self.fetch_order_book(_allow_reserved=True)
+            try:
+                rows = self.fetch_order_book(_allow_reserved=True)
+            except BrokerRateLimitError as exc:
+                raise BrokerAmbiguousOrderError(
+                    f"Cancel verify rate-limited for {intent.order_id}; reconcile before retry"
+                ) from exc
             matching = [r for r in rows if str(r.get("orderid") or "") == intent.order_id]
             if matching:
                 upd = self._row_to_order_update(
@@ -2227,6 +2235,7 @@ class SmartAPIBroker:
             ping_interval=hb_interval,
             ping_timeout=ping_timeout,
             http_proxy_host=None,
+            http_no_proxy=["*"],
             proxy_type=None,
         )
 
@@ -2240,6 +2249,8 @@ class SmartAPIBroker:
         ),
     ) -> None:
         try:
+            if not isinstance(msg, Mapping) or self._ws_stop.is_set():
+                return
             now_ns = time.monotonic_ns()
             with self._ws_lock:
                 self._ws_last_msg_ns = now_ns
@@ -2248,13 +2259,13 @@ class SmartAPIBroker:
                 if depth is not None:
                     depth_callback(depth[0], depth[1], depth[2])
             tick = parse_ws_quote(msg, now_ns, ist_sec_provider())
-            if tick is not None:
+            if tick is not None and not self._ws_stop.is_set():
                 with self._ws_lock:
                     self._ws_last_tick_ns = now_ns
                     if str(msg.get("exchange_type") or "") == "3" or tick.token == "99919000":  # noqa: S105
                         self._ws_last_spot_tick_ns = now_ns
                 tick_queue.put(tick)
-        except (TypeError, ValueError, OverflowError) as exc:
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
             logger.warning("Malformed WS tick dropped: %s", exc)
 
     def _build_ws_client(

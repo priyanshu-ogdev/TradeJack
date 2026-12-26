@@ -51,15 +51,14 @@ _BLOCKING_EXIT_REASONS = (
 def _safe_exit_pricing(
     leg: LegPosition,
     strategy_config: StrategyConfig,
-) -> tuple[OrderType, int]:
+) -> tuple[OrderType, int] | None:
     if strategy_config.allow_raw_market_orders:
         return OrderType.MARKET, 0
     ref_px = (
-        leg.entry_price_paise
-        or leg.highest_ltp_paise
-        or leg.sl_trigger_paise
-        or leg.contract.tick_size_paise
+        leg.sl_limit_paise or leg.entry_price_paise or leg.highest_ltp_paise or leg.sl_trigger_paise
     )
+    if ref_px <= 0:
+        return None
     return select_ladder_price_paise(
         Side.SELL,
         ref_px,
@@ -71,14 +70,14 @@ def _safe_exit_pricing(
 
 
 def _atomic_replace(tmp_path: Path, target: Path) -> None:
-    for attempt in range(3):
+    for attempt in range(5):
         try:
             os.replace(tmp_path, target)
             return
         except PermissionError:
-            if attempt == 2:
+            if attempt == 4:
                 raise
-            time.sleep(0.05)
+            time.sleep(0.05 * (attempt + 1))
 
 
 _GATE_REQUIRED_KEYS = (
@@ -98,7 +97,12 @@ def _is_strict_int(val: object) -> bool:
 
 
 def _is_finite_number(val: object) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except OverflowError:
+        return False
 
 
 def _validate_gate_numeric_fields(
@@ -128,7 +132,7 @@ def _parse_gate_decision(raw: object, trade_date: date) -> LiveGateDecision | No
     if missing:
         raise ValueError(f"Persisted gate decision missing keys: {missing}")
     schema_ver = raw.get("schema_version", 1)
-    if not _is_strict_int(schema_ver) or int(str(schema_ver)) > 1:
+    if not _is_strict_int(schema_ver) or int(str(schema_ver)) != 1:
         raise ValueError(f"Unsupported gate decision schema_version={schema_ver!r}")
     if not isinstance(raw["trade_date"], str):
         raise ValueError("Persisted gate trade_date must be a string")
@@ -290,7 +294,7 @@ class JsonStateStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         body = asdict(state)
         body["schema_version"] = 1
-        payload = json.dumps(body, separators=(",", ":"))
+        payload = json.dumps(body, separators=(",", ":"), allow_nan=False)
         fd, tmp_name = tempfile.mkstemp(
             dir=self._path.parent,
             prefix=f".{self._path.name}.{os.getpid()}.{threading.get_ident()}.",
@@ -403,9 +407,9 @@ class JsonStateStore:
             raise ValueError(f"Corrupt state file {self._path}: {exc}") from exc
         if not isinstance(raw, Mapping):
             raise ValueError("Persisted state root must be a JSON object")
-        schema_ver = int(str(raw.get("schema_version", 1)))
-        if schema_ver > 1:
-            raise ValueError(f"Unsupported future state schema_version={schema_ver}")
+        schema_ver = raw.get("schema_version", 1)
+        if not _is_strict_int(schema_ver) or int(str(schema_ver)) != 1:
+            raise ValueError(f"Unsupported state schema_version={schema_ver!r}")
         trades_today = int(str(raw["trades_today"]))
         spot_at_entry = int(str(raw["spot_at_entry_paise"]))
         charges_paise = int(str(raw["charges_paise"]))
@@ -502,7 +506,10 @@ def _reconcile_pending_entry(
                 entry_filled_value_paise=new_val,
                 buy_order_count=buy_ord_cnt,
             )
-            exit_type, exit_px = _safe_exit_pricing(base_unwound, strategy_config)
+            pricing = _safe_exit_pricing(base_unwound, strategy_config)
+            if pricing is None:
+                return base_unwound, [], charges, "MISSING_EXIT_REFERENCE_PRICE"
+            exit_type, exit_px = pricing
             unwound = replace(base_unwound, exit_order_is_limit=(exit_type is OrderType.LIMIT))
             intent = OrderIntent(
                 intent_type=IntentType.EMERGENCY_UNWIND,
@@ -602,7 +609,10 @@ def _build_repair_intents(
                     reason=leg.exit_reason or ExitReason.SL_REJECTED_EXIT,
                 )
             ]
-        exit_type, exit_px = _safe_exit_pricing(leg, strategy_config)
+        pricing = _safe_exit_pricing(leg, strategy_config)
+        if pricing is None:
+            return leg, []
+        exit_type, exit_px = pricing
         return replace(leg, exit_order_is_limit=(exit_type is OrderType.LIMIT)), [
             OrderIntent(
                 intent_type=IntentType.EXIT_MARKET,
@@ -633,7 +643,10 @@ def _reconcile_complete_exit_row(
     is_sl = oid == leg.sl_order_id
     already = leg.sl_filled_qty if is_sl else leg.exit_filled_qty
     prev_val = leg.sl_filled_value_paise if is_sl else leg.exit_filled_value_paise
-    delta_qty = max(0, fill_qty - already) if fill_qty > 0 else max(0, leg.qty)
+    if fill_qty > 0:
+        delta_qty = max(0, fill_qty - already)
+    else:
+        delta_qty = max(0, leg.qty) if already == 0 else 0
     effective_qty = min(delta_qty, leg.qty) if delta_qty > 0 else 0
     remaining_after = leg.qty - effective_qty
     if fill_qty > 0 and remaining_after > 0 and effective_qty <= 0:
@@ -644,11 +657,11 @@ def _reconcile_complete_exit_row(
         if (fill_qty > 0 and fill_qty == new_ord_qty)
         else prev_val + effective_qty * avg_px
     )
-    val_delta = max(0, new_ord_val - prev_val) if effective_qty > 0 else 0
+    val_delta = (new_ord_val - prev_val) if effective_qty > 0 else 0
     pnl_delta = val_delta - effective_qty * leg.entry_price_paise
     charges = (
         compute_order_charges_paise(
-            Side.SELL, val_delta, cost_config, include_flat_brokerage=(already == 0)
+            Side.SELL, max(0, val_delta), cost_config, include_flat_brokerage=(already == 0)
         )
         if effective_qty > 0
         else 0
@@ -788,9 +801,17 @@ def _reconcile_cancelled_exit_row(
         exit_filled_qty=0 if not is_sl else leg.exit_filled_qty,
         exit_filled_value_paise=0 if not is_sl else leg.exit_filled_value_paise,
         pending_cancel_order_id=(
-            None if leg.pending_cancel_order_id == oid else leg.pending_cancel_order_id
+            other_oid
+            if other_oid is not None
+            else (None if leg.pending_cancel_order_id == oid else leg.pending_cancel_order_id)
         ),
         sell_order_count=new_sell_cnt,
+    )
+    other_is_exit = oid == leg.sl_order_id
+    cancel_order_type = (
+        (OrderType.LIMIT if leg.exit_order_is_limit else OrderType.MARKET)
+        if other_is_exit
+        else OrderType.STOPLOSS_LIMIT
     )
     cancel_intents = (
         [
@@ -799,10 +820,8 @@ def _reconcile_cancelled_exit_row(
                 leg_side=leg_side,
                 contract=leg.contract,
                 transaction_type=Side.SELL,
-                variety=OrderVariety.NORMAL if oid == leg.sl_order_id else OrderVariety.STOPLOSS,
-                order_type=(
-                    OrderType.MARKET if oid == leg.sl_order_id else OrderType.STOPLOSS_LIMIT
-                ),
+                variety=OrderVariety.NORMAL if other_is_exit else OrderVariety.STOPLOSS,
+                order_type=cancel_order_type,
                 qty=remaining + partial_qty,
                 order_id=other_oid,
                 reason="RESIZE_AFTER_PARTIAL",
@@ -954,7 +973,8 @@ def _reconcile_leg(
     exit_filled = _safe_int(exit_row.get("filledshares")) if exit_row is not None else 0
     unbooked_sl = max(0, sl_filled - leg.sl_filled_qty)
     unbooked_exit = max(0, exit_filled - leg.exit_filled_qty)
-    if (sl_done and exit_done) or (unbooked_sl + unbooked_exit > leg.qty):
+    unbooked_total = unbooked_sl + unbooked_exit
+    if (sl_done and exit_done and unbooked_total == 0) or unbooked_total > leg.qty:
         return leg, [], 0, 0, "DOUBLE_FILL_DETECTED"
 
     if reset_monotonic_timers:
@@ -1002,7 +1022,10 @@ def _unwind_orphan_intents(
                 reason=ExitReason.ORPHAN_UNWIND,
             )
         )
-    exit_type, exit_px = _safe_exit_pricing(leg, strategy_config)
+    pricing = _safe_exit_pricing(leg, strategy_config)
+    if pricing is None:
+        return leg, intents
+    exit_type, exit_px = pricing
     unwound = replace(
         leg,
         status=LegStatus.EXIT_PENDING,

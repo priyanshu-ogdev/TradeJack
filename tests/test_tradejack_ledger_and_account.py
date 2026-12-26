@@ -174,10 +174,10 @@ def test_dual_stack_ipv6_validation_and_env_loader(tmp_path: Path) -> None:
     from algotrader.config import load_broker_config_from_env, load_static_ips_from_env
     from algotrader.risk_guard import verify_static_ipv6
 
-    v6 = "2001:db8:800b:c174::7545"
+    v6 = "2606:2800:220:1:248:1893:25c8:1946"
     verify_static_ipv6(v6, v6, require_for_live=True)
     with pytest.raises(PermissionError, match="Static IPv6 mismatch"):
-        verify_static_ipv6(v6, "2001:db8:800b:c174::1", require_for_live=True)
+        verify_static_ipv6(v6, "2606:2800:220:1:248:1893:25c8:1", require_for_live=True)
     with pytest.raises(PermissionError, match="No public IPv6"):
         verify_static_ipv6(v6, None, require_for_live=True)
 

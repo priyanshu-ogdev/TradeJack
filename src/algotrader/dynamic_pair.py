@@ -245,10 +245,17 @@ class DynamicPairCoordinator:
             and not handed_off
             else ()
         )
-        first_ist, first_ns = (
-            (now_ist_sec, now_ns)
-            if next_w.status is WatchStatus.FILLED and pair.first_fill_ist_sec < 0
-            else (pair.first_fill_ist_sec, pair.first_fill_ts_ns)
+        first_ist = (
+            now_ist_sec
+            if next_w.status is WatchStatus.FILLED
+            and pair.first_fill_ist_sec < 0
+            and now_ist_sec >= 0
+            else pair.first_fill_ist_sec
+        )
+        first_ns = (
+            now_ns
+            if next_w.status is WatchStatus.FILLED and pair.first_fill_ts_ns < 0 and now_ns >= 0
+            else pair.first_fill_ts_ns
         )
         other_w, intents, reason = _watch_for(pair, other_side), (), pair.abort_reason
         if next_w.status in _CANCELLED_WATCH:
@@ -309,7 +316,18 @@ class DynamicPairCoordinator:
         cl, rl = cur.lowest_ltp_paise, r.lowest_ltp_paise
         lo = min(cl, rl) if cl > 0 and rl > 0 else (rl or cl)
         ts = max(cur.last_modify_ts_ns, r.last_modify_ts_ns)
-        return _with_watch(pair, leg_side, replace(r, lowest_ltp_paise=lo, last_modify_ts_ns=ts))
+        # Preserve live order_triggered/fill fields on cur when rolling back trigger/limit.
+        return _with_watch(
+            pair,
+            leg_side,
+            replace(
+                cur,
+                trigger_paise=prev_watch.trigger_paise,
+                limit_paise=prev_watch.limit_paise,
+                lowest_ltp_paise=lo,
+                last_modify_ts_ns=ts,
+            ),
+        )
 
     def mark_handed_off(self, pair: DynamicPairState, leg_side: OptionType) -> DynamicPairState:
         if leg_side is OptionType.CE:
@@ -363,8 +381,23 @@ def pair_from_dict(raw: Mapping[str, object]) -> DynamicPairState:
     )
     if not isinstance(r, str) or not isinstance(ch, bool) or not isinstance(ph, bool):
         raise ValueError("Invalid abort_reason or handed_off field")
+    status = PairStatus(str(raw["status"]))
+    if ce_w.order_id is not None and ce_w.order_id == pe_w.order_id:
+        raise ValueError("Persisted pair watches cannot share the same order_id")
+    if (ch and ce_w.status is not WatchStatus.FILLED) or (
+        ph and pe_w.status is not WatchStatus.FILLED
+    ):
+        raise ValueError("Persisted handed_off flag requires WatchStatus.FILLED")
+    if status is PairStatus.BOTH_FILLED and not (
+        ce_w.status is WatchStatus.FILLED and pe_w.status is WatchStatus.FILLED
+    ):
+        raise ValueError("Persisted BOTH_FILLED requires both watches FILLED")
+    if status is PairStatus.ABORTED and not (
+        ce_w.status in _CANCELLED_WATCH and pe_w.status in _CANCELLED_WATCH
+    ):
+        raise ValueError("Persisted ABORTED requires both watches cancelled/expired")
     return DynamicPairState(
-        status=PairStatus(str(raw["status"])),
+        status=status,
         ce_watch=ce_w,
         pe_watch=pe_w,
         first_fill_ist_sec=_req_ts(raw, "first_fill_ist_sec"),

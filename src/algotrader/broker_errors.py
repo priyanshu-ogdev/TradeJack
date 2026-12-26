@@ -18,18 +18,28 @@ _AUTH_KEYWORDS = (
 )
 _RATE_KEYWORDS = ("exceeding access rate", "rate limit", "too many requests")
 _HTTP_429_PATTERN = re.compile(r"\b(?:http[/\s]*|status[:=\s]+)429\b")
-_HTTP_TRANSIENT_PATTERN = re.compile(r"\b(?:http[/\s]*|status[:=\s]+)(?:502|503|504)\b")
-_ERR_AUTH_SCHEME_RE = re.compile(r"(?i)((?:Bearer|Basic)\s+)([^'\",;\r\n}\s]+)")
+_HTTP_TRANSIENT_PATTERN = re.compile(
+    r"\b(?:http[/\s]*|status[:=\s]+)(?:408|500|502|503|504|520|522|524)\b"
+)
+_AMBIGUOUS_WRITE_CODES = frozenset({"AB1000", "AB2001"})
+_ERR_AUTH_SCHEME_RE = re.compile(r"(?i)((?:Bearer|Basic)\s+)([^'\",;&\r\n}\s]+)")
 _ERR_SECRET_KV_RE = re.compile(
     r"(?i)(X-PrivateKey|x-api-key|x-feed-token|x-client-code|api_?key|client_?code|"
-    r"totp_?secret|Authorization|password|totp|pin|jwtToken|refresh_?Token|feedToken|"
-    r"set-cookie|cookie)"
-    r"(['\"]?\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|[^'\",;\r\n}\s]+)"
+    r"totp_?secret|Authorization|password|passphrase|signature|secret|"
+    r"access_?token|auth_?token|id_?token|session_?token|jwtToken|refresh_?Token|"
+    r"feedToken|set-cookie|cookie|totp|pin|token)"
+    r"((?:\\?['\"])?\s*[:=]\s*)"
+    r"(?:\\?'[^']*\\?'|\\?\"[^\"]*\\?\"|[^'\",;&\r\n}\s]+)"
 )
 
 
-def _redact_err_text(text: str) -> str:
+def redact_secret_text(text: str) -> str:
+    """Scrub SmartAPI secrets, headers, tokens, and escaped JSON values from text."""
     return _ERR_SECRET_KV_RE.sub(r"\1\2[REDACTED]", _ERR_AUTH_SCHEME_RE.sub(r"\1[REDACTED]", text))
+
+
+def _redact_err_text(text: str) -> str:
+    return redact_secret_text(text)
 
 
 _TRANSIENT_KEYWORDS = (
@@ -41,6 +51,8 @@ _TRANSIENT_KEYWORDS = (
     "bad gateway",
     "service unavailable",
     "gateway timeout",
+    "internal error",
+    "something went wrong",
     "network is unreachable",
     "name or service not known",
     "getaddrinfo failed",
@@ -107,7 +119,7 @@ def classify_smartapi_response(
         return BrokerAuthError(f"{context} auth error ({code or 'AUTH'}): {msg}")
     if code in _RATE_CODES or _is_rate_limit_msg(lower):
         return BrokerRateLimitError(f"{context} rate limited ({code or 'RATE'}): {msg}")
-    if _is_transient_msg(lower):
+    if code in _AMBIGUOUS_WRITE_CODES or _is_transient_msg(lower):
         if is_write:
             return BrokerAmbiguousOrderError(
                 f"{context} ambiguous transient write error ({code or 'NET'}): {msg}"
