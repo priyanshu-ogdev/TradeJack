@@ -5,6 +5,13 @@ from dataclasses import replace
 
 from algotrader.config import CostConfig, StrategyConfig
 from algotrader.costs import compute_order_charges_paise, compute_sl_limit_paise, round_to_tick
+from algotrader.limit_ladder import (
+    is_urgent_exit_reason,
+    next_escalation_step,
+    resolve_reference_price_paise,
+    select_ladder_price_paise,
+    should_escalate_resting_limit,
+)
 from algotrader.models import (
     EntryQuotes,
     ExitReason,
@@ -220,7 +227,16 @@ class StrangleEngine:
         qty: int,
         ref_ask_paise: int,
     ) -> OrderIntent:
-        if self._cfg.entry_order_type == "LIMIT":
+        if not self._cfg.allow_raw_market_orders:
+            order_type, price = select_ladder_price_paise(
+                Side.BUY,
+                ref_ask_paise,
+                0,
+                contract.tick_size_paise,
+                self._cfg.limit_ladder,
+                is_entry=True,
+            )
+        elif self._cfg.entry_order_type == "LIMIT":
             slip = (ref_ask_paise * self._cfg.entry_limit_slippage_bps) // 10_000
             price = round_to_tick(ref_ask_paise + slip, contract.tick_size_paise, mode="up")
             order_type = OrderType.LIMIT
@@ -241,12 +257,38 @@ class StrangleEngine:
             reason="STRANGLE_ENTRY",
         )
 
+    def hand_off_filled_entry(
+        self,
+        state: StrangleState,
+        leg_side: OptionType,
+        filled_qty: int,
+        avg_fill_paise: int,
+        entry_order_id: str | None = None,
+    ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
+        """Promote a filled dynamic-pair leg into StrangleEngine & emit protective SELL SL."""
+        leg = state.ce_leg if leg_side is OptionType.CE else state.pe_leg
+        if leg is None or leg.status is not LegStatus.ENTRY_PENDING:
+            return state, ()
+        oid = entry_order_id or leg.entry_order_id or ""
+        upd = OrderUpdate(
+            order_id=oid,
+            token=leg.contract.token,
+            status=OrderStatus.COMPLETE,
+            filled_qty=filled_qty,
+            avg_price_paise=avg_fill_paise,
+            ts_ns=0,
+            variety=OrderVariety.STOPLOSS,
+        )
+        return self._on_entry_complete(state, leg_side, leg, upd)
+
     def attach_order_id(
         self,
         state: StrangleState,
         leg_side: OptionType,
         order_id: str,
         slot: OrderSlot = OrderSlot.ENTRY,
+        *,
+        sent_ts_ns: int = -1,
     ) -> StrangleState:
         leg = state.ce_leg if leg_side is OptionType.CE else state.pe_leg
         if leg is None:
@@ -254,9 +296,18 @@ class StrangleEngine:
         if slot is OrderSlot.SL:
             updated = replace(leg, sl_order_id=order_id)
         elif slot is OrderSlot.EXIT:
-            updated = replace(leg, exit_order_id=order_id, pending_cancel_order_id=None)
+            updated = replace(
+                leg,
+                exit_order_id=order_id,
+                pending_cancel_order_id=None,
+                exit_order_sent_ns=sent_ts_ns if sent_ts_ns >= 0 else leg.exit_order_sent_ns,
+            )
         elif slot is OrderSlot.ENTRY:
-            updated = replace(leg, entry_order_id=order_id)
+            updated = replace(
+                leg,
+                entry_order_id=order_id,
+                entry_order_sent_ns=sent_ts_ns if sent_ts_ns >= 0 else leg.entry_order_sent_ns,
+            )
         else:
             raise ValueError(f"Invalid OrderSlot: {slot}")
         return self._with_leg(state, leg_side, updated)
@@ -385,7 +436,10 @@ class StrangleEngine:
                         reason=reason,
                     )
                     unwound, exit_intents = self._close_leg_market(
-                        replace(leg, exit_order_is_limit=False),
+                        replace(
+                            leg,
+                            exit_order_is_limit=not self._cfg.allow_raw_market_orders,
+                        ),
                         reason,
                         force_market=True,
                         emergency=reason is ExitReason.KILL_SWITCH,
@@ -718,18 +772,92 @@ class StrangleEngine:
         )
         return updated, tuple(intents)
 
+    def check_limit_order_escalations(
+        self,
+        state: StrangleState,
+        now_ns: int,
+    ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
+        """Cancel-and-replace stale resting LIMIT exits via the BFO-14 escalation ladder.
+
+        Runs on HALTED as well so KILL_SWITCH marketable LIMIT exits still escalate cleanly.
+        """
+        if state.phase in (StranglePhase.IDLE, StranglePhase.CLOSED):
+            return state, ()
+        if self._cfg.allow_raw_market_orders and self._cfg.exit_order_type != "LIMIT":
+            return state, ()
+        cur = state
+        intents: list[OrderIntent] = []
+        for leg_side in (OptionType.CE, OptionType.PE):
+            leg = cur.ce_leg if leg_side is OptionType.CE else cur.pe_leg
+            if (
+                leg is None
+                or leg.status is not LegStatus.EXIT_PENDING
+                or leg.exit_order_id is None
+                or not leg.exit_order_is_limit
+                or leg.pending_cancel_order_id is not None
+            ):
+                continue
+            urgent = is_urgent_exit_reason(leg.exit_reason)
+            if not should_escalate_resting_limit(
+                sent_ts_ns=leg.exit_order_sent_ns,
+                now_ns=now_ns,
+                step_index=leg.exit_ladder_step,
+                cfg=self._cfg.limit_ladder,
+                urgent=urgent,
+                is_entry=False,
+            ):
+                continue
+            reason = leg.exit_reason or ExitReason.MANUAL
+            cancel_int = OrderIntent(
+                intent_type=IntentType.CANCEL_ORDER,
+                leg_side=leg_side,
+                contract=leg.contract,
+                transaction_type=Side.SELL,
+                variety=OrderVariety.NORMAL,
+                order_type=OrderType.LIMIT,
+                qty=leg.qty,
+                order_id=leg.exit_order_id,
+                reason=reason,
+            )
+            updated = replace(
+                leg,
+                pending_cancel_order_id=leg.exit_order_id,
+                pending_cancel_sent_ns=now_ns,
+                pending_cancel_reason=reason,
+            )
+            cur = self._with_leg(cur, leg_side, updated)
+            intents.append(cancel_int)
+        if not intents:
+            return state, ()
+        return cur, tuple(intents)
+
     def _build_exit_order_pricing(
         self,
         leg: LegPosition,
         *,
         force_market: bool,
     ) -> tuple[OrderType, int]:
-        if force_market or self._cfg.exit_order_type == "MARKET":
+        if self._cfg.allow_raw_market_orders and (
+            force_market or self._cfg.exit_order_type == "MARKET"
+        ):
             return OrderType.MARKET, 0
         tok = leg.contract.token
-        ref_px = self._last_bid_by_token.get(tok, 0) or self._last_ltp_by_token.get(
-            tok, leg.entry_price_paise
+        ref_px = resolve_reference_price_paise(
+            Side.SELL,
+            bid_paise=self._last_bid_by_token.get(tok, 0),
+            ltp_paise=self._last_ltp_by_token.get(tok, 0),
         )
+        if ref_px <= 0:
+            ref_px = leg.entry_price_paise
+        if not self._cfg.allow_raw_market_orders:
+            return select_ladder_price_paise(
+                Side.SELL,
+                ref_px,
+                leg.exit_ladder_step,
+                leg.contract.tick_size_paise,
+                self._cfg.limit_ladder,
+                is_entry=False,
+            )
         tick = leg.contract.tick_size_paise
         raw_slip = (ref_px * self._cfg.exit_limit_slippage_bps) // 10_000
         slip = max(raw_slip, tick if self._cfg.exit_limit_slippage_bps > 0 else 0)
@@ -1143,13 +1271,28 @@ class StrangleEngine:
             return self._with_leg(state, leg_side, cleared), ()
 
         if update.order_id == leg.exit_order_id and leg.status is LegStatus.EXIT_PENDING:
-            urgent_escalation = leg.pending_cancel_order_id == update.order_id and (
-                leg.pending_cancel_reason in (ExitReason.KILL_SWITCH, ExitReason.TIME_SQUAREOFF)
-                or leg.exit_reason in (ExitReason.KILL_SWITCH, ExitReason.TIME_SQUAREOFF)
+            planned_ladder = (
+                leg.pending_cancel_order_id == update.order_id
+                and leg.exit_order_is_limit
+                and not self._cfg.allow_raw_market_orders
+            )
+            urgent_escalation = planned_ladder or (
+                leg.pending_cancel_order_id == update.order_id
+                and (
+                    leg.pending_cancel_reason in (ExitReason.KILL_SWITCH, ExitReason.TIME_SQUAREOFF)
+                    or leg.exit_reason in (ExitReason.KILL_SWITCH, ExitReason.TIME_SQUAREOFF)
+                )
             )
             if urgent_escalation or leg.exit_retries < self._cfg.max_exit_retries:
                 reason = leg.exit_reason or ExitReason.MANUAL
                 next_retries = leg.exit_retries if urgent_escalation else leg.exit_retries + 1
+                next_step = (
+                    next_escalation_step(
+                        leg.exit_ladder_step, self._cfg.limit_ladder, is_entry=False
+                    )
+                    if not self._cfg.allow_raw_market_orders
+                    else leg.exit_ladder_step
+                )
                 retried = replace(
                     leg,
                     exit_order_id=None,
@@ -1157,6 +1300,8 @@ class StrangleEngine:
                     exit_filled_value_paise=0,
                     pending_cancel_order_id=pending_clr,
                     exit_retries=next_retries,
+                    exit_ladder_step=next_step,
+                    exit_order_sent_ns=-1,
                 )
                 retried, intents = self._close_leg_market(
                     retried,

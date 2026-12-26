@@ -20,6 +20,8 @@ from algotrader.broker_errors import (
 )
 from algotrader.config import CostConfig, RiskConfig, StrategyConfig
 from algotrader.costs import compute_order_charges_paise, round_to_tick
+from algotrader.dynamic_entry import WatchStatus
+from algotrader.dynamic_pair import DynamicPairCoordinator, DynamicPairState, PairStatus
 from algotrader.ledger import LedgerMode, TradeLedger
 from algotrader.models import (
     EntryQuotes,
@@ -183,8 +185,231 @@ class TradingSessionRunner:
         self._gate_history: list[Bar5m] | None = None
         self._prepared_gate: PreparedMoveGate | None = None
         self._gate_load_reason: str | None = None
+        self._pair_coord = (
+            DynamicPairCoordinator(session_config.strategy.dynamic_pair)
+            if session_config.strategy.entry_mode == "dynamic_buy_stop"
+            and session_config.strategy.dynamic_pair is not None
+            else None
+        )
+        self._pair_state: DynamicPairState | None = None
         self._init_move_gate()
         self._state = self._restore_and_reconcile()
+        self._restore_dynamic_pair()
+
+    def _restore_dynamic_pair(self) -> None:
+        if self._pair_coord is None or self._store is None:
+            return
+        try:
+            loaded_pair = self._store.load_dynamic_pair()
+        except (OSError, ValueError) as exc:
+            self._health.record_alert(f"PAIR_RESTORE_FAILED: {exc}")
+            logger.warning("Failed loading persisted dynamic pair state: %s", exc)
+            return
+        if loaded_pair is not None:
+            self._pair_state = self._pair_coord.reset_monotonic_timers(loaded_pair)
+
+    def _save_pair_state(self) -> None:
+        if self._store is None:
+            return
+        try:
+            self._store.save_dynamic_pair(self._pair_state)
+        except OSError as exc:
+            self._health.record_alert(f"PAIR_SAVE_FAILED: {exc}")
+            logger.error("Failed persisting dynamic pair state: %s", exc)
+
+    def _is_pair_order_id(self, order_id: str) -> bool:
+        pair = self._pair_state
+        if pair is None or not order_id:
+            return False
+        return order_id in (pair.ce_watch.order_id, pair.pe_watch.order_id)
+
+    def _dispatch_pair_intents(
+        self,
+        intents: tuple[OrderIntent, ...],
+        ts_ns: int,
+        *,
+        prev_pair: DynamicPairState,
+    ) -> None:
+        coord = self._pair_coord
+        if coord is None or not intents:
+            return
+        for raw in intents:
+            cur_state, tagged = self._tag_intent_and_state(self._state, raw)
+            self._state = cur_state
+            if raw.intent_type is IntentType.PLACE_ENTRY and not self._save_state(self._state):
+                self._health.record_alert("ABORTED_DYNAMIC_ENTRY_STATE_SAVE_FAILED")
+                if self._pair_state is not None:
+                    self._pair_state = coord.rollback_place(
+                        self._pair_state, raw.leg_side, failed_ts_ns=ts_ns
+                    )
+                    self._save_pair_state()
+                continue
+            try:
+                updates = self._broker.submit_intent(tagged, ts_ns)
+            except Exception as exc:  # noqa: BLE001 — isolate dynamic pair write failures
+                self._health.broker_errors += 1
+                self._handle_pair_write_error(tagged, exc, ts_ns, prev_pair)
+                continue
+            oid = self._broker.last_order_id
+            if raw.intent_type is IntentType.PLACE_ENTRY and oid and self._pair_state is not None:
+                self._pair_state = coord.attach_order_id(self._pair_state, raw.leg_side, oid)
+                self._state = self._engine.attach_order_id(
+                    self._state, raw.leg_side, oid, OrderSlot.ENTRY, sent_ts_ns=ts_ns
+                )
+            for upd in updates:
+                self._apply_order_update(upd)
+        self._save_pair_state()
+
+    def _handle_pair_write_error(
+        self,
+        intent: OrderIntent,
+        exc: Exception,
+        ts_ns: int,
+        prev_pair: DynamicPairState,
+    ) -> None:
+        coord = self._pair_coord
+        if coord is None or self._pair_state is None:
+            return
+        if isinstance(exc, BrokerAmbiguousOrderError):
+            self._health.ambiguous_orders += 1
+            self._reconcile_needed = True
+            self._health.record_alert(f"AMBIGUOUS_PAIR_ORDER: {intent.intent_type} {exc}")
+            return
+        if intent.intent_type is IntentType.PLACE_ENTRY:
+            self._pair_state = coord.rollback_place(
+                self._pair_state, intent.leg_side, failed_ts_ns=ts_ns
+            )
+            return
+        if intent.intent_type is IntentType.MODIFY_ENTRY:
+            prev_w = prev_pair.ce_watch if intent.leg_side is OptionType.CE else prev_pair.pe_watch
+            cur_w = (
+                self._pair_state.ce_watch
+                if intent.leg_side is OptionType.CE
+                else self._pair_state.pe_watch
+            )
+            self._pair_state = coord.rollback_modify(
+                self._pair_state,
+                intent.leg_side,
+                prev_w,
+                cur_w.lowest_ltp_paise,
+                failed_ts_ns=ts_ns,
+            )
+            if isinstance(exc, BrokerRejectedError):
+                self._reconcile_needed = True
+            return
+        if intent.intent_type is IntentType.CANCEL_ORDER:
+            self._reconcile_needed = True
+
+    def _handle_pair_update(self, update: OrderUpdate) -> None:
+        coord = self._pair_coord
+        pair = self._pair_state
+        if coord is None or pair is None:
+            return
+        next_pair, intents, newly_filled = coord.on_order_update(
+            pair, update, self._last_ist_sec, update.ts_ns
+        )
+        self._pair_state = next_pair
+        for leg_side in newly_filled:
+            w = next_pair.ce_watch if leg_side is OptionType.CE else next_pair.pe_watch
+            self._state, sl_ints = self._engine.hand_off_filled_entry(
+                self._state, leg_side, w.filled_qty, w.avg_fill_paise, w.order_id
+            )
+            self._pair_state = coord.mark_handed_off(self._pair_state, leg_side)
+            if sl_ints:
+                self._dispatch_resilient(self._state, sl_ints, update.ts_ns)
+        if intents:
+            self._dispatch_pair_intents(intents, update.ts_ns, prev_pair=pair)
+        self._maybe_unwind_pair_orphan(update.ts_ns)
+        if self._pair_state is not None and self._pair_state.status in (
+            PairStatus.BOTH_FILLED,
+            PairStatus.ABORTED,
+        ):
+            if (
+                self._pair_state.status is PairStatus.ABORTED
+                and self._state.phase is StranglePhase.ENTERING
+            ):
+                self._state = replace(
+                    self._state,
+                    phase=StranglePhase.CLOSED,
+                    last_exit_reason=ExitReason.ORPHAN_UNWIND,
+                )
+            self._pair_state = None
+        self._save_pair_state()
+
+    def _maybe_unwind_pair_orphan(self, ts_ns: int) -> None:
+        pair = self._pair_state
+        if pair is None or pair.status is not PairStatus.UNWINDING_ORPHAN:
+            return
+        unfilled_settled = all(
+            w.status in (WatchStatus.FILLED, WatchStatus.CANCELLED, WatchStatus.EXPIRED)
+            for w in (pair.ce_watch, pair.pe_watch)
+        )
+        if not unfilled_settled:
+            return
+        # Close any confirmed-unfilled watch leg in StrangleState so phase reaches CLOSED.
+        for side, w in ((OptionType.CE, pair.ce_watch), (OptionType.PE, pair.pe_watch)):
+            leg = self._state.ce_leg if side is OptionType.CE else self._state.pe_leg
+            if (
+                leg is not None
+                and leg.status is LegStatus.ENTRY_PENDING
+                and w.status in (WatchStatus.CANCELLED, WatchStatus.EXPIRED)
+                and w.filled_qty == 0
+            ):
+                closed_leg = replace(
+                    leg, qty=0, status=LegStatus.CLOSED, exit_reason=ExitReason.ORPHAN_UNWIND
+                )
+                self._state = (
+                    replace(self._state, ce_leg=closed_leg)
+                    if side is OptionType.CE
+                    else replace(self._state, pe_leg=closed_leg)
+                )
+        self._state, sq_ints = self._engine.force_squareoff(self._state, ExitReason.ORPHAN_UNWIND)
+        if sq_ints:
+            self._dispatch_resilient(self._state, sq_ints, ts_ns)
+        self._pair_state = None
+        self._save_pair_state()
+
+    def _start_dynamic_pair_entry(
+        self,
+        ce: OptionContract,
+        pe: OptionContract,
+        lots: int,
+        ce_q: Tick,
+        pe_q: Tick,
+        spot_tick: Tick,
+    ) -> None:
+        coord = self._pair_coord
+        if coord is None or self._pair_state is not None:
+            return
+        ce_qty = lots * ce.lot_size
+        pe_qty = lots * pe.lot_size
+        pair = coord.start_pair(
+            ce,
+            pe,
+            ce_qty,
+            pe_qty,
+            ce_ltp_paise=ce_q.ltp_paise,
+            pe_ltp_paise=pe_q.ltp_paise,
+        )
+        self._pair_state = pair
+        self._state = replace(
+            self._state,
+            phase=StranglePhase.ENTERING,
+            ce_leg=LegPosition(contract=ce, qty=ce_qty, status=LegStatus.ENTRY_PENDING),
+            pe_leg=LegPosition(contract=pe, qty=pe_qty, status=LegStatus.ENTRY_PENDING),
+            spot_at_entry_paise=spot_tick.ltp_paise,
+            entry_ts_ns=spot_tick.ts_ns,
+            entry_epoch_ms=time.time_ns() // 1_000_000,
+            trades_today=self._state.trades_today + 1,
+            max_spot_move_bps=0,
+        )
+        self._save_pair_state()
+        for q in (ce_q, pe_q):
+            if self._pair_state is not None:
+                prev_p = self._pair_state
+                self._pair_state, pair_ints = coord.on_option_tick(prev_p, q)
+                if pair_ints:
+                    self._dispatch_pair_intents(pair_ints, q.ts_ns, prev_pair=prev_p)
 
     def _init_move_gate(self) -> None:
         if self._move_gate_cfg is None:
@@ -970,7 +1195,28 @@ class TradingSessionRunner:
                 break
             self.process_tick(tick)
         refreshed_ns = time.monotonic_ns()
-        if not self._reconcile_needed and self._state.phase is not StranglePhase.HALTED:
+        self._run_cycle_timeouts(now_ist_sec, refreshed_ns)
+        return refreshed_ns
+
+    def _run_cycle_timeouts(self, now_ist_sec: int | None, refreshed_ns: int) -> None:
+        if self._reconcile_needed or self._state.phase in (
+            StranglePhase.IDLE,
+            StranglePhase.CLOSED,
+        ):
+            return
+        if self._state.phase is not StranglePhase.HALTED:
+            if (
+                self._pair_coord is not None
+                and self._pair_state is not None
+                and now_ist_sec is not None
+            ):
+                prev_pair = self._pair_state
+                self._pair_state, pair_ints = self._pair_coord.check_timeouts(
+                    prev_pair, now_ist_sec, refreshed_ns
+                )
+                if pair_ints:
+                    self._dispatch_pair_intents(pair_ints, refreshed_ns, prev_pair=prev_pair)
+                self._maybe_unwind_pair_orphan(refreshed_ns)
             self._state, gap_intents = self._engine.check_gap_escalation_timeouts(
                 self._state, refreshed_ns
             )
@@ -978,7 +1224,12 @@ class TradingSessionRunner:
                 self._health.gap_escalations += 1
                 self._dispatch_resilient(self._state, gap_intents, refreshed_ns)
             self._check_mtm_daily_loss(refreshed_ns)
-        return refreshed_ns
+        if not self._reconcile_needed:
+            self._state, esc_intents = self._engine.check_limit_order_escalations(
+                self._state, refreshed_ns
+            )
+            if esc_intents:
+                self._dispatch_resilient(self._state, esc_intents, refreshed_ns)
 
     def drain_queue(self, now_ist_sec: int | None = None) -> None:
         prev_state = self._state
@@ -992,12 +1243,24 @@ class TradingSessionRunner:
         now_ns = time.monotonic_ns()
         kill_active = self._risk.is_kill_switch_active(force=True)
         if kill_active:
+            if self._pair_coord is not None and self._pair_state is not None:
+                prev_pair = self._pair_state
+                self._pair_state, cancel_ints = self._pair_coord.force_cancel_pair(
+                    prev_pair, reason="KILL_SWITCH"
+                )
+                if cancel_ints:
+                    self._dispatch_pair_intents(cancel_ints, now_ns, prev_pair=prev_pair)
             if not self._reconcile_needed and not self._has_queued_exit(self._state):
                 self._state, intents = self._engine.force_squareoff(
                     self._state, ExitReason.KILL_SWITCH
                 )
                 if intents:
                     self._dispatch_resilient(self._state, intents, now_ns)
+            self._state, esc_intents = self._engine.check_limit_order_escalations(
+                self._state, now_ns
+            )
+            if esc_intents and not self._reconcile_needed:
+                self._dispatch_resilient(self._state, esc_intents, now_ns)
         else:
             now_ns = self._drain_active_cycle(now_ist_sec, now_ns, prev_state)
         self._drain_pending_intents(now_ns, kill_active=kill_active)
@@ -1172,9 +1435,7 @@ class TradingSessionRunner:
             out[OptionType.PE] = self._state.pe_leg
         return out
 
-    def _apply_option_tick(self, tick: Tick) -> None:
-        # Apply embedded 5-level depth on consumer thread BEFORE broker.on_tick (zero race).
-        # Always pass depth (even empty) to clear ghost books; clear on REST fallback too.
+    def _feed_broker_option_tick(self, tick: Tick) -> None:
         update_depth = getattr(self._broker, "update_depth", None)
         if callable(update_depth):
             if tick.is_rest_fallback:
@@ -1183,6 +1444,18 @@ class TradingSessionRunner:
                 update_depth(tick.token, tick.bids, tick.asks)
         for upd in self._broker.on_tick(tick):
             self._apply_order_update(upd)
+
+    def _apply_option_tick(self, tick: Tick) -> None:
+        # Apply embedded 5-level depth on consumer thread BEFORE broker.on_tick (zero race).
+        # Always pass depth (even empty) to clear ghost books; clear on REST fallback too.
+        self._feed_broker_option_tick(tick)
+        if self._pair_coord is not None and self._pair_state is not None:
+            prev_pair = self._pair_state
+            self._pair_state, pair_ints = self._pair_coord.on_option_tick(prev_pair, tick)
+            if pair_ints:
+                self._dispatch_pair_intents(pair_ints, tick.ts_ns, prev_pair=prev_pair)
+            self._maybe_unwind_pair_orphan(tick.ts_ns)
+            return
         prev_legs = self._snapshot_open_legs()
         self._state, intents = self._engine.on_option_tick(self._state, tick)
         if intents:
@@ -1200,6 +1473,8 @@ class TradingSessionRunner:
         prev_state = self._state
 
         if self._risk.is_kill_switch_active():
+            if tick.token != self._spot_token:
+                self._feed_broker_option_tick(tick)
             self._state, intents = self._engine.force_squareoff(self._state, ExitReason.KILL_SWITCH)
             if intents:
                 self._dispatch_resilient(self._state, intents, tick.ts_ns)
@@ -1291,59 +1566,62 @@ class TradingSessionRunner:
             return self._gate_decision is not None and self._gate_decision.allow_trade
         return True
 
+    def _try_build_spot_entry(self, tick: Tick) -> tuple[OrderIntent, ...]:
+        expiry = self._master.select_expiry(self._trade_date, self._cfg.min_dte, self._cfg.max_dte)
+        ltp_map = {
+            tok: q.ltp_paise
+            for tok, q in self._quotes.items()
+            if not self._is_quote_stale(tick.ts_ns, q.ts_ns)
+        }
+        ce, pe = self._master.select_balanced_strangle_contracts(
+            expiry=expiry,
+            spot_paise=tick.ltp_paise,
+            offset_mode=self._cfg.otm_offset_mode,
+            offset_value=self._cfg.otm_offset_value,
+            ltp_by_token=ltp_map,
+            max_adjust_steps=self._cfg.balance_premium_max_steps,
+            max_skew_bps=self._cfg.balance_premium_max_skew_bps,
+            min_option_premium_paise=self._cfg.min_option_premium_paise,
+        )
+        ce_q = self._quotes.get(ce.token)
+        pe_q = self._quotes.get(pe.token)
+        if ce_q is None or pe_q is None:
+            return ()
+        if self._is_quote_stale(tick.ts_ns, ce_q.ts_ns) or self._is_quote_stale(
+            tick.ts_ns, pe_q.ts_ns
+        ):
+            return ()
+
+        ce_px = self._entry_buy_price(ce_q, ce.tick_size_paise)
+        pe_px = self._entry_buy_price(pe_q, pe.tick_size_paise)
+        lots = self._resolve_entry_lots(ce, pe, ce_px, pe_px)
+        if lots <= 0:
+            return ()
+        ce_prem, ce_chg = compute_total_buy_cost_paise(
+            lots * ce.lot_size, ce_px, ce.lot_size, ce.freeze_qty, self._costs
+        )
+        pe_prem, pe_chg = compute_total_buy_cost_paise(
+            lots * pe.lot_size, pe_px, pe.lot_size, pe.freeze_qty, self._costs
+        )
+        buy_est = ce_prem + ce_chg + pe_prem + pe_chg
+        net_pnl = self._state.realized_pnl_paise - self._state.charges_paise
+        if not self._risk.can_open_trade(net_pnl, self._state.trades_today, buy_est):
+            return ()
+        if lots != self._cfg.lots:
+            self._cfg = replace(self._cfg, lots=lots)
+            self._engine.set_lots(lots)
+        if self._pair_coord is not None:
+            self._start_dynamic_pair_entry(ce, pe, lots, ce_q, pe_q, tick)
+            return ()
+        quotes = EntryQuotes(ce, pe, ce_q, pe_q, tick.ltp_paise)
+        self._state, intents = self._engine.request_entry(self._state, quotes)
+        return intents
+
     def _handle_spot_tick(self, tick: Tick) -> None:
         if not self._entry_allowed(tick):
             return
-
         try:
-            expiry = self._master.select_expiry(
-                self._trade_date, self._cfg.min_dte, self._cfg.max_dte
-            )
-            ltp_map = {
-                tok: q.ltp_paise
-                for tok, q in self._quotes.items()
-                if not self._is_quote_stale(tick.ts_ns, q.ts_ns)
-            }
-            ce, pe = self._master.select_balanced_strangle_contracts(
-                expiry=expiry,
-                spot_paise=tick.ltp_paise,
-                offset_mode=self._cfg.otm_offset_mode,
-                offset_value=self._cfg.otm_offset_value,
-                ltp_by_token=ltp_map,
-                max_adjust_steps=self._cfg.balance_premium_max_steps,
-                max_skew_bps=self._cfg.balance_premium_max_skew_bps,
-                min_option_premium_paise=self._cfg.min_option_premium_paise,
-            )
-            ce_q = self._quotes.get(ce.token)
-            pe_q = self._quotes.get(pe.token)
-            if ce_q is None or pe_q is None:
-                return
-            if self._is_quote_stale(tick.ts_ns, ce_q.ts_ns) or self._is_quote_stale(
-                tick.ts_ns, pe_q.ts_ns
-            ):
-                return
-
-            ce_px = self._entry_buy_price(ce_q, ce.tick_size_paise)
-            pe_px = self._entry_buy_price(pe_q, pe.tick_size_paise)
-            lots = self._resolve_entry_lots(ce, pe, ce_px, pe_px)
-            if lots <= 0:
-                return
-            ce_prem, ce_chg = compute_total_buy_cost_paise(
-                lots * ce.lot_size, ce_px, ce.lot_size, ce.freeze_qty, self._costs
-            )
-            pe_prem, pe_chg = compute_total_buy_cost_paise(
-                lots * pe.lot_size, pe_px, pe.lot_size, pe.freeze_qty, self._costs
-            )
-            buy_est = ce_prem + ce_chg + pe_prem + pe_chg
-            net_pnl = self._state.realized_pnl_paise - self._state.charges_paise
-            if not self._risk.can_open_trade(net_pnl, self._state.trades_today, buy_est):
-                return
-            if lots != self._cfg.lots:
-                self._cfg = replace(self._cfg, lots=lots)
-                self._engine.set_lots(lots)
-
-            quotes = EntryQuotes(ce, pe, ce_q, pe_q, tick.ltp_paise)
-            self._state, intents = self._engine.request_entry(self._state, quotes)
+            intents = self._try_build_spot_entry(tick)
         except BrokerAuthError as exc:
             self._try_refresh_auth()
             logger.warning("Entry skipped on auth error: %s", exc)
@@ -1377,6 +1655,9 @@ class TradingSessionRunner:
     def _apply_order_update(self, update: OrderUpdate) -> None:
         if update.filled_qty > 0:
             self._last_funds_ns = 0
+        if self._pair_coord is not None and self._is_pair_order_id(update.order_id):
+            self._handle_pair_update(update)
+            return
         prev_phase = self._state.phase
         prev_legs = self._snapshot_open_legs()
         self._state, followups = self._engine.on_order_update(self._state, update)

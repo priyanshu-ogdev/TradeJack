@@ -14,6 +14,7 @@ from typing import TypedDict
 
 from algotrader.config import CostConfig, StrategyConfig
 from algotrader.costs import compute_order_charges_paise, compute_sl_limit_paise, round_to_tick
+from algotrader.dynamic_pair import DynamicPairState, pair_from_dict, pair_to_dict
 from algotrader.models import (
     ExitReason,
     IntentType,
@@ -156,6 +157,10 @@ def _leg_from_dict(raw: Mapping[str, object] | None) -> LegPosition | None:
         buy_order_count=max(0, int(str(raw.get("buy_order_count", 0)))),
         sell_order_count=max(0, int(str(raw.get("sell_order_count", 0)))),
         accrued_charges_paise=max(0, int(str(raw.get("accrued_charges_paise", 0)))),
+        entry_ladder_step=max(0, int(str(raw.get("entry_ladder_step", 0)))),
+        entry_order_sent_ns=int(str(raw.get("entry_order_sent_ns", -1))),
+        exit_ladder_step=max(0, int(str(raw.get("exit_ladder_step", 0)))),
+        exit_order_sent_ns=int(str(raw.get("exit_order_sent_ns", -1))),
     )
 
 
@@ -192,6 +197,43 @@ class JsonStateStore:
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
+
+    def _pair_path(self) -> Path:
+        return self._path.with_name(f"{self._path.stem}_pair.json")
+
+    def save_dynamic_pair(self, pair: DynamicPairState | None) -> None:
+        target = self._pair_path()
+        if pair is None:
+            target.unlink(missing_ok=True)
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(pair_to_dict(pair), separators=(",", ":"))
+        fd, tmp_name = tempfile.mkstemp(
+            dir=target.parent,
+            prefix=f".{target.name}.{os.getpid()}.{threading.get_ident()}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def load_dynamic_pair(self) -> DynamicPairState | None:
+        target = self._pair_path()
+        if not target.exists():
+            return None
+        if target.stat().st_size > _MAX_STATE_FILE_BYTES:
+            raise ValueError(f"Pair state file {target} exceeds max size {_MAX_STATE_FILE_BYTES}")
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise ValueError("Persisted dynamic pair root must be a JSON object")
+        return pair_from_dict(raw)
 
     def load(self) -> StrangleState | None:
         if not self._path.exists():

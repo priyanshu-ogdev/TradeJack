@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -30,6 +31,8 @@ from algotrader.config import (
     load_static_ips_from_env,
     parse_ist_time_sec,
 )
+from algotrader.dynamic_entry import DynamicEntryConfig
+from algotrader.dynamic_pair import DynamicPairConfig
 from algotrader.ledger import LedgerMode, TradeLedger, indian_financial_year
 from algotrader.models import (
     ExitReason,
@@ -197,9 +200,31 @@ def _add_session_args(cmd: argparse.ArgumentParser, *, include_mode: bool) -> No
     cmd.add_argument(
         "--exit-limit-slippage-bps",
         type=int,
-        default=50,
-        help="Marketable LIMIT sell buffer below bid in bps (default 50)",
+        default=200,
+        help="Marketable LIMIT sell buffer below bid in bps (default 200)",
     )
+    cmd.add_argument(
+        "--bfo-safe-limits",
+        action="store_true",
+        help="Enforce BFO-14 marketable LIMIT ladder on ALL orders including urgent exits",
+    )
+    cmd.add_argument(
+        "--sim-reject-market",
+        action="store_true",
+        help="Paper mode: reject raw MARKET orders like BSE 'Market Order Out Of Range'",
+    )
+    cmd.add_argument(
+        "--entry-mode",
+        choices=("immediate", "dynamic_buy_stop"),
+        default="immediate",
+        help="Entry execution mode (default immediate; dynamic_buy_stop uses dip-trailing pair)",
+    )
+    cmd.add_argument("--dyn-rebound-bps", type=int, default=500)
+    cmd.add_argument("--dyn-buy-limit-buffer-bps", type=int, default=200)
+    cmd.add_argument("--dyn-max-entry-price-inr", type=float, default=0.0)
+    cmd.add_argument("--dyn-min-entry-price-inr", type=float, default=5.0)
+    cmd.add_argument("--dyn-step-ticks", type=int, default=2)
+    cmd.add_argument("--dyn-pair-fill-timeout-sec", type=int, default=120)
     cmd.add_argument(
         "--latency-ms",
         type=int,
@@ -527,6 +552,22 @@ def _build_session_configs(
         raise ValueError("--capital-inr must be >= 0")
     if args.use_rms_cash and args.capital_inr > 0:
         raise ValueError("--use-rms-cash and --capital-inr are mutually exclusive")
+    entry_type = "LIMIT" if args.bfo_safe_limits else args.entry_order_type
+    exit_type = "LIMIT" if args.bfo_safe_limits else args.exit_order_type
+    dyn_pair = (
+        DynamicPairConfig(
+            entry=DynamicEntryConfig(
+                rebound_bps=args.dyn_rebound_bps,
+                buy_limit_buffer_bps=args.dyn_buy_limit_buffer_bps,
+                max_entry_price_paise=round(args.dyn_max_entry_price_inr * 100),
+                min_entry_price_paise=round(args.dyn_min_entry_price_inr * 100),
+                step_ticks=args.dyn_step_ticks,
+            ),
+            pair_fill_timeout_sec=args.dyn_pair_fill_timeout_sec,
+        )
+        if args.entry_mode == "dynamic_buy_stop"
+        else None
+    )
     s_cfg = StrategyConfig(
         lots=args.lots,
         otm_offset_mode=args.offset_mode,
@@ -538,10 +579,13 @@ def _build_session_configs(
         stagnation_check_sec=args.stagnation_sec,
         allow_reentry=args.allow_reentry,
         reentry_cooldown_sec=args.reentry_cooldown_sec,
-        entry_order_type=args.entry_order_type,
+        entry_order_type=entry_type,
         entry_limit_slippage_bps=args.entry_limit_slippage_bps,
-        exit_order_type=args.exit_order_type,
+        exit_order_type=exit_type,
         exit_limit_slippage_bps=args.exit_limit_slippage_bps,
+        allow_raw_market_orders=not args.bfo_safe_limits,
+        entry_mode=args.entry_mode,
+        dynamic_pair=dyn_pair,
         require_bid_ask_quotes=True if is_live else args.require_bid_ask,
     )
     risk_cfg = RiskConfig(
@@ -721,10 +765,12 @@ def _build_exec_broker(
         return live_feed, None, "LIVE"
     run_tag = now_ist_datetime().strftime("S%H%M%S_")
     sim_cfg = (
-        PaperSimConfig(id_prefix=run_tag)
+        PaperSimConfig(id_prefix=run_tag, reject_market_orders=args.sim_reject_market)
         if args.ideal_paper
         else PaperSimConfig.realistic_live(latency_ms=args.latency_ms, id_prefix=run_tag)
     )
+    if args.sim_reject_market and not args.ideal_paper:
+        sim_cfg = replace(sim_cfg, reject_market_orders=True)
     paper = PaperBroker(costs, sim_config=sim_cfg)
     return paper, paper, "PAPER"
 

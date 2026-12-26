@@ -28,6 +28,7 @@ class PaperSimConfig:
     depth_book_enabled: bool = False
     require_trade_through_for_limit: bool = False
     validate_bfo_rules: bool = False
+    reject_market_orders: bool = False
     max_ops: int | None = None
     id_prefix: str = ""
 

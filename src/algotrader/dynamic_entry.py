@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 
 from algotrader.costs import round_to_tick
 from algotrader.models import (
     IntentType,
     OptionContract,
+    OptionType,
     OrderIntent,
     OrderStatus,
     OrderType,
@@ -19,9 +21,14 @@ from algotrader.models import (
 class WatchStatus(StrEnum):
     WATCHING = "WATCHING"
     ORDER_RESTING = "ORDER_RESTING"
+    CANCEL_PENDING = "CANCEL_PENDING"
     FILLED = "FILLED"
     CANCELLED = "CANCELLED"
     EXPIRED = "EXPIRED"
+
+
+_TERMINAL_WATCH_STATUSES = (WatchStatus.FILLED, WatchStatus.CANCELLED, WatchStatus.EXPIRED)
+_ACTIVE_WATCH_STATUSES = (WatchStatus.WATCHING, WatchStatus.ORDER_RESTING)
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +79,9 @@ class LegEntryWatch:
     filled_qty: int = 0
     avg_fill_paise: int = 0
     order_triggered: bool = False
+    pending_cancel_reason: str = ""
+    filled_value_paise: int = 0
+    cancel_is_expiry: bool = False
 
 
 def compute_buy_stop_prices(
@@ -134,13 +144,39 @@ class DynamicBuyWatchEngine:
         )
 
     def attach_order_id(self, watch: LegEntryWatch, order_id: str) -> LegEntryWatch:
-        if not order_id or watch.status in (
-            WatchStatus.FILLED,
-            WatchStatus.CANCELLED,
-            WatchStatus.EXPIRED,
+        if not order_id or watch.status in _TERMINAL_WATCH_STATUSES:
+            return watch
+        if watch.status is WatchStatus.CANCEL_PENDING:
+            return replace(watch, order_id=order_id) if watch.order_id is None else watch
+        return replace(watch, order_id=order_id, status=WatchStatus.ORDER_RESTING)
+
+    def rollback_place(
+        self,
+        watch: LegEntryWatch,
+        *,
+        failed_ts_ns: int = -1,
+    ) -> LegEntryWatch:
+        """Restore WATCHING after a definite place failure while retaining low & cooldown."""
+        if (
+            watch.status in (*_TERMINAL_WATCH_STATUSES, WatchStatus.CANCEL_PENDING)
+            or watch.filled_qty > 0
         ):
             return watch
-        return replace(watch, order_id=order_id, status=WatchStatus.ORDER_RESTING)
+        return replace(
+            watch,
+            status=WatchStatus.WATCHING,
+            trigger_paise=0,
+            limit_paise=0,
+            order_id=None,
+            order_triggered=False,
+            last_modify_ts_ns=max(watch.last_modify_ts_ns, failed_ts_ns),
+        )
+
+    def reset_monotonic_timers(self, watch: LegEntryWatch) -> LegEntryWatch:
+        """Clear monotonic nanosecond cooldown timestamps for restart/reboot safety."""
+        if watch.last_modify_ts_ns == -1:
+            return watch
+        return replace(watch, last_modify_ts_ns=-1)
 
     def rollback_modify(
         self,
@@ -162,12 +198,17 @@ class DynamicBuyWatchEngine:
         self,
         watch: LegEntryWatch,
         now_ist_sec: int,
+        *,
+        confirm_immediately: bool = True,
     ) -> tuple[LegEntryWatch, tuple[OrderIntent, ...]]:
         """Clock-driven window expiry so silent feeds never leave resting BUY stops alive."""
-        if watch.status in (WatchStatus.WATCHING, WatchStatus.ORDER_RESTING) and (
-            now_ist_sec >= self._cfg.entry_end_sec
-        ):
-            return self.force_cancel(watch, reason="ENTRY_WINDOW_EXPIRED", expired=True)
+        if watch.status in _ACTIVE_WATCH_STATUSES and now_ist_sec >= self._cfg.entry_end_sec:
+            return self.force_cancel(
+                watch,
+                reason="ENTRY_WINDOW_EXPIRED",
+                expired=True,
+                confirm_immediately=confirm_immediately,
+            )
         return watch, ()
 
     def force_cancel(
@@ -176,11 +217,23 @@ class DynamicBuyWatchEngine:
         reason: str = "ENTRY_CANCELLED",
         *,
         expired: bool = False,
+        confirm_immediately: bool = True,
     ) -> tuple[LegEntryWatch, tuple[OrderIntent, ...]]:
-        if watch.status in (WatchStatus.FILLED, WatchStatus.CANCELLED, WatchStatus.EXPIRED):
+        if watch.status in (*_TERMINAL_WATCH_STATUSES, WatchStatus.CANCEL_PENDING):
             return watch, ()
-        next_status = WatchStatus.EXPIRED if expired else WatchStatus.CANCELLED
-        if watch.status is WatchStatus.ORDER_RESTING and watch.order_id is not None:
+        terminal_status = WatchStatus.EXPIRED if expired else WatchStatus.CANCELLED
+        if watch.status is WatchStatus.ORDER_RESTING:
+            if watch.order_id is None:
+                # Ambiguous resting order without an attached order_id must be reconciled first.
+                return (
+                    replace(
+                        watch,
+                        status=WatchStatus.CANCEL_PENDING,
+                        pending_cancel_reason=reason,
+                        cancel_is_expiry=expired,
+                    ),
+                    (),
+                )
             intent = OrderIntent(
                 intent_type=IntentType.CANCEL_ORDER,
                 leg_side=watch.contract.option_type,
@@ -192,8 +245,34 @@ class DynamicBuyWatchEngine:
                 order_id=watch.order_id,
                 reason=reason,
             )
-            return replace(watch, status=next_status), (intent,)
-        return replace(watch, status=next_status), ()
+            if confirm_immediately:
+                return (
+                    replace(
+                        watch,
+                        status=terminal_status,
+                        pending_cancel_reason="",
+                        cancel_is_expiry=expired,
+                    ),
+                    (intent,),
+                )
+            return (
+                replace(
+                    watch,
+                    status=WatchStatus.CANCEL_PENDING,
+                    pending_cancel_reason=reason,
+                    cancel_is_expiry=expired,
+                ),
+                (intent,),
+            )
+        return (
+            replace(
+                watch,
+                status=terminal_status,
+                pending_cancel_reason="",
+                cancel_is_expiry=expired,
+            ),
+            (),
+        )
 
     def on_tick(
         self,
@@ -201,17 +280,27 @@ class DynamicBuyWatchEngine:
         ltp_paise: int,
         ts_ns: int,
         ist_sec_of_day: int,
+        *,
+        is_rest_fallback: bool = False,
+        confirm_immediately: bool = True,
     ) -> tuple[LegEntryWatch, tuple[OrderIntent, ...]]:
-        if watch.status not in (WatchStatus.WATCHING, WatchStatus.ORDER_RESTING):
-            return watch, ()
-        if ltp_paise <= 0:
+        if is_rest_fallback or ltp_paise <= 0 or watch.status not in _ACTIVE_WATCH_STATUSES:
             return watch, ()
         if ist_sec_of_day >= self._cfg.entry_end_sec:
-            return self.force_cancel(watch, reason="ENTRY_WINDOW_EXPIRED", expired=True)
+            return self.force_cancel(
+                watch,
+                reason="ENTRY_WINDOW_EXPIRED",
+                expired=True,
+                confirm_immediately=confirm_immediately,
+            )
 
         if ltp_paise < self._cfg.min_entry_price_paise:
             if self._cfg.cancel_on_floor_breach and watch.status is WatchStatus.ORDER_RESTING:
-                return self.force_cancel(watch, reason="BELOW_MIN_PREMIUM_FLOOR")
+                return self.force_cancel(
+                    watch,
+                    reason="BELOW_MIN_PREMIUM_FLOOR",
+                    confirm_immediately=confirm_immediately,
+                )
             return watch, ()
 
         new_low = (
@@ -303,7 +392,14 @@ class DynamicBuyWatchEngine:
     def on_order_update(self, watch: LegEntryWatch, update: OrderUpdate) -> LegEntryWatch:
         if watch.order_id is None or update.order_id != watch.order_id:
             return watch
+        if watch.status is WatchStatus.FILLED:
+            return watch
         if update.status is OrderStatus.OPEN:
+            new_val = (
+                max(watch.filled_value_paise, update.filled_qty * update.avg_price_paise)
+                if update.filled_qty > 0 and update.avg_price_paise > 0
+                else watch.filled_value_paise
+            )
             return replace(
                 watch,
                 order_triggered=True,
@@ -311,6 +407,7 @@ class DynamicBuyWatchEngine:
                 avg_fill_paise=(
                     update.avg_price_paise if update.avg_price_paise > 0 else watch.avg_fill_paise
                 ),
+                filled_value_paise=new_val,
             )
         if update.status is OrderStatus.COMPLETE or (
             update.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED) and update.filled_qty > 0
@@ -318,14 +415,137 @@ class DynamicBuyWatchEngine:
             if update.filled_qty > 0 and update.avg_price_paise <= 0:
                 return watch
             qty = update.filled_qty if update.filled_qty > 0 else watch.qty
+            new_val = (
+                max(watch.filled_value_paise, qty * update.avg_price_paise)
+                if update.avg_price_paise > 0
+                else watch.filled_value_paise
+            )
             return replace(
                 watch,
                 status=WatchStatus.FILLED,
                 filled_qty=qty,
                 avg_fill_paise=update.avg_price_paise,
+                filled_value_paise=new_val,
+                pending_cancel_reason="",
             )
         if update.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED):
             if watch.filled_qty > 0:
                 return watch
-            return replace(watch, status=WatchStatus.CANCELLED, order_id=None)
+            terminal = WatchStatus.EXPIRED if watch.cancel_is_expiry else WatchStatus.CANCELLED
+            return replace(
+                watch,
+                status=terminal,
+                order_id=None,
+                pending_cancel_reason="",
+            )
         return watch
+
+
+def _parse_strict_int(raw: object, name: str) -> int:
+    if isinstance(raw, bool) or raw is None or raw == "":
+        raise ValueError(f"Invalid integer field {name}")
+    return int(str(raw))
+
+
+def _parse_strict_bool(raw: object, name: str) -> bool:
+    if not isinstance(raw, bool):
+        raise ValueError(f"Invalid boolean field {name}")
+    return raw
+
+
+def _contract_from_dict(raw: Mapping[str, object]) -> OptionContract:
+    symbol = str(raw["symbol"]).strip()
+    token = str(raw["token"]).strip()
+    expiry = str(raw["expiry"]).strip()
+    exchange = str(raw.get("exchange", "BFO")).strip().upper()
+    lot_size = _parse_strict_int(raw["lot_size"], "lot_size")
+    tick_size_paise = _parse_strict_int(raw["tick_size_paise"], "tick_size_paise")
+    freeze_qty = _parse_strict_int(raw.get("freeze_qty", 1000), "freeze_qty")
+    strike_paise = _parse_strict_int(raw["strike_paise"], "strike_paise")
+    if (
+        not symbol
+        or not token
+        or not expiry
+        or exchange != "BFO"
+        or lot_size <= 0
+        or tick_size_paise <= 0
+        or freeze_qty < lot_size
+        or strike_paise <= 0
+    ):
+        raise ValueError("Invalid persisted BFO contract invariants")
+    return OptionContract(
+        symbol=symbol,
+        token=token,
+        expiry=expiry,
+        strike_paise=strike_paise,
+        option_type=OptionType(str(raw["option_type"])),
+        lot_size=lot_size,
+        tick_size_paise=tick_size_paise,
+        exchange=exchange,
+        freeze_qty=freeze_qty,
+    )
+
+
+def watch_to_dict(watch: LegEntryWatch) -> dict[str, object]:
+    """Serialize a LegEntryWatch into a JSON-compatible dictionary."""
+    data = asdict(watch)
+    data["status"] = watch.status.value
+    data["contract"]["option_type"] = watch.contract.option_type.value
+    return data
+
+
+def watch_from_dict(raw: Mapping[str, object]) -> LegEntryWatch:
+    """Deserialize and validate a persisted LegEntryWatch payload."""
+    contract_raw = raw["contract"]
+    if not isinstance(contract_raw, Mapping):
+        raise ValueError("Invalid persisted watch contract payload")
+    contract = _contract_from_dict(contract_raw)
+    qty = _parse_strict_int(raw["qty"], "qty")
+    status = WatchStatus(str(raw["status"]))
+    lowest_ltp_paise = _parse_strict_int(raw.get("lowest_ltp_paise", 0), "lowest_ltp_paise")
+    trigger_paise = _parse_strict_int(raw.get("trigger_paise", 0), "trigger_paise")
+    limit_paise = _parse_strict_int(raw.get("limit_paise", 0), "limit_paise")
+    last_modify_ts_ns = _parse_strict_int(raw.get("last_modify_ts_ns", -1), "last_modify_ts_ns")
+    filled_qty = _parse_strict_int(raw.get("filled_qty", 0), "filled_qty")
+    avg_fill_paise = _parse_strict_int(raw.get("avg_fill_paise", 0), "avg_fill_paise")
+    filled_value_paise = _parse_strict_int(raw.get("filled_value_paise", 0), "filled_value_paise")
+    order_triggered = _parse_strict_bool(raw.get("order_triggered", False), "order_triggered")
+    cancel_is_expiry = _parse_strict_bool(raw.get("cancel_is_expiry", False), "cancel_is_expiry")
+    if qty <= 0 or qty % contract.lot_size != 0 or qty > contract.freeze_qty:
+        raise ValueError("Invalid persisted watch qty invariants")
+    if (
+        lowest_ltp_paise < 0
+        or trigger_paise < 0
+        or limit_paise < 0
+        or filled_qty < 0
+        or filled_qty > qty
+        or avg_fill_paise < 0
+        or filled_value_paise < 0
+        or last_modify_ts_ns < -1
+    ):
+        raise ValueError("Invalid persisted watch numeric invariants")
+    if trigger_paise > 0 and limit_paise > 0 and limit_paise < trigger_paise:
+        raise ValueError("Invalid persisted BUY SL limit below trigger")
+    if status is WatchStatus.FILLED and (filled_qty <= 0 or avg_fill_paise <= 0):
+        raise ValueError("Persisted FILLED watch requires positive filled_qty and avg_fill_paise")
+    order_id_raw = raw.get("order_id")
+    order_id = str(order_id_raw) if isinstance(order_id_raw, str) and order_id_raw else None
+    pending_reason_raw = raw.get("pending_cancel_reason", "")
+    if not isinstance(pending_reason_raw, str):
+        raise ValueError("Invalid pending_cancel_reason field")
+    return LegEntryWatch(
+        contract=contract,
+        qty=qty,
+        status=status,
+        lowest_ltp_paise=lowest_ltp_paise,
+        trigger_paise=trigger_paise,
+        limit_paise=limit_paise,
+        order_id=order_id,
+        last_modify_ts_ns=last_modify_ts_ns,
+        filled_qty=filled_qty,
+        avg_fill_paise=avg_fill_paise,
+        order_triggered=order_triggered,
+        pending_cancel_reason=pending_reason_raw,
+        filled_value_paise=filled_value_paise,
+        cancel_is_expiry=cancel_is_expiry,
+    )

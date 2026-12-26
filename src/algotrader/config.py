@@ -8,6 +8,9 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
+from algotrader.dynamic_pair import DynamicPairConfig
+from algotrader.limit_ladder import LimitLadderConfig
+
 
 def parse_ist_time_sec(hhmmss: str) -> int:
     """Convert an 'HH:MM:SS' IST time string to integer seconds since midnight."""
@@ -58,6 +61,10 @@ class StrategyConfig:
     exit_order_type: Literal["MARKET", "LIMIT"] = "MARKET"
     exit_limit_slippage_bps: int = 200
     max_exit_retries: int = 3
+    allow_raw_market_orders: bool = True
+    limit_ladder: LimitLadderConfig = field(default_factory=LimitLadderConfig)
+    entry_mode: Literal["immediate", "dynamic_buy_stop"] = "immediate"
+    dynamic_pair: DynamicPairConfig | None = None
 
     # Precomputed integer hot-path thresholds (derived in __post_init__).
     entry_start_sec: int = field(init=False)
@@ -136,10 +143,23 @@ class StrategyConfig:
             raise ValueError("balance_premium bounds must be non-negative")
         if self.min_option_premium_paise <= 0 or self.max_bid_ask_spread_bps < 0:
             raise ValueError("Premium/spread bounds must be positive/non-negative")
+        self._validate_entry_order_modes()
+
+    def _validate_entry_order_modes(self) -> None:
         if self.entry_order_type not in ("MARKET", "LIMIT"):
             raise ValueError(f"Invalid entry_order_type: {self.entry_order_type}")
         if not (0 <= self.entry_limit_slippage_bps < 10_000):
             raise ValueError("entry_limit_slippage_bps must be in [0, 10000)")
+        if self.entry_mode not in ("immediate", "dynamic_buy_stop"):
+            raise ValueError(f"Invalid entry_mode: {self.entry_mode}")
+        if self.entry_mode == "dynamic_buy_stop" and self.dynamic_pair is None:
+            raise ValueError("dynamic_pair config is required when entry_mode='dynamic_buy_stop'")
+        if not self.allow_raw_market_orders and (
+            self.entry_order_type == "MARKET" or self.exit_order_type == "MARKET"
+        ):
+            raise ValueError(
+                "allow_raw_market_orders=False requires LIMIT entry_order_type and exit_order_type"
+            )
 
     def _validate_stops_and_exits(self) -> None:
         if not math.isfinite(self.sl_pct) or not (0.0 < self.sl_pct < 1.0):

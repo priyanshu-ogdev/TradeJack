@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-from algotrader.config import CostConfig
 from algotrader.models import Side
+
+if TYPE_CHECKING:
+    from algotrader.config import CostConfig
 
 
 @dataclass(frozen=True, slots=True)

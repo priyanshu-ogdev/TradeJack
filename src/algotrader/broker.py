@@ -990,6 +990,12 @@ class PaperBroker:
 
     def submit_intent(self, intent: OrderIntent, ts_ns: int) -> list[OrderUpdate]:
         self._last_order_id = None
+        if (
+            self._sim.reject_market_orders
+            and intent.intent_type is not IntentType.CANCEL_ORDER
+            and intent.order_type is OrderType.MARKET
+        ):
+            raise BrokerRejectedError("BFO simulated rejection: Market Order Out Of Range")
         if self._sim.validate_bfo_rules and intent.intent_type is not IntentType.CANCEL_ORDER:
             validate_bfo_order_intent(intent)
         if self._limiter is not None:
@@ -2320,15 +2326,18 @@ def _attach_submitted_id(
     state: StrangleState,
     intent: OrderIntent,
     oid: str | None,
+    ts_ns: int = -1,
 ) -> StrangleState:
     if oid is None:
         return state
     if intent.intent_type is IntentType.PLACE_ENTRY:
-        return engine.attach_order_id(state, intent.leg_side, oid, OrderSlot.ENTRY)
+        return engine.attach_order_id(
+            state, intent.leg_side, oid, OrderSlot.ENTRY, sent_ts_ns=ts_ns
+        )
     if intent.intent_type is IntentType.PLACE_SL:
-        return engine.attach_order_id(state, intent.leg_side, oid, OrderSlot.SL)
+        return engine.attach_order_id(state, intent.leg_side, oid, OrderSlot.SL, sent_ts_ns=ts_ns)
     if intent.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND):
-        return engine.attach_order_id(state, intent.leg_side, oid, OrderSlot.EXIT)
+        return engine.attach_order_id(state, intent.leg_side, oid, OrderSlot.EXIT, sent_ts_ns=ts_ns)
     return state
 
 
@@ -2554,7 +2563,7 @@ def dispatch_intents_safe(
             failures.append((exec_intent, exc))
             continue
 
-        state = _attach_submitted_id(engine, state, exec_intent, broker.last_order_id)
+        state = _attach_submitted_id(engine, state, exec_intent, broker.last_order_id, ts_ns)
         if on_state_step is not None:
             on_state_step(state)
         if exec_intent.intent_type is IntentType.CANCEL_ORDER:

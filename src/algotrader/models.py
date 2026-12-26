@@ -161,6 +161,10 @@ class LegPosition:
     buy_order_count: int = 0
     sell_order_count: int = 0
     accrued_charges_paise: int = 0
+    entry_ladder_step: int = 0
+    entry_order_sent_ns: int = -1
+    exit_ladder_step: int = 0
+    exit_order_sent_ns: int = -1
 
 
 @dataclass(frozen=True, slots=True)
