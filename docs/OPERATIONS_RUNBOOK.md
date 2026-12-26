@@ -23,7 +23,7 @@ Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** running
 
 ## Market Hours (09:15 – 15:30 IST)
 
-- **Entry Window:** `09:20:00` – `09:30:00 IST` (configurable via `--offset-value` / `StrategyConfig`).
+- **Entry Window:** `09:20:00` – `09:30:00 IST` (strike distance configurable via `--offset-value`; entry window configured in `StrategyConfig`).
 - **Monitoring on Phone:** Watch live orders, fills, and exchange-side `STOPLOSS_LIMIT` orders directly in the **Angel One mobile app** (**Orders** / **Positions**).
 - **Mandatory Time Exits:**
   - **Thursday / 0-DTE Expiry Day:** Hard exit at **12:00:00 IST** (never hold past noon on expiry!).
@@ -41,7 +41,7 @@ Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** running
 1. Confirm `tradejack status` shows `positions=0` and no stale open SL orders.
 2. Review daily ledger & export periodic tax backup:
    ```powershell
-   tradejack tax-report --fy FY2026-27 --export-csv data/tradejack_fy2026_27.csv
+   tradejack tax-report --mode LIVE --fy FY2026-27 --export-csv data/tradejack_fy2026_27.csv
    ```
 3. Keep daily logs / CSV backups in a safe folder (e.g. cloud backup of `data/tradejack_ledger.jsonl` — never back up `.env` in plaintext to public repos).
 

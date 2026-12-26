@@ -18,6 +18,19 @@ _AUTH_KEYWORDS = (
 )
 _RATE_KEYWORDS = ("exceeding access rate", "rate limit", "too many requests")
 _HTTP_429_PATTERN = re.compile(r"\b429\b")
+_ERR_AUTH_SCHEME_RE = re.compile(r"(?i)((?:Bearer|Basic)\s+)([^'\",;\r\n}\s]+)")
+_ERR_SECRET_KV_RE = re.compile(
+    r"(?i)(X-PrivateKey|x-api-key|x-feed-token|x-client-code|api_?key|client_?code|"
+    r"totp_?secret|Authorization|password|totp|pin|jwtToken|refresh_?Token|feedToken|"
+    r"set-cookie|cookie)"
+    r"(['\"]?\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|[^'\",;\r\n}\s]+)"
+)
+
+
+def _redact_err_text(text: str) -> str:
+    return _ERR_SECRET_KV_RE.sub(r"\1\2[REDACTED]", _ERR_AUTH_SCHEME_RE.sub(r"\1[REDACTED]", text))
+
+
 _TRANSIENT_KEYWORDS = (
     "timed out",
     "timeout",
@@ -72,8 +85,10 @@ def classify_smartapi_response(resp: object, context: str) -> BrokerError:
     """Classify a non-success SmartAPI mapping payload into a typed BrokerError."""
     if not isinstance(resp, Mapping):
         return BrokerTransientError(f"{context}: invalid non-mapping response")
-    code = str(resp.get("errorcode") or resp.get("errorCode") or "").strip().upper()
-    msg = str(resp.get("message") or resp.get("text") or "unknown").strip()
+    code = _redact_err_text(
+        str(resp.get("errorcode") or resp.get("errorCode") or "").strip().upper()
+    )
+    msg = _redact_err_text(str(resp.get("message") or resp.get("text") or "unknown").strip())
     lower = msg.lower()
     if code in _AUTH_CODES or any(k in lower for k in _AUTH_KEYWORDS):
         return BrokerAuthError(f"{context} auth error ({code or 'AUTH'}): {msg}")
@@ -95,7 +110,7 @@ def classify_broker_exception(
         return exc
     if isinstance(exc, PermissionError):
         return BrokerStaticIpError(f"{context}: {exc}")
-    msg = str(exc)
+    msg = _redact_err_text(str(exc))
     lower = msg.lower()
     # For write calls, transport/parse/unstructured errors are ambiguous: never blind-retry!
     if is_write:

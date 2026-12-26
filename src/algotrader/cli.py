@@ -241,7 +241,17 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument(
         "--buffer-bps", type=int, default=200, help="Safety buffer in bps (default 200)"
     )
-    pa.add_argument("--equal-lots", action="store_true", help="Force equal CE & PE lot count")
+    eq_grp = pa.add_mutually_exclusive_group()
+    eq_grp.add_argument(
+        "--equal-lots",
+        action="store_true",
+        help="Force equal CE & PE lot count (default)",
+    )
+    eq_grp.add_argument(
+        "--allow-unequal-lots",
+        action="store_true",
+        help="Allow independent 50/50 leg budgets yielding unequal lot counts",
+    )
     pa.add_argument(
         "--trade-date",
         default=None,
@@ -409,10 +419,15 @@ def _fetch_ltp_with_retry(
         try:
             return live_feed.fetch_ltp_paise(exch, symbol, token)
         except Exception as exc:  # noqa: BLE001 — retry transient auth/network blips
+            if "staticip" in type(exc).__name__.lower():
+                raise
             last_exc = exc
             logger.warning("Spot LTP attempt %d/%d failed: %s", attempt, max_attempts, exc)
             if "auth" in type(exc).__name__.lower():
-                live_feed.refresh_session()
+                try:
+                    live_feed.refresh_session()
+                except Exception as ref_exc:  # noqa: BLE001 — keep retrying transient refresh
+                    logger.warning("Spot LTP auth refresh failed: %s", ref_exc)
             if attempt == max_attempts:
                 break
             stop_event.wait(backoff)
@@ -817,7 +832,7 @@ def _run_plan_allocation(args: argparse.Namespace) -> int:
         CostConfig.for_trade_date(trade_d),
         target_lots=args.target_lots,
         safety_buffer_bps=args.buffer_bps,
-        require_equal_lots=args.equal_lots,
+        require_equal_lots=not args.allow_unequal_lots,
     )
     print(
         f"can_enter={res.can_enter} reason={res.reason} "

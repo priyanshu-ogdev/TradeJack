@@ -37,7 +37,7 @@
 ## 3. Angel One SmartAPI Compliance Checklist (2026)
 
 1. **SmartAPI App:** Created at `https://smartapi.angelone.in/new/apps` under your own Client ID as a **Tech-savvy Retail Investor** running self-developed code.
-2. **Static IPv4 / IPv6 (mandatory for live orders since 01-Apr-2026):** Dynamic home broadband IPs fail when rotated. Set `ANGEL_USE_IPV6_ENDPOINT=true` with `ANGEL_STATIC_IPV6` for dual-stack `apiconnect-v2.angelone.in`, or see [NETWORK_AND_STATIC_IP.md](NETWORK_AND_STATIC_IP.md) for IPv4 static-IP options.
+2. **Static IPv4 / IPv6 (mandatory for live orders since 01-Apr-2026):** Dynamic home broadband IPs fail when rotated. Defaults to IPv4 `apiconnect.angelone.in` (`ANGEL_STATIC_IPV4`); optionally set `ANGEL_USE_IPV6_ENDPOINT=true` with `ANGEL_STATIC_IPV6` for dual-stack `apiconnect-v2.angelone.in`. See [NETWORK_AND_STATIC_IP.md](NETWORK_AND_STATIC_IP.md) for static-IP options.
 3. **Order Rate Cap:** `RiskConfig.max_ops <= 9` enforces staying strictly below the **10 OPS** retail threshold.
 4. **Exchange-Side Stops:** `BFO` uses `variety="STOPLOSS"`, `ordertype="STOPLOSS_LIMIT"` (never `ROBO`).
 5. **Secrets Hygiene:** Store `ANGEL_API_KEY`, `ANGEL_CLIENT_CODE`, `ANGEL_PIN`, `ANGEL_TOTP_SECRET`, and `ANGEL_STATIC_IPV4` only in local `.env` / OS environment variables.

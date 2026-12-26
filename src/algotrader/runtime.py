@@ -62,7 +62,7 @@ def build_order_tag(
 
 
 @contextlib.contextmanager
-def prevent_windows_sleep() -> Generator[None]:
+def prevent_windows_sleep() -> Generator[None, None, None]:
     """Inhibit idle system sleep on Windows during 09:00-15:30 IST (no-op elsewhere)."""
     if os.name != "nt":
         yield
@@ -90,7 +90,8 @@ def install_signal_handlers(stop_event: threading.Event) -> Callable[[], None]:
     previous: dict[int, Any] = {}
 
     def _handle(signum: int, _frame: object) -> None:
-        logger.warning("Received signal %d; initiating graceful shutdown", signum)
+        del signum
+        # Signal handlers must remain async-signal-safe (never call logger/IO locks).
         stop_event.set()
 
     for name in ("SIGINT", "SIGTERM", "SIGBREAK"):

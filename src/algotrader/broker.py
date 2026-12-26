@@ -157,9 +157,10 @@ _SECRET_LOG_PATTERN = re.compile(
     r"(?i)(X-PrivateKey|x-api-key|x-feed-token|x-client-code|api_?key|client_?code|"
     r"totp_?secret|Authorization|password|totp|pin|jwtToken|refresh_?Token|feedToken|"
     r"set-cookie|cookie)"
-    r"(['\"]?\s*[:=]\s*['\"]?)([^'\",}\s]+)"
+    r"(['\"]?\s*[:=]\s*)"
+    r"(?:'[^']*'|\"[^\"]*\"|[^'\",;\r\n}\s]+)"
 )
-_BEARER_LOG_PATTERN = re.compile(r"(?i)(Bearer\s+)([^'\",}\s]+)")
+_BEARER_LOG_PATTERN = re.compile(r"(?i)((?:Bearer|Basic)\s+)([^'\",;\r\n}\s]+)")
 _ORDER_TAG = "TRADEJACK"
 _VALID_ORDER_TAG_RE = re.compile(r"^[A-Za-z0-9_-]*$")
 _WS_AUTH_RE = re.compile(
@@ -503,9 +504,16 @@ def _validate_order_pricing(intent: OrderIntent, tick: int) -> None:
         and intent.variety is OrderVariety.STOPLOSS
     ):
         raise ValueError("OrderVariety.STOPLOSS requires OrderType.STOPLOSS_LIMIT")
-    if intent.order_type is OrderType.MARKET and intent.price_paise != 0:
-        raise ValueError(f"MARKET order must carry price_paise=0, got {intent.price_paise}")
+    if intent.order_type is OrderType.MARKET and (
+        intent.price_paise != 0 or intent.trigger_paise != 0
+    ):
+        raise ValueError(
+            f"MARKET order must carry price=0 and trigger=0, "
+            f"got price={intent.price_paise} trigger={intent.trigger_paise}"
+        )
     if intent.order_type is OrderType.LIMIT:
+        if intent.trigger_paise != 0:
+            raise ValueError(f"LIMIT order must carry trigger_paise=0, got {intent.trigger_paise}")
         if intent.price_paise <= 0 or intent.price_paise % tick != 0:
             raise ValueError(f"Invalid LIMIT price {intent.price_paise} (tick={tick})")
     elif intent.order_type is OrderType.STOPLOSS_LIMIT:
@@ -530,6 +538,10 @@ def validate_bfo_order_intent(intent: OrderIntent) -> None:
         raise ValueError(f"Expected BFO exchange, got {c.exchange!r}")
     if not c.token or not c.symbol or not c.symbol.upper().endswith(("CE", "PE")):
         raise ValueError(f"Invalid BFO option contract symbol={c.symbol!r} token={c.token!r}")
+    if not c.symbol.upper().endswith(c.option_type.value):
+        raise ValueError(
+            f"BFO contract symbol {c.symbol!r} mismatches option_type {c.option_type.value}"
+        )
     if c.lot_size <= 0 or c.tick_size_paise <= 0 or c.freeze_qty < c.lot_size:
         raise ValueError(
             f"Invalid BFO contract specs lot={c.lot_size} tick={c.tick_size_paise} "

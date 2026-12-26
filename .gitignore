@@ -6,6 +6,11 @@ __pycache__/
 *.pyc
 data/
 logs/
+*.csv
+*.jsonl
+*.log
+*.tmp
+*_state.json
 KILL_SWITCH
 .pytest_cache/
 .ruff_cache/

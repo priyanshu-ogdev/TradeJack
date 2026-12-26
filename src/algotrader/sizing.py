@@ -120,6 +120,66 @@ def _max_affordable_lots(
     return best, qty, prem, chg
 
 
+def _max_equal_lots(
+    usable_paise: int,
+    ce_contract: OptionContract,
+    pe_contract: OptionContract,
+    ce_max_price_paise: int,
+    pe_max_price_paise: int,
+    cost_config: CostConfig,
+    lot_cap: int | None,
+) -> tuple[int, int, int, int, int]:
+    """Return (common_lots, ce_prem, ce_chg, pe_prem, pe_chg) via combined binary search."""
+    one_pair = ce_contract.lot_size * ce_max_price_paise + pe_contract.lot_size * pe_max_price_paise
+    if usable_paise <= 0 or one_pair <= 0:
+        return 0, 0, 0, 0, 0
+    hi = usable_paise // one_pair
+    if lot_cap is not None:
+        hi = min(hi, lot_cap)
+    if hi <= 0:
+        return 0, 0, 0, 0, 0
+    lo = 1
+    best = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        c_p, c_c = compute_total_buy_cost_paise(
+            mid * ce_contract.lot_size,
+            ce_max_price_paise,
+            ce_contract.lot_size,
+            ce_contract.freeze_qty,
+            cost_config,
+        )
+        p_p, p_c = compute_total_buy_cost_paise(
+            mid * pe_contract.lot_size,
+            pe_max_price_paise,
+            pe_contract.lot_size,
+            pe_contract.freeze_qty,
+            cost_config,
+        )
+        if c_p + c_c + p_p + p_c <= usable_paise:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best <= 0:
+        return 0, 0, 0, 0, 0
+    c_p, c_c = compute_total_buy_cost_paise(
+        best * ce_contract.lot_size,
+        ce_max_price_paise,
+        ce_contract.lot_size,
+        ce_contract.freeze_qty,
+        cost_config,
+    )
+    p_p, p_c = compute_total_buy_cost_paise(
+        best * pe_contract.lot_size,
+        pe_max_price_paise,
+        pe_contract.lot_size,
+        pe_contract.freeze_qty,
+        cost_config,
+    )
+    return best, c_p, c_c, p_p, p_c
+
+
 def _empty_allocation(
     reason: str,
     total_capital_paise: int,
@@ -159,7 +219,7 @@ def allocate_strangle_lots(
     target_lots: int | None = None,
     safety_buffer_bps: int = 200,
     max_combined_premium_paise: int | None = None,
-    require_equal_lots: bool = False,
+    require_equal_lots: bool = True,
 ) -> AllocationResult:
     """Allocate capital 50% CE / 50% PE in exact whole lots including slice fees & buffer."""
     if total_capital_paise < 0:
@@ -181,45 +241,36 @@ def allocate_strangle_lots(
     usable = (effective_cap * (10_000 - safety_buffer_bps)) // 10_000
     per_leg = usable // 2
 
-    ce_lots, ce_qty, ce_prem, ce_chg = _max_affordable_lots(
-        per_leg,
-        ce_max_price_paise,
-        ce_contract.lot_size,
-        ce_contract.freeze_qty,
-        cost_config,
-        target_lots,
-    )
-    pe_lots, pe_qty, pe_prem, pe_chg = _max_affordable_lots(
-        per_leg,
-        pe_max_price_paise,
-        pe_contract.lot_size,
-        pe_contract.freeze_qty,
-        cost_config,
-        target_lots,
-    )
-
-    if require_equal_lots and ce_lots != pe_lots:
-        common = min(ce_lots, pe_lots)
-        if common > 0:
-            ce_lots = pe_lots = common
-            ce_qty = common * ce_contract.lot_size
-            pe_qty = common * pe_contract.lot_size
-            ce_prem, ce_chg = compute_total_buy_cost_paise(
-                ce_qty,
-                ce_max_price_paise,
-                ce_contract.lot_size,
-                ce_contract.freeze_qty,
-                cost_config,
-            )
-            pe_prem, pe_chg = compute_total_buy_cost_paise(
-                pe_qty,
-                pe_max_price_paise,
-                pe_contract.lot_size,
-                pe_contract.freeze_qty,
-                cost_config,
-            )
-        else:
-            ce_lots = pe_lots = 0
+    if require_equal_lots:
+        common, ce_prem, ce_chg, pe_prem, pe_chg = _max_equal_lots(
+            usable,
+            ce_contract,
+            pe_contract,
+            ce_max_price_paise,
+            pe_max_price_paise,
+            cost_config,
+            target_lots,
+        )
+        ce_lots = pe_lots = common
+        ce_qty = common * ce_contract.lot_size
+        pe_qty = common * pe_contract.lot_size
+    else:
+        ce_lots, ce_qty, ce_prem, ce_chg = _max_affordable_lots(
+            per_leg,
+            ce_max_price_paise,
+            ce_contract.lot_size,
+            ce_contract.freeze_qty,
+            cost_config,
+            target_lots,
+        )
+        pe_lots, pe_qty, pe_prem, pe_chg = _max_affordable_lots(
+            per_leg,
+            pe_max_price_paise,
+            pe_contract.lot_size,
+            pe_contract.freeze_qty,
+            cost_config,
+            target_lots,
+        )
 
     if ce_lots < 1 or pe_lots < 1:
         return _empty_allocation(

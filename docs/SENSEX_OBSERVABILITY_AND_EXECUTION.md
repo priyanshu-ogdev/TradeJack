@@ -49,7 +49,7 @@ TradeJack subscribes in **`mode=3` (`SNAP_QUOTE`, 379-byte little-endian binary 
 - **Mode 3 (`SNAP_QUOTE`) adds:** `last_traded_timestamp`, `open_interest`, `open_interest_change_percentage` *(treat with caution — can carry raw/placeholder values on some feeds)*, `upper_circuit_limit`, `lower_circuit_limit`, `52_week_high_price`, `52_week_low_price`, `best_5_buy_data[0..4]`, `best_5_sell_data[0..4]` (each `{flag, quantity, price, no of orders}`).
   - **SDK Quirk (`smartapi-python 1.5.5`, lines 379–380):** The SDK intentionally swaps `best_5_buy_data` and `best_5_sell_data` after checking `flag == 0`. Verify best bid `<` best ask once market opens.
 - **Mode 4 (`DEPTH`):** 20-level `depth_20_buy_data` / `depth_20_sell_data` — **NSE_CM (`exchangeType=1`) only** in `smartapi-python 1.5.5` (raises `ValueError` for `BSE_FO` `exchangeType=4`).
-- **TradeJack hot-path (`parse_ws_quote`):** Currently extracts `token`, `ltp_paise`, `bid_paise` (`best_5_buy_data[0]`), `ask_paise` (`best_5_sell_data[0]`), `ts_ns`, `ist_sec_of_day`. Extend `Tick` or a separate analytics record if you want live OI, VWAP, volume, and full 5-level depth logging.
+- **TradeJack hot-path (`parse_ws_quote`):** Extracts `token`, `ltp_paise`, `bid_paise` (`best_5_buy_data[0]`), `ask_paise` (`best_5_sell_data[0]`), `ts_ns`, `ist_sec_of_day` (derived from `exchange_timestamp` when present), `bids`/`asks` (5-level depth tuples), `exchange_ts_ms`, and `is_rest_fallback`. Extend a separate analytics record if you want live OI, VWAP, and volume logging.
 
 ### C. Historical Candles & Analytics Endpoints (Live Tested)
 
@@ -129,7 +129,7 @@ All calculations use **exact integer paise** (`₹1 = 100 paise`) — zero float
 ## 6. Live Pre-Market Observability Checklist
 
 Run `.\scripts\preflight.ps1` before `09:15 IST`, then validate live market-hours quotes with `tradejack paper-live`:
-1. Confirm `endpoint=v2(IPv6)`, `ipv6 match=True`, `status=CONNECTED`, and no `KILL_SWITCH`.
+1. Confirm active endpoint matches `.env` (`v1(IPv4)` default, or `v2(IPv6)` when `ANGEL_USE_IPV6_ENDPOINT=true`), static IP check passes, `status=CONNECTED`, and no `KILL_SWITCH`.
 2. Verify `best_5_buy_data[0]["price"] < best_5_sell_data[0]["price"]` on live `SmartWebSocketV2` ticks (confirms SDK depth orientation).
 3. Monitor `SENSEX` spot (`99919000`), selected CE/PE LTP, bid-ask spread (`<= max_bid_ask_spread_bps`), volume, and OI.
 4. Watch orders & exchange-side `STOPLOSS_LIMIT` triggers in the **Angel One mobile app** (**Orders** / **Positions**).

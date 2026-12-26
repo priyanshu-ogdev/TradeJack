@@ -121,6 +121,10 @@ class DynamicBuyWatchEngine:
     ) -> LegEntryWatch:
         if qty <= 0 or qty % contract.lot_size != 0:
             raise ValueError(f"qty ({qty}) must be a positive multiple of {contract.lot_size}")
+        if qty > contract.freeze_qty:
+            raise ValueError(
+                f"qty ({qty}) exceeds BFO freeze_qty ({contract.freeze_qty}); slice before watching"
+            )
         return LegEntryWatch(
             contract=contract,
             qty=qty,
@@ -129,7 +133,11 @@ class DynamicBuyWatchEngine:
         )
 
     def attach_order_id(self, watch: LegEntryWatch, order_id: str) -> LegEntryWatch:
-        if not order_id:
+        if not order_id or watch.status in (
+            WatchStatus.FILLED,
+            WatchStatus.CANCELLED,
+            WatchStatus.EXPIRED,
+        ):
             return watch
         return replace(watch, order_id=order_id, status=WatchStatus.ORDER_RESTING)
 

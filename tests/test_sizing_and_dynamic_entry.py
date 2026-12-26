@@ -89,13 +89,16 @@ def test_allocate_strangle_lots_10k_50_to_70_and_low_funds() -> None:
     assert r70_20.ce_lots == 3 and r70_20.pe_lots == 3 and r70_20.ce_qty == 60
     assert r70_25.ce_lots == 2 and r70_25.pe_lots == 2 and r70_25.ce_qty == 50
 
-    # Asymmetric Rs 50 / Rs 70: 50/50 capital gives (4, 3); require_equal_lots gives (3, 3)
-    r_asym = allocate_strangle_lots(1_000_000, ce20, pe20, 5_000, 7_000, costs)
+    # Asymmetric Rs 50 / Rs 70: default equal-lots binary search fits (4, 4); unequal gives (4, 3)
+    r_asym = allocate_strangle_lots(
+        1_000_000, ce20, pe20, 5_000, 7_000, costs, require_equal_lots=False
+    )
     r_eq = allocate_strangle_lots(
         1_000_000, ce20, pe20, 5_000, 7_000, costs, require_equal_lots=True
     )
     assert (r_asym.ce_lots, r_asym.pe_lots) == (4, 3)
-    assert (r_eq.ce_lots, r_eq.pe_lots) == (3, 3)
+    assert (r_eq.ce_lots, r_eq.pe_lots) == (4, 4)
+    assert r_eq.total_estimated_cost_paise <= r_eq.usable_capital_paise
 
     # Target lots > affordable -> caps cleanly
     r_cap = allocate_strangle_lots(1_000_000, ce20, pe20, 5_000, 5_000, costs, target_lots=10)
@@ -378,4 +381,21 @@ def test_symmetric_target_premium_selection_and_cli_plan(
         ]
     )
     out = capsys.readouterr().out
-    assert rc == 0 and "ce_lots=4" in out and "pe_lots=3" in out
+    assert rc == 0 and "ce_lots=4" in out and "pe_lots=4" in out
+
+    rc_un = cli.main(
+        [
+            "plan-allocation",
+            "--capital-inr",
+            "10000",
+            "--ce-price",
+            "50",
+            "--pe-price",
+            "70",
+            "--lot-size",
+            "20",
+            "--allow-unequal-lots",
+        ]
+    )
+    out_un = capsys.readouterr().out
+    assert rc_un == 0 and "ce_lots=4" in out_un and "pe_lots=3" in out_un

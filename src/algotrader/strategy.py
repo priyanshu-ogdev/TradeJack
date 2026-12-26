@@ -522,7 +522,13 @@ class StrangleEngine:
     ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
         if leg.status is not LegStatus.OPEN:
             return state, ()
-        new_leg, intents = self._evaluate_open_leg(leg, tick.ltp_paise, tick.bid_paise, tick.ts_ns)
+        new_leg, intents = self._evaluate_open_leg(
+            leg,
+            tick.ltp_paise,
+            tick.bid_paise,
+            tick.ts_ns,
+            is_rest_fallback=tick.is_rest_fallback,
+        )
         if new_leg is leg and not intents:
             return state, ()
         ce_leg = new_leg if side is OptionType.CE else sibling
@@ -540,6 +546,8 @@ class StrangleEngine:
         ltp_paise: int,
         bid_paise: int,
         ts_ns: int,
+        *,
+        is_rest_fallback: bool = False,
     ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
         tp_bps = self._tp_bps
         if tp_bps > 0 and ltp_paise >= (leg.entry_price_paise * tp_bps) // 10_000:
@@ -563,12 +571,13 @@ class StrangleEngine:
                 return self._close_leg_market(leg, ExitReason.GAP_ESCALATION, force_market=True)
             return leg, ()
 
-        # Clear any armed gap-breach timer once price recovers above trigger.
+        # Clear any armed gap-breach timer only on a live positive bid & trigger recovery.
         cleared = (
             replace(leg, sl_breached_ts_ns=-1)
             if leg.sl_breached_ts_ns >= 0
+            and not is_rest_fallback
             and ltp_paise > leg.sl_trigger_paise
-            and (bid_paise <= 0 or bid_paise > leg.sl_limit_paise)
+            and bid_paise > leg.sl_limit_paise
             else leg
         )
 
@@ -1325,7 +1334,7 @@ class StrangleEngine:
         sib_side: OptionType,
     ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
         tick = sibling.contract.tick_size_paise
-        cost_trigger = round_to_tick(sibling.entry_price_paise, tick, mode="nearest")
+        cost_trigger = round_to_tick(sibling.entry_price_paise, tick, mode="up")
         last_ltp = self._last_ltp_by_token.get(sibling.contract.token, 0)
         if last_ltp <= 0 or cost_trigger <= sibling.sl_trigger_paise or last_ltp <= cost_trigger:
             return sibling, ()

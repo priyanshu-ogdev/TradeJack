@@ -16,6 +16,9 @@ try {
     Write-Host "=== TradeJack Preflight Check ===" -ForegroundColor Cyan
 
     $killPath = Join-Path $RepoRoot "KILL_SWITCH"
+    if (-not $PSBoundParameters.ContainsKey("ScripMaster") -and $env:ALGOTRADER_SCRIP_MASTER) {
+        $ScripMaster = $env:ALGOTRADER_SCRIP_MASTER
+    }
     $envPath = if ([System.IO.Path]::IsPathRooted($EnvFile)) { $EnvFile } else { Join-Path $RepoRoot $EnvFile }
     $scripPath = if ([System.IO.Path]::IsPathRooted($ScripMaster)) { $ScripMaster } else { Join-Path $RepoRoot $ScripMaster }
 
