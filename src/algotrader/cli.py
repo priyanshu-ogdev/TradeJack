@@ -49,6 +49,7 @@ from algotrader.move_gate import (
     build_daily_samples,
     collect_walk_forward_predictions,
     compute_threshold_metrics,
+    evaluate_nested_oos_cutoff,
     evaluate_walk_forward_threshold,
     evaluate_walk_forward_variance,
     load_5m_bars_csv,
@@ -120,7 +121,11 @@ def _add_session_args(cmd: argparse.ArgumentParser, *, include_mode: bool) -> No
         )
     cmd.add_argument("--env-file", default=".env", help="Path to .env with ANGEL_* credentials")
     cmd.add_argument("--refresh-scrip-master", action="store_true")
-    cmd.add_argument("--ledger", default="data/tradejack_ledger.jsonl", help="Path to JSONL ledger")
+    cmd.add_argument(
+        "--ledger",
+        default=None,
+        help="JSONL ledger path (defaults: data/paper_ledger.jsonl or data/tradejack_ledger.jsonl)",
+    )
     cmd.add_argument(
         "--state-path",
         default=None,
@@ -838,7 +843,8 @@ def _run_session(args: argparse.Namespace, *, mode: str) -> int:
 
     stop_event = threading.Event()
     restore_signals = install_signal_handlers(stop_event)
-    ledger = TradeLedger(args.ledger)
+    default_ledger = "data/tradejack_ledger.jsonl" if is_live else "data/paper_ledger.jsonl"
+    ledger = TradeLedger(args.ledger or default_ledger)
     runner = TradingSessionRunner(
         SessionConfig(
             today,
@@ -1051,6 +1057,12 @@ def _run_move_gate(args: argparse.Namespace) -> int:
             f"acc={m.accuracy:.1%} prec={m.precision:.1%} rec={m.recall:.1%} "
             f"fpr={m.fpr:.1%} f1={m.f1:.3f} f0.5={m.f_half:.3f}"
         )
+    nested_cut, nm = evaluate_nested_oos_cutoff(samples, args.audit_threshold_bps, cutoffs=cut_list)
+    print(
+        f"nested_oos_cutoff last_cut={nested_cut:.2f} trade={nm.trade_rate:.1%} "
+        f"TP={nm.tp} FP={nm.fp} TN={nm.tn} FN={nm.fn} acc={nm.accuracy:.1%} "
+        f"prec={nm.precision:.1%} rec={nm.recall:.1%} f1={nm.f1:.3f} f0.5={nm.f_half:.3f}"
+    )
 
     if args.audit_since:
         rows, rm = audit_recent_window(

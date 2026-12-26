@@ -11,15 +11,17 @@
 | `src/algotrader/strategy.py` | Zero-allocation neutral-tick state machine (`StrangleEngine`): SL-L, trailing SL, move-to-cost, fixed TP, gap escalation, Thursday/0-DTE 12:00 PM exit, early stagnation exit |
 | `src/algotrader/risk_guard.py` | Thread-safe `< 10 OPS` 1-second sliding-window limiter, proxy-bypassed IPv4/IPv6 checks, daily net/MTM loss breaker & disk `KILL_SWITCH` |
 | `src/algotrader/broker_errors.py` | Typed SmartAPI error taxonomy separating transient, auth, rate-limit, static-IP, rejected, and ambiguous write failures |
-| `src/algotrader/broker.py` | `PaperBroker`, `SmartAPIBroker` (`TOTP`, `placeOrder` with `producttype=INTRADAY` & `TJ...` `ordertag`, `modifyOrder`, `cancelOrder`, `orderBook`, `tradeBook`, `rmsLimit`, `position`, `holding`, `ltpData`, verified-TLS `SmartWebSocketV2`), `dispatch_intents_safe` |
-| `src/algotrader/paper_sim.py` | Realistic paper simulation (RTT latency, 5-level depth VWAP, residual sweep, size impact, cancel-vs-SL race) |
-| `src/algotrader/sizing.py` | O(1)/O(log N) 50/50 capital-to-lot allocator & BFO `freeze_qty` order slicing |
-| `src/algotrader/dynamic_entry.py` | Standalone downward-ratcheting `BUY STOPLOSS_LIMIT` dip-trailing engine (not yet wired into `runner.py`) |
-| `src/algotrader/move_gate.py` | Causal 09:20 OR5 volatility gate & Ridge excursion model (`PreparedMoveGate` pre-fit for `<0.1ms` live scoring) |
+| `src/algotrader/broker.py` | `PaperBroker`, `SmartAPIBroker` (`TOTP`, `placeOrderFullResponse` with `producttype=INTRADAY` & `<=19`-char `TJ...` `ordertag`, `modifyOrder`, `cancelOrder`, `orderBook`, `tradeBook`, `rmsLimit`, `position`, `holding`, `ltpData`, verified-TLS `SmartWebSocketV2`, proxy/CA fail-closed, handler-level secret redaction), `dispatch_intents_safe` |
+| `src/algotrader/limit_ladder.py` | BFO-safe marketable `LIMIT` escalation ladder (`LimitLadderConfig`, bid/ask reference pricing, step escalation incl. under `HALTED`/`KILL_SWITCH`) |
+| `src/algotrader/paper_sim.py` | Realistic paper simulation (RTT latency, depleting 5-level depth VWAP, residual sweep, size impact, cancel-vs-SL race) |
+| `src/algotrader/sizing.py` | O(1)/O(log N) 50/50 capital-to-lot allocator (`require_equal_lots=True` default) & BFO `freeze_qty` order slicing |
+| `src/algotrader/dynamic_entry.py` | Downward-ratcheting `BUY STOPLOSS_LIMIT` dip-trailing engine (persisted watch state, cooldown, zero-price guards) |
+| `src/algotrader/dynamic_pair.py` | Paired CE/PE `DynamicPairCoordinator` wired into `runner.py` (`--entry-mode dynamic_buy_stop`, persisted in `*_pair.json`) |
+| `src/algotrader/move_gate.py` | Causal 09:20 OR5 volatility gate, verified BSE 2026–2027 holiday-shifted expiry calendar, Duan-smeared Ridge excursion model, nested OOS cutoff selector, and live `compute_strangle_breakeven_metrics()` |
 | `src/algotrader/runtime.py` | IST clock, sleep inhibitor, signal handlers, `build_order_tag`, `PendingIntentQueue`, `SessionHealthStats` |
 | `src/algotrader/reconcile.py` | Triple-source broker reconciliation (`orderBook` + `tradeBook` + `position`) |
 | `src/algotrader/state_store.py` | Atomic `fsync` + `os.replace` JSON state persistence & order-book reconciliation |
-| `src/algotrader/ledger.py` | Append-only JSONL audit & tax ledger (`TradeLedger`) with Indian FY grouping, ICAI F&O turnover, and CSV export |
+| `src/algotrader/ledger.py` | Append-only JSONL audit & tax ledger (`TradeLedger`, defaulting to `data/paper_ledger.jsonl` for paper and `data/tradejack_ledger.jsonl` for live) with Indian FY grouping, ICAI F&O turnover, and CSV export |
 | `src/algotrader/runner.py` | Lock-free `SimpleQueue` resilient `09:00-15:30 IST` orchestrator for live/paper sessions |
 | `src/algotrader/backtest.py` | Multi-day historical CSV replay engine sharing the live state machine |
 | `src/algotrader/cli.py` | `tradejack` / `algotrader` CLI (`status`, `trade`, `paper-live`, `plan-allocation`, `move-gate`, `backtest`, `sweep`, `tax-report`) |

@@ -253,6 +253,9 @@ class SensexScripMaster:
         max_adjust_steps: int = 2,
         max_skew_bps: int = 2500,
         min_option_premium_paise: int = 0,
+        *,
+        bid_ask_by_token: Mapping[str, tuple[int, int]] | None = None,
+        max_spread_bps: int = 0,
     ) -> tuple[OptionContract, OptionContract]:
         """Anchor at equal spot distance, then nudge within steps to balance CE/PE premiums."""
         base_ce, base_pe = self.select_strangle_contracts(
@@ -286,6 +289,8 @@ class SensexScripMaster:
             chain,
             ltp_by_token,
             min_option_premium_paise,
+            bid_ask_by_token=bid_ask_by_token,
+            max_spread_bps=max_spread_bps,
         )
         pe_cands = self._otm_candidates(
             pe_strikes,
@@ -296,6 +301,8 @@ class SensexScripMaster:
             chain,
             ltp_by_token,
             min_option_premium_paise,
+            bid_ask_by_token=bid_ask_by_token,
+            max_spread_bps=max_spread_bps,
         )
         best_pair: tuple[OptionContract, OptionContract] = (base_ce, base_pe)
         best_score: tuple[int, int, int, int] | None = None
@@ -313,6 +320,23 @@ class SensexScripMaster:
         return best_pair
 
     @staticmethod
+    def _is_spread_acceptable(
+        token: str,
+        bid_ask_by_token: Mapping[str, tuple[int, int]] | None,
+        max_spread_bps: int,
+    ) -> bool:
+        if bid_ask_by_token is None or max_spread_bps <= 0:
+            return True
+        ba = bid_ask_by_token.get(token)
+        if ba is None:
+            return True
+        bid, ask = ba
+        if bid <= 0 or ask <= 0:
+            return True
+        mid = (bid + ask) // 2
+        return ask >= bid and mid > 0 and ((ask - bid) * 10_000) // mid <= max_spread_bps
+
+    @staticmethod
     def _otm_candidates(
         strikes: list[int],
         base_idx: int,
@@ -322,6 +346,9 @@ class SensexScripMaster:
         chain: dict[tuple[int, OptionType], OptionContract],
         ltp_by_token: Mapping[str, int],
         min_option_premium_paise: int = 0,
+        *,
+        bid_ask_by_token: Mapping[str, tuple[int, int]] | None = None,
+        max_spread_bps: int = 0,
     ) -> list[tuple[int, bool, OptionContract]]:
         candidates: list[tuple[int, bool, OptionContract]] = []
         floor_px = max(0, min_option_premium_paise)
@@ -338,7 +365,13 @@ class SensexScripMaster:
             if contract is None:
                 continue
             ltp = ltp_by_token.get(contract.token, 0)
-            if ltp > 0 and ltp >= floor_px:
+            if (
+                ltp > 0
+                and ltp >= floor_px
+                and SensexScripMaster._is_spread_acceptable(
+                    contract.token, bid_ask_by_token, max_spread_bps
+                )
+            ):
                 is_inward = (opt_type is OptionType.CE and delta < 0) or (
                     opt_type is OptionType.PE and delta > 0
                 )

@@ -12,7 +12,7 @@ Everything verified live against **Angel One SmartAPI `v2`** (`https://apiconnec
 | **Sensex Options (CE/PE)** | `BFO` (BSE F&O) | `4` (`BSE_FO`) | Dynamic from `OpenAPIScripMaster.json` (`3,862` contracts cached) | `instrumenttype="OPTIDX"`, `name="SENSEX"` |
 
 **Live Contract Specs (from `data/scrip_master_bfo.json`):**
-- **Expiries:** Weekly every **Thursday** (holiday-shifted to previous trading day). Cached nearest expiries: `24DEC2026`, `31DEC2026`, `07JAN2027`, `14JAN2027`, `21JAN2027`, `04FEB2027`, `25FEB2027`, `25MAR2027`, `24JUN2027`.
+- **Expiries:** Weekly every **Thursday** (holiday-shifted backward — verified BSE 2026–2027 calendar in `move_gate.BSE_TRADING_HOLIDAYS_2026_2027`, e.g. `2026-03-25`, `2026-05-27`, `2027-04-13`). Cached nearest expiries: `24DEC2026`, `31DEC2026`, `07JAN2027`, `14JAN2027`, `21JAN2027`, `04FEB2027`, `25FEB2027`, `25MAR2027`, `24JUN2027`.
 - **Lot Size Rollover:**
   - `24DEC2026`, `31DEC2026` → **`20`** qty/lot
   - **`07JAN2027` onward** → **`25`** qty/lot *(auto-read dynamically from ScripMaster — never hardcode)*
@@ -77,9 +77,8 @@ TradeJack subscribes in **`mode=3` (`SNAP_QUOTE`, 379-byte little-endian binary 
 | **Bracket / `ROBO` order** | `ROBO` | — | — | — | **Not supported on `BFO`** — use separate entry + `STOPLOSS_LIMIT` |
 
 **TradeJack Status:**
-- **Implemented:** `PLACE_ENTRY` (`MARKET` or `LIMIT` BUY), `PLACE_SL` (`SELL STOPLOSS_LIMIT`), `MODIFY_SL` (trailing SL / move-to-cost), `CANCEL_ORDER` (verified terminal via `orderBook` before exit), `EXIT_MARKET` / `EMERGENCY_UNWIND`.
-- **Validation ready (not yet wired into `StrategyConfig`):** `SmartAPIBroker._validate_order_intent()` now supports **both** `BUY STOPLOSS_LIMIT` (`price >= trigger`) and `SELL STOPLOSS_LIMIT` (`price <= trigger`). To automate trigger-buy breakout entries in `StrangleEngine`, add an `entry_trigger_paise` / `STOPLOSS_LIMIT` branch in `_build_entry_intent()`.
-- **Product Type:** Defaults to **`INTRADAY`** (`BrokerConfig.product_type`, configurable via `ANGEL_PRODUCT_TYPE=INTRADAY|CARRYFORWARD`), giving broker RMS auto-squareoff as a last-resort intraday backstop. Every order carries a deterministic `<= 20`-char **`ordertag`** (`TJ{dd}{nonce}{C|P}{E|S|X}{n}` via `runtime.build_order_tag()`) for crash/timeout reconciliation.
+- **Implemented:** `PLACE_ENTRY` (`MARKET`, `LIMIT`, or dynamic `BUY STOPLOSS_LIMIT` via `--entry-mode dynamic_buy_stop`), `PLACE_SL` (`SELL STOPLOSS_LIMIT`), `MODIFY_SL` (trailing SL / move-to-cost), `CANCEL_ORDER` (verified terminal via `orderBook` before exit), `EXIT_MARKET` / `EMERGENCY_UNWIND`, and marketable `LIMIT` escalation ladder (`limit_ladder.py` via `--bfo-safe-limits`, escalating even under `HALTED`/`KILL_SWITCH`).
+- **Order Submission & Product Type:** Uses `placeOrderFullResponse` (preserving SmartAPI rejection error codes). Defaults to **`INTRADAY`** (`BrokerConfig.product_type`, configurable via `ANGEL_PRODUCT_TYPE=INTRADAY|CARRYFORWARD`), giving broker RMS auto-squareoff as a last-resort intraday backstop. Every order carries a deterministic **`<= 19`-char** **`ordertag`** (`TJ...`, respecting SmartAPI's `< 20` `AB4008` limit via `runtime.build_order_tag()`) for crash/timeout reconciliation.
 
 ---
 
@@ -140,7 +139,7 @@ Run `.\scripts\preflight.ps1` before `09:15 IST`, then validate live market-hour
 
 ## 7. Dynamic Dip-Trailing Buy-Stop, 50/50 Capital Allocation & Slicing
 
-Implemented in `src/algotrader/sizing.py` (CLI preview: `tradejack plan-allocation`) and standalone `src/algotrader/dynamic_entry.py` *(not yet wired into `runner.py` or `cli.py`)*.
+Implemented in `src/algotrader/sizing.py` (CLI preview: `tradejack plan-allocation`), `src/algotrader/dynamic_entry.py`, and `src/algotrader/dynamic_pair.py` (wired into `runner.py` and `cli.py` via `--entry-mode dynamic_buy_stop`, persisted in `*_pair.json`).
 
 ### A. Dynamic Downward-Ratcheting `BUY STOPLOSS_LIMIT` (`DynamicBuyWatchEngine`)
 - Tracks `lowest_ltp_paise` monotonically downward per leg.
@@ -157,5 +156,5 @@ Implemented in `src/algotrader/sizing.py` (CLI preview: `tradejack plan-allocati
 
 ### C. BFO `freeze_qty` Order Slicing (`compute_order_slices` / `submit_sliced_intent`)
 - Computes `max_slice_qty = (freeze_qty // lot_size) * lot_size` (so every child order is `<= freeze_qty` AND a strict multiple of `lot_size` — e.g., `2400` qty @ lot `20` → `[1000, 1000, 400]`; `1020` qty @ lot `30` → `[990, 30]`).
-- `SmartAPIBroker.submit_sliced_intent()` paces child orders across the strict 1-second sliding-window limiter (`max_ops <= 9`) and reports exact `(order_ids, requested_qty, submitted_qty, failed_qty, error)` so partial-slice failures are never hidden.
+- `SmartAPIBroker.submit_sliced_intent()` paces child orders across the strict 1-second sliding-window limiter (`max_ops <= 9`) and reports exact `(order_ids, requested_qty, submitted_qty, failed_qty, ambiguous_qty, error, error_type)` so partial-slice failures are never hidden. *(Note: standalone helper — live `runner.py` currently submits 1 order per leg capped at `freeze_qty`.)*
 

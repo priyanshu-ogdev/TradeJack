@@ -46,6 +46,7 @@ from algotrader.move_gate import (
     Bar5m,
     LiveGateDecision,
     PreparedMoveGate,
+    compute_strangle_breakeven_metrics,
     is_sensex_weekly_expiry_day,
     load_5m_bars_csv,
     prepare_live_move_gate,
@@ -1914,6 +1915,11 @@ class TradingSessionRunner:
             for tok, q in self._quotes.items()
             if not self._is_quote_stale(tick.ts_ns, q.ts_ns)
         }
+        bid_ask_map = {
+            tok: (q.bid_paise, q.ask_paise)
+            for tok, q in self._quotes.items()
+            if not self._is_quote_stale(tick.ts_ns, q.ts_ns) and q.bid_paise > 0 and q.ask_paise > 0
+        }
         ce, pe = self._master.select_balanced_strangle_contracts(
             expiry=expiry,
             spot_paise=tick.ltp_paise,
@@ -1923,6 +1929,8 @@ class TradingSessionRunner:
             max_adjust_steps=self._cfg.balance_premium_max_steps,
             max_skew_bps=self._cfg.balance_premium_max_skew_bps,
             min_option_premium_paise=self._cfg.min_option_premium_paise,
+            bid_ask_by_token=bid_ask_map,
+            max_spread_bps=self._cfg.max_bid_ask_spread_bps,
         )
         ce_q = self._quotes.get(ce.token)
         pe_q = self._quotes.get(pe.token)
@@ -1949,11 +1957,18 @@ class TradingSessionRunner:
         if not self._risk.can_open_trade(net_pnl, self._state.trades_today, buy_est):
             return ()
         if self._gate_decision is not None and tick.ltp_paise > 0:
-            prem_bps = ((ce_px + pe_px) * 10_000) / tick.ltp_paise
+            prem_bps, be_ratio = compute_strangle_breakeven_metrics(
+                tick.ltp_paise,
+                ce_px,
+                pe_px,
+                self._gate_decision.expected_excursion_bps,
+            )
             logger.info(
-                "entry_iv_vs_gate combined_prem_bps=%.1f exp_exc_bps=%.1f p_move=%.3f",
+                "entry_iv_vs_gate combined_prem_bps=%.1f exp_exc_bps=%.1f "
+                "be_ratio=%.2f p_move=%.3f",
                 prem_bps,
                 self._gate_decision.expected_excursion_bps,
+                be_ratio,
                 self._gate_decision.p_move,
             )
         if lots != self._cfg.lots:

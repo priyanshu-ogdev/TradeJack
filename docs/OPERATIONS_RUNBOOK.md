@@ -1,6 +1,6 @@
 # TradeJack Daily Operations Runbook (Laptop Mode)
 
-Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** running on Windows.
+Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** running on Windows. For internal operator rules, go-live gates, and incident triage, see [AGENT_LIVE_TRADING_GUIDE.md](AGENT_LIVE_TRADING_GUIDE.md).
 
 ---
 
@@ -15,9 +15,9 @@ Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** running
    Confirms: `.env` keys present, active endpoint IP (IPv4 or IPv6 v2) matches `.env`, Angel One TOTP login succeeds, margin/cash (`rmsLimit`) readable, and ScripMaster is up to date. Returns non-zero if `KILL_SWITCH` exists or the active static IP mismatches.
 4. **Refresh ScripMaster (especially Mondays & Jan 2027 rollover; `preflight.ps1` and `cli.py` warn/refresh past `24h`):**
    ```powershell
-   tradejack trade --mode paper --refresh-scrip-master --duration-sec 5
+   tradejack paper-live --refresh-scrip-master --bfo-safe-limits --duration-sec 5
    ```
-   *(Dynamic lot-size check: `20` for Dec 2026 expiries, `25` for Jan 2027 expiries onward. Live trading requires `tradejack trade --mode live --confirm-live I_UNDERSTAND_LIVE_ORDERS`.)*
+   *(Dynamic lot-size check: `20` for Dec 2026 expiries, `25` for Jan 2027 expiries onward. Holiday-shifted expiries — e.g. `2026-03-25`, `2026-05-27`, `2027-04-13` — are baked into `BSE_TRADING_HOLIDAYS_2026_2027`. Live trading requires `tradejack trade --mode live --confirm-live I_UNDERSTAND_LIVE_ORDERS --bfo-safe-limits`.)*
 
 ---
 
@@ -39,11 +39,12 @@ Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** running
 ## Post-Market (15:35 IST)
 
 1. Confirm `tradejack status` shows `positions=0` and no stale open SL orders.
-2. Review daily ledger & export periodic tax backup:
+2. Review daily ledger & export periodic tax backup (paper defaults to `data/paper_ledger.jsonl`, live defaults to `data/tradejack_ledger.jsonl`):
    ```powershell
    tradejack tax-report --mode LIVE --fy FY2026-27 --export-csv data/tradejack_fy2026_27.csv
    ```
-3. Keep daily logs / CSV backups in a safe folder (e.g. cloud backup of `data/tradejack_ledger.jsonl` — never back up `.env` in plaintext to public repos).
+3. Review `logs/tradejack.log` for `AMBIGUOUS_`, `HALTED:`, `MTM_STALE_QUOTE`, and `entry_iv_vs_gate` lines (records `combined_prem_bps`, `exp_exc_bps`, `be_ratio`, `p_move`).
+4. Keep daily logs / CSV backups in a safe folder (e.g. cloud backup of `data/tradejack_ledger.jsonl` — never back up `.env` in plaintext to public repos).
 
 ---
 
@@ -52,6 +53,6 @@ Intraday-only BSE Sensex Long Strangle operating guide for **TradeJack** running
 - **Backtest & Sweep:** As real Sensex option CSV data accumulates, run `tradejack sweep` to validate offset, SL %, and stagnation exit thresholds out-of-sample.
 - **Software Quality Gate (after any code edit):**
   ```powershell
-  python -m pytest -v; ruff check src tests scripts; ty check
+  ruff format --check src tests scripts; ruff check src tests scripts; ruff check --select C901,PLR0912,PLR0915,PLC0415 src scripts; ty check src; python -m pytest -v
   ```
 - **Automation (Optional):** Use `.\scripts\setup-laptop-scheduler.ps1` (defaults to `-DryRun`) to preview Windows Task Scheduler jobs for automated 09:00 IST preflight and 15:35 IST tax-ledger snapshot.

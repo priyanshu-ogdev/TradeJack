@@ -122,16 +122,82 @@ _SENSEX_FRI_START = date(2023, 5, 15)
 _SENSEX_TUE_START = date(2025, 1, 1)
 _SENSEX_THU_START = date(2025, 9, 1)
 
+# Official BSE India full-day weekday trading holidays (2026 & 2027).
+# Diwali Laxmi Pujan 2027-10-29 (Fri) hosts Muhurat trading and does not shift Thu 2027-10-28.
+BSE_TRADING_HOLIDAYS_2026_2027: frozenset[date] = frozenset(
+    {
+        # 2026
+        date(2026, 1, 26),  # Republic Day
+        date(2026, 3, 3),  # Holi
+        date(2026, 3, 26),  # Shri Ram Navami (shifts Thu expiry -> Wed 2026-03-25)
+        date(2026, 3, 31),  # Shri Mahavir Jayanti
+        date(2026, 4, 3),  # Good Friday
+        date(2026, 4, 14),  # Dr. B.R. Ambedkar Jayanti
+        date(2026, 5, 1),  # Maharashtra Day
+        date(2026, 5, 28),  # Bakri Id (shifts Thu expiry -> Wed 2026-05-27)
+        date(2026, 6, 26),  # Muharram
+        date(2026, 9, 14),  # Ganesh Chaturthi
+        date(2026, 10, 2),  # Mahatma Gandhi Jayanti
+        date(2026, 10, 20),  # Dussehra
+        date(2026, 11, 10),  # Diwali Balipratipada
+        date(2026, 11, 24),  # Guru Nanak Jayanti
+        date(2026, 12, 25),  # Christmas
+        # 2027
+        date(2027, 1, 26),  # Republic Day
+        date(2027, 3, 10),  # Ramzan Id (Id-Ul-Fitr)
+        date(2027, 3, 22),  # Holi
+        date(2027, 3, 26),  # Good Friday
+        date(2027, 4, 14),  # Dr. B.R. Ambedkar Jayanti
+        date(2027, 4, 15),  # Shri Ram Navami (shifts Thu expiry past Wed -> Tue 2027-04-13)
+        date(2027, 4, 19),  # Shri Mahavir Jayanti
+        date(2027, 5, 17),  # Bakri Id
+        date(2027, 6, 16),  # Muharram
+    }
+)
 
-def is_sensex_weekly_expiry_day(trade_d: date) -> bool:
-    """Return True if trade_d matches the historical BSE Sensex weekly expiry weekday."""
+
+def _sensex_expiry_weekday(trade_d: date) -> int | None:
     if trade_d >= _SENSEX_THU_START:
-        return trade_d.weekday() == 3  # Thursday (Sep 2025 onward)
+        return 3  # Thursday (Sep 2025 onward)
     if trade_d >= _SENSEX_TUE_START:
-        return trade_d.weekday() == 1  # Tuesday (Jan - Aug 2025)
+        return 1  # Tuesday (Jan - Aug 2025)
     if trade_d >= _SENSEX_FRI_START:
-        return trade_d.weekday() == 4  # Friday (May 2023 - Dec 2024)
-    return False
+        return 4  # Friday (May 2023 - Dec 2024)
+    return None
+
+
+def is_sensex_weekly_expiry_day(
+    trade_d: date,
+    *,
+    holidays: frozenset[date] = BSE_TRADING_HOLIDAYS_2026_2027,
+) -> bool:
+    """Return True if trade_d is the BSE Sensex weekly expiry (holiday-shifted backward)."""
+    if trade_d.weekday() >= 5 or trade_d in holidays:
+        return False
+    monday = trade_d - timedelta(days=trade_d.weekday())
+    # Check both this week's and next week's scheduled expiry in case of regime shifts.
+    exp_wd = _sensex_expiry_weekday(trade_d)
+    if exp_wd is None:
+        return False
+    scheduled = monday + timedelta(days=exp_wd)
+    while scheduled.weekday() >= 5 or scheduled in holidays:
+        scheduled -= timedelta(days=1)
+    return trade_d == scheduled
+
+
+def compute_strangle_breakeven_metrics(
+    spot_paise: int,
+    ce_price_paise: int,
+    pe_price_paise: int,
+    expected_excursion_bps: float,
+) -> tuple[float, float]:
+    """Return (combined_premium_bps, breakeven_to_expected_ratio) for live ML-03 tracking."""
+    if spot_paise <= 0 or ce_price_paise < 0 or pe_price_paise < 0:
+        return 0.0, 0.0
+    prem_bps = ((ce_price_paise + pe_price_paise) * 10_000.0) / spot_paise
+    if not math.isfinite(expected_excursion_bps) or expected_excursion_bps <= 0.0:
+        return prem_bps, 0.0
+    return prem_bps, prem_bps / expected_excursion_bps
 
 
 def _clamped_exp(lin: float) -> float:
@@ -645,6 +711,82 @@ def collect_walk_forward_predictions(
     if not y_oos:
         raise ValueError(f"Not enough samples ({len(samples)}) for walk-forward evaluation")
     return s_oos, y_oos, p_oos, p_base_oos, p_or5_oos
+
+
+def evaluate_nested_oos_cutoff(
+    samples: Sequence[DaySample],
+    threshold_bps: int,
+    cutoffs: Sequence[float] = (0.45, 0.50, 0.55, 0.60, 0.65, 0.70),
+    *,
+    default_cutoff: float = 0.60,
+    min_prior_oos: int = 60,
+    min_train_days: int = 250,
+    test_step_days: int = 60,
+    purge_days: int = 5,
+    l2_reg: float = 10.0,
+) -> tuple[float, ThresholdMetrics]:
+    """Select probability cutoff strictly from prior OOS folds (zero test-fold peeking)."""
+    if not cutoffs or any((not math.isfinite(c) or not (0.0 < c < 1.0)) for c in cutoffs):
+        raise ValueError("cutoffs must be non-empty finite values in (0, 1)")
+    s_oos, y_oos, p_oos, _, _ = collect_walk_forward_predictions(
+        samples,
+        threshold_bps,
+        min_train_days=min_train_days,
+        test_step_days=test_step_days,
+        purge_days=purge_days,
+        l2_reg=l2_reg,
+    )
+    tp = fp = tn = fn = 0
+    prior_y: list[int] = []
+    prior_p: list[float] = []
+    chosen_cut = default_cutoff
+    idx = 0
+    n = len(s_oos)
+    while idx < n:
+        end = min(idx + test_step_days, n)
+        if len(prior_y) >= min_prior_oos:
+            best_key: tuple[float, float] | None = None
+            for cand in cutoffs:
+                cm = compute_threshold_metrics(prior_y, prior_p, cand)
+                key = (cm.f_half, cand)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    chosen_cut = cand
+        for yt, prob in zip(y_oos[idx:end], p_oos[idx:end], strict=True):
+            pred = prob >= chosen_cut
+            if pred and yt == 1:
+                tp += 1
+            elif pred and yt == 0:
+                fp += 1
+            elif not pred and yt == 0:
+                tn += 1
+            else:
+                fn += 1
+        prior_y.extend(y_oos[idx:end])
+        prior_p.extend(p_oos[idx:end])
+        idx = end
+    total = tp + fp + tn + fn
+    prec = tp / (tp + fp) if (tp + fp) else 0.0
+    rec = tp / (tp + fn) if (tp + fn) else 0.0
+    spec = tn / (tn + fp) if (tn + fp) else 0.0
+    fpr = fp / (fp + tn) if (fp + tn) else 0.0
+    f1 = (2.0 * prec * rec) / (prec + rec) if (prec + rec) else 0.0
+    f_half = (1.25 * prec * rec) / (0.25 * prec + rec) if (prec + rec) else 0.0
+    return chosen_cut, ThresholdMetrics(
+        cutoff=chosen_cut,
+        tp=tp,
+        fp=fp,
+        tn=tn,
+        fn=fn,
+        accuracy=(tp + tn) / total if total else 0.0,
+        precision=prec,
+        recall=rec,
+        specificity=spec,
+        fpr=fpr,
+        f1=f1,
+        f_half=f_half,
+        trade_rate=(tp + fp) / total if total else 0.0,
+    )
 
 
 def evaluate_walk_forward_threshold(
