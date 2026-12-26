@@ -477,7 +477,7 @@ def test_runner_tag_persisted_before_dispatch_and_kill_switch_polls(
     )
     runner.process_tick(Tick(ce.token, 5_000, 4_990, 5_010, clock_ns[0], 33_660))
     runner.process_tick(Tick(pe.token, 5_000, 4_990, 5_010, clock_ns[0], 33_660))
-    runner.process_tick(Tick("SENSEX_SPOT", 8_000_000, 0, 0, clock_ns[0], 33_660))
+    runner.process_tick(Tick("99919000", 8_000_000, 0, 0, clock_ns[0], 33_660))
     assert ("CE", "ENTRY") in checked_slots and ("PE", "ENTRY") in checked_slots
     assert ("CE", "SL") in checked_slots and ("PE", "SL") in checked_slots
 

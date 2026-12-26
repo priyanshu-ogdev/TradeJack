@@ -19,6 +19,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -34,7 +35,7 @@ from algotrader.broker_errors import (
     classify_smartapi_response,
 )
 from algotrader.config import BrokerConfig, CostConfig, RiskConfig
-from algotrader.costs import apply_slippage_paise
+from algotrader.costs import apply_slippage_paise, round_to_tick
 from algotrader.models import (
     DepthLevel,
     ExitReason,
@@ -434,6 +435,20 @@ def _parse_exchange_ts_ms(message: Mapping[str, object]) -> int:
         return 0
 
 
+_IST = timezone(timedelta(hours=5, minutes=30))
+_MIN_EPOCH_MS = 1_000_000_000_000
+
+
+def _exchange_ist_sec(exchange_ts_ms: int, fallback_ist_sec: int) -> int:
+    if exchange_ts_ms < _MIN_EPOCH_MS:
+        return fallback_ist_sec
+    try:
+        dt = datetime.fromtimestamp(exchange_ts_ms / 1000.0, tz=_IST)
+    except (OverflowError, OSError, ValueError):
+        return fallback_ist_sec
+    return dt.hour * 3600 + dt.minute * 60 + dt.second
+
+
 def parse_ws_quote(
     message: Mapping[str, object],
     ts_ns: int,
@@ -448,16 +463,17 @@ def parse_ws_quote(
     raw_asks = message.get("best_5_sell_data")
     bids = _extract_depth_levels(raw_bids)
     asks = _extract_depth_levels(raw_asks)
+    exchange_ts_ms = _parse_exchange_ts_ms(message)
     return Tick(
         token=token,
         ltp_paise=ltp_paise,
         bid_paise=_best_depth_price_paise(raw_bids, bids, is_bid=True),
         ask_paise=_best_depth_price_paise(raw_asks, asks, is_bid=False),
         ts_ns=ts_ns,
-        ist_sec_of_day=ist_sec,
+        ist_sec_of_day=_exchange_ist_sec(exchange_ts_ms, ist_sec),
         bids=bids,
         asks=asks,
-        exchange_ts_ms=_parse_exchange_ts_ms(message),
+        exchange_ts_ms=exchange_ts_ms,
     )
 
 
@@ -609,6 +625,8 @@ class PaperBroker:
         self._last_ticks: dict[str, Tick] = {}
         self._depth_bids: dict[str, tuple[DepthLevel, ...]] = {}
         self._depth_asks: dict[str, tuple[DepthLevel, ...]] = {}
+        self._depth_consumed_bids: dict[str, dict[int, int]] = {}
+        self._depth_consumed_asks: dict[str, dict[int, int]] = {}
         self._open_stops: dict[str, _PaperStopOrder] = {}
         self._open_buy_stops: dict[str, _PaperStopOrder] = {}
         self._open_limits: dict[str, _PaperLimitOrder] = {}
@@ -658,8 +676,48 @@ class PaperBroker:
         """Replace cached 5-level bid/ask depth snapshot (empty tuple clears ghost book)."""
         if bids is not None:
             self._depth_bids[token] = bids
+            self._depth_consumed_bids.pop(token, None)
         if asks is not None:
             self._depth_asks[token] = asks
+            self._depth_consumed_asks.pop(token, None)
+
+    def _effective_depth_levels(self, token: str, side: Side) -> tuple[DepthLevel, ...]:
+        raw = (
+            self._depth_asks.get(token, ()) if side is Side.BUY else self._depth_bids.get(token, ())
+        )
+        consumed = (
+            self._depth_consumed_asks if side is Side.BUY else self._depth_consumed_bids
+        ).get(token)
+        if not raw or not consumed:
+            return raw
+        eff = [
+            DepthLevel(lv.price_paise, lv.qty - consumed.get(lv.price_paise, 0))
+            for lv in raw
+            if lv.price_paise > 0 and lv.qty - consumed.get(lv.price_paise, 0) > 0
+        ]
+        return tuple(eff)
+
+    def _consume_depth(self, token: str, side: Side, filled_qty: int, limit_paise: int) -> None:
+        if filled_qty <= 0:
+            return
+        levels = self._effective_depth_levels(token, side)
+        if not levels:
+            return
+        ordered = sorted(levels, key=lambda lv: lv.price_paise, reverse=(side is Side.SELL))
+        store = self._depth_consumed_asks if side is Side.BUY else self._depth_consumed_bids
+        bucket = store.setdefault(token, {})
+        remaining = filled_qty
+        for lv in ordered:
+            if remaining <= 0:
+                break
+            if limit_paise > 0 and (
+                (side is Side.BUY and lv.price_paise > limit_paise)
+                or (side is Side.SELL and lv.price_paise < limit_paise)
+            ):
+                break
+            take = min(remaining, lv.qty)
+            bucket[lv.price_paise] = bucket.get(lv.price_paise, 0) + take
+            remaining -= take
 
     def connect(self) -> None:
         return None
@@ -690,16 +748,46 @@ class PaperBroker:
             if tick.ask_paise > 0:
                 return tick.ask_paise
             adj = (tick.ltp_paise * self._sim.half_spread_fallback_bps) // 10_000
-            return tick.ltp_paise + adj
+            return round_to_tick(tick.ltp_paise + adj, intent.contract.tick_size_paise, mode="up")
         if tick.bid_paise > 0:
             return tick.bid_paise
         adj = (tick.ltp_paise * self._sim.half_spread_fallback_bps) // 10_000
-        return max(intent.contract.tick_size_paise, tick.ltp_paise - adj)
+        raw_bid = max(intent.contract.tick_size_paise, tick.ltp_paise - adj)
+        return round_to_tick(raw_bid, intent.contract.tick_size_paise, mode="down")
 
     def _limit_crossed(self, side: Side, ref_px: int, lim_cap: int) -> bool:
         if self._sim.require_trade_through_for_limit:
             return ref_px < lim_cap if side is Side.BUY else ref_px > lim_cap
         return ref_px <= lim_cap if side is Side.BUY else ref_px >= lim_cap
+
+    def _has_depth_snapshot(self, token: str, side: Side) -> bool:
+        return bool(
+            self._depth_asks.get(token) if side is Side.BUY else self._depth_bids.get(token)
+        )
+
+    def _exhausted_depth_sweep(
+        self,
+        token: str,
+        side: Side,
+        qty: int,
+        tick_size_paise: int,
+    ) -> tuple[int, int]:
+        raw = (
+            self._depth_asks.get(token, ()) if side is Side.BUY else self._depth_bids.get(token, ())
+        )
+        valid = [lv.price_paise for lv in raw if lv.price_paise > 0]
+        if not valid:
+            return 0, 0
+        worst_px = max(valid) if side is Side.BUY else min(valid)
+        adj = (worst_px * self._sim.residual_sweep_bps) // 10_000
+        if self._sim.residual_sweep_bps > 0 and adj == 0:
+            adj = tick_size_paise
+        sweep_px = (
+            round_to_tick(worst_px + adj, tick_size_paise, mode="up")
+            if side is Side.BUY
+            else round_to_tick(max(tick_size_paise, worst_px - adj), tick_size_paise, mode="down")
+        )
+        return qty, sweep_px
 
     def _match_from_depth(
         self,
@@ -710,37 +798,42 @@ class PaperBroker:
     ) -> tuple[int, int, int] | None:
         if not self._sim.depth_book_enabled:
             return None
-        levels = (
-            self._depth_asks.get(intent.contract.token, ())
-            if intent.transaction_type is Side.BUY
-            else self._depth_bids.get(intent.contract.token, ())
-        )
-        if not levels:
+        token = intent.contract.token
+        side = intent.transaction_type
+        if not self._has_depth_snapshot(token, side):
             return None
-        d_qty, d_vwap = walk_order_book(
-            levels,
-            qty,
-            intent.transaction_type,
-            limit_paise=lim_cap,
-            residual_sweep_bps=self._sim.residual_sweep_bps,
-        )
-        if d_qty <= 0:
-            return 0, 0, 0
+        levels = self._effective_depth_levels(token, side)
+        if not levels:
+            if lim_cap > 0:
+                return 0, 0, 0
+            d_qty, d_vwap = self._exhausted_depth_sweep(
+                token, side, qty, intent.contract.tick_size_paise
+            )
+            if d_qty <= 0:
+                return 0, 0, 0
+        else:
+            d_qty, d_vwap = walk_order_book(
+                levels,
+                qty,
+                side,
+                limit_paise=lim_cap,
+                residual_sweep_bps=self._sim.residual_sweep_bps,
+                tick_size_paise=intent.contract.tick_size_paise,
+            )
+            if d_qty <= 0:
+                return 0, 0, 0
+            self._consume_depth(token, side, d_qty, lim_cap)
         fill_px = d_vwap
         if lim_cap == 0:
             fill_px = apply_size_impact_paise(
                 fill_px,
                 d_qty,
                 intent.contract.lot_size,
-                intent.transaction_type,
+                side,
                 self._sim.impact_bps_per_lot,
                 intent.contract.tick_size_paise,
             )
-        slip = (
-            (fill_px - ref_px) * d_qty
-            if intent.transaction_type is Side.BUY
-            else (ref_px - fill_px) * d_qty
-        )
+        slip = (fill_px - ref_px) * d_qty if side is Side.BUY else (ref_px - fill_px) * d_qty
         return d_qty, fill_px, max(0, slip)
 
     def _match_qty_and_price(
@@ -1013,9 +1106,11 @@ class PaperBroker:
             cached_bids = self._depth_bids.get(tick.token)
             if cached_bids and tick.bid_paise > 0 and tick.bid_paise != cached_bids[0].price_paise:
                 self._depth_bids[tick.token] = ()
+                self._depth_consumed_bids.pop(tick.token, None)
             cached_asks = self._depth_asks.get(tick.token)
             if cached_asks and tick.ask_paise > 0 and tick.ask_paise != cached_asks[0].price_paise:
                 self._depth_asks[tick.token] = ()
+                self._depth_consumed_asks.pop(tick.token, None)
         self._last_ticks[tick.token] = tick
         if (
             not self._open_stops
@@ -1024,20 +1119,29 @@ class PaperBroker:
             and not self._in_flight_cancels
         ):
             return []
-        # Stops match BEFORE delayed cancels mature -> captures real cancel-vs-SL races!
-        updates = self._match_open_buy_stops(tick)
+        # Cancels arriving strictly before this tick win; at/after this tick race behind stops.
+        updates = self._drain_matured_cancels(tick.ts_ns, strict_before=True)
+        updates.extend(self._match_open_buy_stops(tick))
         updates.extend(self._match_open_stops(tick))
         updates.extend(self._drain_matured_cancels(tick.ts_ns))
         updates.extend(self._match_open_limits(tick))
         return updates
 
-    def _drain_matured_cancels(self, now_ns: int) -> list[OrderUpdate]:
+    def _drain_matured_cancels(
+        self,
+        now_ns: int,
+        *,
+        strict_before: bool = False,
+    ) -> list[OrderUpdate]:
         if not self._in_flight_cancels:
             return []
         out: list[OrderUpdate] = []
         still_pending: list[_InFlightCancel] = []
         for req in self._in_flight_cancels:
-            if now_ns < req.effective_ts_ns:
+            matured = (
+                req.effective_ts_ns < now_ns if strict_before else req.effective_ts_ns <= now_ns
+            )
+            if not matured:
                 still_pending.append(req)
                 continue
             cancelled = self._apply_cancel(req.order_id, req.variety, now_ns)
@@ -1050,8 +1154,9 @@ class PaperBroker:
 
     def _apply_pending_mod(self, stop: _PaperStopOrder, now_ns: int) -> None:
         if stop.pending_mod is not None and now_ns >= stop.pending_mod[0]:
-            stop.trigger_paise = stop.pending_mod[1]
-            stop.limit_paise = stop.pending_mod[2]
+            if not stop.triggered:
+                stop.trigger_paise = stop.pending_mod[1]
+                stop.limit_paise = stop.pending_mod[2]
             stop.pending_mod = None
 
     def _fill_stop_from_book_or_quote(
@@ -1061,24 +1166,27 @@ class PaperBroker:
         side: Side,
     ) -> tuple[int, int]:
         """Return (filled_qty, fill_px_paise) for a triggered SL-L order."""
-        if self._sim.depth_book_enabled:
-            levels = (
-                self._depth_asks.get(stop.token, ())
-                if side is Side.BUY
-                else self._depth_bids.get(stop.token, ())
+        if self._sim.depth_book_enabled and self._has_depth_snapshot(stop.token, side):
+            levels = self._effective_depth_levels(stop.token, side)
+            if not levels:
+                return 0, 0
+            d_qty, d_vwap = walk_order_book(
+                levels,
+                stop.remaining_qty,
+                side,
+                limit_paise=stop.limit_paise,
+                tick_size_paise=stop.tick_size_paise,
             )
-            if levels:
-                d_qty, d_vwap = walk_order_book(
-                    levels, stop.remaining_qty, side, limit_paise=stop.limit_paise
-                )
-                return d_qty, d_vwap
+            if d_qty > 0:
+                self._consume_depth(stop.token, side, d_qty, stop.limit_paise)
+            return d_qty, d_vwap
 
         if side is Side.BUY:
             if tick.ask_paise > 0:
                 exec_px = tick.ask_paise
             else:
                 adj = (tick.ltp_paise * self._sim.half_spread_fallback_bps) // 10_000
-                exec_px = tick.ltp_paise + adj
+                exec_px = round_to_tick(tick.ltp_paise + adj, stop.tick_size_paise, mode="up")
             slip_px = exec_px + self._sim.post_trigger_slippage_ticks * stop.tick_size_paise
             slip_px = apply_size_impact_paise(
                 slip_px,
@@ -1096,22 +1204,23 @@ class PaperBroker:
             exec_px = tick.bid_paise
         else:
             adj = (tick.ltp_paise * self._sim.half_spread_fallback_bps) // 10_000
-            exec_px = max(stop.tick_size_paise, tick.ltp_paise - adj)
-        if exec_px < stop.limit_paise:
-            return 0, 0
-        raw_fill = max(
-            stop.limit_paise,
+            raw_bid = max(stop.tick_size_paise, tick.ltp_paise - adj)
+            exec_px = round_to_tick(raw_bid, stop.tick_size_paise, mode="down")
+        slip_px = max(
+            stop.tick_size_paise,
             exec_px - self._sim.post_trigger_slippage_ticks * stop.tick_size_paise,
         )
-        fill_px = apply_size_impact_paise(
-            raw_fill,
+        slip_px = apply_size_impact_paise(
+            slip_px,
             stop.remaining_qty,
             stop.lot_size,
             Side.SELL,
             self._sim.impact_bps_per_lot,
             stop.tick_size_paise,
         )
-        return stop.remaining_qty, min(stop.trigger_paise, max(stop.limit_paise, fill_px))
+        if slip_px < stop.limit_paise:
+            return 0, 0
+        return stop.remaining_qty, min(stop.trigger_paise, slip_px)
 
     def _match_stops_for_side(
         self,

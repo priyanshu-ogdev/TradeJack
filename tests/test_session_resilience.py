@@ -108,7 +108,7 @@ def test_transient_outage_never_crashes_runner_and_retries_sl() -> None:
     t0 = parse_ist_time_sec("09:21:00")
     runner.process_tick(Tick(ce.token, 10_000, 9_990, 10_010, 1_000, t0))
     runner.process_tick(Tick(pe.token, 10_000, 9_990, 10_010, 1_000, t0))
-    runner.process_tick(Tick("SENSEX_SPOT", 8_000_000, 0, 0, 2_000, t0))
+    runner.process_tick(Tick("99919000", 8_000_000, 0, 0, 2_000, t0))
 
     # First SL failed transiently -> runner survived and queued retry instead of crashing
     assert runner.health.broker_errors >= 1
@@ -149,7 +149,7 @@ def test_ambiguous_write_defers_to_reconcile_without_duplicate_order() -> None:
     t0 = parse_ist_time_sec("09:21:00")
     runner.process_tick(Tick(ce.token, 10_000, 9_990, 10_010, 1_000, t0))
     runner.process_tick(Tick(pe.token, 10_000, 9_990, 10_010, 1_000, t0))
-    runner.process_tick(Tick("SENSEX_SPOT", 8_000_000, 0, 0, 2_000, t0))
+    runner.process_tick(Tick("99919000", 8_000_000, 0, 0, 2_000, t0))
 
     assert broker.calls == 1
     assert runner.health.ambiguous_orders == 1
@@ -463,7 +463,7 @@ def test_security_redaction_auth_code_kill_switch_date_fees_and_cli_gate(tmp_pat
         d = d0 + timedelta(days=off)
         if d.weekday() >= 5:
             continue
-        for k in range(12):
+        for k in range(75):
             minute = 15 + k * 5
             hh, mm = divmod(minute, 60)
             bars.append(

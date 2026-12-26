@@ -17,7 +17,16 @@ from algotrader.config import load_broker_config_from_env
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 _SENSEX_TOKEN = "99919000"  # noqa: S105
-_CHUNK_DAYS = 90
+_CHUNK_DAYS_BY_INTERVAL = {
+    "ONE_MINUTE": 28,
+    "THREE_MINUTE": 55,
+    "FIVE_MINUTE": 90,
+    "TEN_MINUTE": 90,
+    "FIFTEEN_MINUTE": 150,
+    "THIRTY_MINUTE": 180,
+    "ONE_HOUR": 365,
+    "ONE_DAY": 1000,
+}
 
 
 class _CandleClient(Protocol):
@@ -71,52 +80,25 @@ def _fetch_chunk(
     raise RuntimeError(f"Rate-limit retries exhausted for {start_d}..{end_d}")
 
 
-def fetch_sensex_history(
-    start_date: date,
-    end_date: date,
+def _load_existing_rows(
     out_path: Path,
-    *,
-    env_file: str = ".env",
-    interval: str = "FIVE_MINUTE",
-    sleep_sec: float = 1.0,
-) -> int:
-    """Download BSE Sensex spot OHLC candles safely into a deduplicated CSV."""
-    if start_date > end_date:
-        raise ValueError(f"start_date ({start_date}) must be <= end_date ({end_date})")
-    b_cfg, _ = load_broker_config_from_env(env_file)
-    root_url = (
-        "https://apiconnect-v2.angelone.in"
-        if b_cfg.use_ipv6_endpoint
-        else "https://apiconnect.angelone.in"
-    )
-    smart_mod = importlib.import_module("SmartApi")
-    pyotp_mod = importlib.import_module("pyotp")
-    _harden_logzero()
-    client = smart_mod.SmartConnect(api_key=b_cfg.api_key, root=root_url)
-    _harden_logzero()
-    totp = pyotp_mod.TOTP(b_cfg.totp_secret).now()
-    auth = client.generateSession(b_cfg.client_code, b_cfg.pin, totp)
-    if not auth or not auth.get("status"):
-        raise RuntimeError("SmartAPI login failed while fetching Sensex history")
-
+) -> dict[str, tuple[object, object, object, object, object]]:
     rows_by_ts: dict[str, tuple[object, object, object, object, object]] = {}
-    try:
-        cur = start_date
-        while cur <= end_date:
-            chunk_end = min(end_date, cur + timedelta(days=_CHUNK_DAYS - 1))
-            batch = _fetch_chunk(client, cur, chunk_end, interval, sleep_sec)
-            for rec in batch:
-                if isinstance(rec, list) and len(rec) >= 6:
-                    rows_by_ts[str(rec[0])] = (rec[1], rec[2], rec[3], rec[4], rec[5])
-            print(f"fetched {cur}..{chunk_end}: {len(batch)} rows (unique={len(rows_by_ts)})")
-            cur = chunk_end + timedelta(days=1)
-    finally:
-        with contextlib.suppress(Exception):
-            client.terminateSession(b_cfg.client_code)
+    if not out_path.exists():
+        return rows_by_ts
+    with out_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        for rec in csv.reader(handle):
+            if len(rec) >= 6 and rec[0] != "timestamp":
+                rows_by_ts[rec[0]] = (rec[1], rec[2], rec[3], rec[4], rec[5])
+    return rows_by_ts
 
+
+def _write_history_csv_atomic(
+    out_path: Path,
+    rows_by_ts: dict[str, tuple[object, object, object, object, object]],
+) -> None:
     if not rows_by_ts and out_path.exists() and out_path.stat().st_size > 0:
         raise RuntimeError(f"Refusing to overwrite non-empty {out_path} with 0 rows")
-
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=out_path.parent,
@@ -137,18 +119,80 @@ def fetch_sensex_history(
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _has_weekday(start_d: date, end_d: date) -> bool:
+    return any(
+        (start_d + timedelta(days=k)).weekday() < 5 for k in range((end_d - start_d).days + 1)
+    )
+
+
+def fetch_sensex_history(
+    start_date: date,
+    end_date: date,
+    out_path: Path,
+    *,
+    env_file: str = ".env",
+    interval: str = "FIVE_MINUTE",
+    sleep_sec: float = 1.0,
+    merge: bool = False,
+) -> int:
+    """Download BSE Sensex spot OHLC candles safely into a deduplicated CSV."""
+    if start_date > end_date:
+        raise ValueError(f"start_date ({start_date}) must be <= end_date ({end_date})")
+    chunk_days = _CHUNK_DAYS_BY_INTERVAL.get(interval.upper(), 90)
+    b_cfg, _ = load_broker_config_from_env(env_file)
+    root_url = (
+        "https://apiconnect-v2.angelone.in"
+        if b_cfg.use_ipv6_endpoint
+        else "https://apiconnect.angelone.in"
+    )
+    smart_mod = importlib.import_module("SmartApi")
+    pyotp_mod = importlib.import_module("pyotp")
+    _harden_logzero()
+    client = smart_mod.SmartConnect(api_key=b_cfg.api_key, root=root_url)
+    _harden_logzero()
+    totp = pyotp_mod.TOTP(b_cfg.totp_secret).now()
+    auth = client.generateSession(b_cfg.client_code, b_cfg.pin, totp)
+    if not auth or not auth.get("status"):
+        raise RuntimeError("SmartAPI login failed while fetching Sensex history")
+
+    rows_by_ts = _load_existing_rows(out_path) if merge else {}
+    try:
+        cur = start_date
+        while cur <= end_date:
+            chunk_end = min(end_date, cur + timedelta(days=chunk_days - 1))
+            batch = _fetch_chunk(client, cur, chunk_end, interval, sleep_sec)
+            if not batch and _has_weekday(cur, chunk_end):
+                print(f"  WARNING: empty weekday chunk {cur}..{chunk_end}")
+            for rec in batch:
+                if isinstance(rec, list) and len(rec) >= 6:
+                    rows_by_ts[str(rec[0])] = (rec[1], rec[2], rec[3], rec[4], rec[5])
+            print(f"fetched {cur}..{chunk_end}: {len(batch)} rows (unique={len(rows_by_ts)})")
+            cur = chunk_end + timedelta(days=1)
+    finally:
+        with contextlib.suppress(Exception):
+            client.terminateSession(b_cfg.client_code)
+
+    _write_history_csv_atomic(out_path, rows_by_ts)
     return len(rows_by_ts)
 
 
 def main() -> int:
-    today = datetime.now(_IST).date()
+    now_ist = datetime.now(_IST)
+    default_end = (
+        now_ist.date()
+        if (now_ist.hour, now_ist.minute) >= (15, 35)
+        else now_ist.date() - timedelta(days=1)
+    )
     parser = argparse.ArgumentParser(description="Fetch BSE Sensex historical spot candles")
     parser.add_argument("--start", default="2021-01-01", help="Start YYYY-MM-DD")
-    parser.add_argument("--end", default=today.isoformat(), help="End YYYY-MM-DD")
+    parser.add_argument("--end", default=default_end.isoformat(), help="End YYYY-MM-DD")
     parser.add_argument("--interval", default="FIVE_MINUTE")
     parser.add_argument("--out", default="data/history/sensex_5m.csv")
     parser.add_argument("--env-file", default=".env")
     parser.add_argument("--sleep-sec", type=float, default=1.0)
+    parser.add_argument("--merge", action="store_true", help="Merge into existing output CSV")
     args = parser.parse_args()
 
     count = fetch_sensex_history(
@@ -158,6 +202,7 @@ def main() -> int:
         env_file=args.env_file,
         interval=args.interval,
         sleep_sec=max(0.5, args.sleep_sec),
+        merge=args.merge,
     )
     print(f"saved {count} unique bars -> {args.out}")
     return 0

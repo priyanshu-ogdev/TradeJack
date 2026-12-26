@@ -21,7 +21,10 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
 def _sanitize_csv_value(value: object) -> object:
-    if isinstance(value, str) and value.lstrip().startswith(_CSV_FORMULA_PREFIXES):
+    if not isinstance(value, str):
+        return value
+    cleaned = value.lstrip(" \t\r\n\ufeff\u200b\u200c\u200d\u200e\u200f")
+    if value.startswith(_CSV_FORMULA_PREFIXES) or cleaned.startswith(_CSV_FORMULA_PREFIXES):
         return "'" + value
     return value
 
@@ -262,7 +265,10 @@ class TradeLedger:
         fy: str,
         *,
         mode: LedgerMode | None = None,
+        strict: bool = False,
     ) -> TaxSummary:
+        if strict and self.count_corrupt_lines() > 0:
+            raise ValueError(f"Ledger {self._path} contains corrupt lines")
         entries = self.load_entries(fy=fy, mode=mode)
         return TaxSummary(
             financial_year=fy,
@@ -286,7 +292,10 @@ class TradeLedger:
         *,
         fy: str | None = None,
         mode: LedgerMode | None = None,
+        strict: bool = False,
     ) -> Path:
+        if strict and self.count_corrupt_lines() > 0:
+            raise ValueError(f"Ledger {self._path} contains corrupt lines")
         entries = self.load_entries(fy=fy, mode=mode)
         target = Path(dest_path)
         target.parent.mkdir(parents=True, exist_ok=True)

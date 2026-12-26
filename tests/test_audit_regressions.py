@@ -434,7 +434,7 @@ def test_runner_empty_queue_time_squareoff_and_paper_resting_limit(tmp_path: Pat
     t_entry = parse_ist_time_sec("09:21:00")
     runner.process_tick(Tick(ce.token, 10_000, 9_990, 10_010, 1_000, t_entry))
     runner.process_tick(Tick(pe.token, 10_000, 9_990, 10_010, 1_000, t_entry))
-    runner.process_tick(Tick("SENSEX_SPOT", 8_000_000, 0, 0, 2_000, t_entry))
+    runner.process_tick(Tick("99919000", 8_000_000, 0, 0, 2_000, t_entry))
     assert runner.state.phase is StranglePhase.ACTIVE_BOTH
 
     # Empty tick queue at 15:10:00 must still square off & write ledger immediately

@@ -114,10 +114,27 @@ class VarianceRegressionEval:
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 _EXP_MIN = -20.0
-_EXP_MAX = 12.0
+_EXP_MAX = math.log(2000.0)  # ~7.60 (BSE 20% index circuit cap: 2000 bps)
+_MIN_COMPLETE_DAY_BARS = 70
+_SENSEX_FRI_START = date(2023, 5, 15)
+_SENSEX_TUE_START = date(2025, 1, 1)
+_SENSEX_THU_START = date(2025, 9, 1)
+
+
+def is_sensex_weekly_expiry_day(trade_d: date) -> bool:
+    """Return True if trade_d matches the historical BSE Sensex weekly expiry weekday."""
+    if trade_d >= _SENSEX_THU_START:
+        return trade_d.weekday() == 3  # Thursday (Sep 2025 onward)
+    if trade_d >= _SENSEX_TUE_START:
+        return trade_d.weekday() == 1  # Tuesday (Jan - Aug 2025)
+    if trade_d >= _SENSEX_FRI_START:
+        return trade_d.weekday() == 4  # Friday (May 2023 - Dec 2024)
+    return False
 
 
 def _clamped_exp(lin: float) -> float:
+    if not math.isfinite(lin):
+        raise ValueError(f"Non-finite linear predictor for exp: {lin}")
     return math.exp(min(max(lin, _EXP_MIN), _EXP_MAX))
 
 
@@ -152,11 +169,13 @@ def load_5m_bars_csv(path: str | Path) -> list[Bar5m]:
 def _recent_day_history(
     prior_bars: Sequence[Bar5m],
     *,
-    min_bars: int = 10,
+    min_bars: int = _MIN_COMPLETE_DAY_BARS,
     limit: int = 20,
 ) -> list[tuple[float, float, float, float, float]]:
     by_day: dict[date, list[Bar5m]] = {}
     for b in prior_bars:
+        if b.ts_ist.date().weekday() >= 5:
+            continue
         by_day.setdefault(b.ts_ist.date(), []).append(b)
     summaries: list[tuple[float, float, float, float, float]] = []
     for d in sorted(by_day.keys()):
@@ -203,7 +222,7 @@ def _build_features(
         rv_5d / max(rv_20d, 1e-6),
         or5_rng_bps / max(rv_20d, 1e-6),
         prev_close_edge,
-        1.0 if trade_d.weekday() == 3 else 0.0,
+        1.0 if is_sensex_weekly_expiry_day(trade_d) else 0.0,
         1.0 if trade_d.weekday() == 0 else 0.0,
         1.0 if trade_d.weekday() == 4 else 0.0,
     )
@@ -212,28 +231,32 @@ def _build_features(
 def build_daily_samples(
     bars: Sequence[Bar5m],
     *,
-    skip_weekdays: tuple[int, ...] = (4,),
+    skip_weekdays: tuple[int, ...] = (),
     expiry_exit_hhmm: tuple[int, int] = (12, 0),
     regular_exit_hhmm: tuple[int, int] = (15, 10),
+    min_history_bars: int = _MIN_COMPLETE_DAY_BARS,
 ) -> list[DaySample]:
-    """Build strictly causal 09:20 IST samples (default skips Friday cycle-open day).
+    """Build strictly causal 09:20 IST samples (excludes weekend/short special sessions).
 
-    Skipped weekdays remain inside the prior-day history window so Monday features
-    accurately reflect Friday's gap, range, and realized volatility.
+    Skipped weekdays remain inside the prior-day history window so subsequent features
+    accurately reflect prior gap, range, and realized volatility.
     """
     by_day: dict[date, list[Bar5m]] = {}
     for bar in bars:
+        if bar.ts_ist.date().weekday() >= 5:
+            continue
         by_day.setdefault(bar.ts_ist.date(), []).append(bar)
 
     history: list[tuple[float, float, float, float, float]] = []
     samples: list[DaySample] = []
     for trade_d in sorted(by_day.keys()):
         day_bars = sorted(by_day[trade_d], key=lambda b: b.ts_ist)
-        if len(day_bars) < 10:
+        if len(day_bars) < min_history_bars:
             continue
         or5 = next((b for b in day_bars if (b.ts_ist.hour, b.ts_ist.minute) == (9, 15)), None)
         if or5 is not None and len(history) >= 20 and trade_d.weekday() not in skip_weekdays:
-            exit_h, exit_m = expiry_exit_hhmm if trade_d.weekday() == 3 else regular_exit_hhmm
+            is_exp = is_sensex_weekly_expiry_day(trade_d)
+            exit_h, exit_m = expiry_exit_hhmm if is_exp else regular_exit_hhmm
             end_min = exit_h * 60 + exit_m
             # 5m bar starting at HH:MM ends 5 minutes later, so include start < end_min.
             fwd = [
@@ -241,7 +264,12 @@ def build_daily_samples(
                 for b in day_bars
                 if 9 * 60 + 20 <= (b.ts_ist.hour * 60 + b.ts_ist.minute) < end_min
             ]
-            if fwd and (fwd[0].ts_ist.hour, fwd[0].ts_ist.minute) == (9, 20):
+            last_min = fwd[-1].ts_ist.hour * 60 + fwd[-1].ts_ist.minute if fwd else -1
+            if (
+                fwd
+                and (fwd[0].ts_ist.hour, fwd[0].ts_ist.minute) == (9, 20)
+                and last_min >= (end_min - 10)
+            ):
                 entry = fwd[0].open
                 hi = max(b.high for b in fwd)
                 lo = min(b.low for b in fwd)
@@ -265,6 +293,8 @@ def build_daily_samples(
 
 
 def _sigmoid(z: float) -> float:
+    if not math.isfinite(z):
+        raise ValueError(f"Non-finite logit in _sigmoid: {z}")
     if z >= 35.0:
         return 1.0
     if z <= -35.0:
@@ -274,12 +304,14 @@ def _sigmoid(z: float) -> float:
 
 def _solve_linear(mat: list[list[float]], rhs: list[float]) -> list[float]:
     n = len(rhs)
+    mat_norm = max((abs(v) for row in mat for v in row), default=1.0)
+    tol = max(1e-12, 1e-12 * mat_norm)
     aug = [[*mat[i], rhs[i]] for i in range(n)]
     for col in range(n):
         pivot = max(range(col, n), key=lambda r: abs(aug[r][col]))
         aug[col], aug[pivot] = aug[pivot], aug[col]
         diag = aug[col][col]
-        if not math.isfinite(diag) or abs(diag) < 1e-12:
+        if not math.isfinite(diag) or abs(diag) <= tol:
             raise ValueError(f"Singular or non-finite linear system at col {col}: diag={diag}")
         inv = 1.0 / diag
         for j in range(col, n + 1):
@@ -312,6 +344,46 @@ def _transform(
     return [[(r[j] - means[j]) / stds[j] for j in range(len(means))] for r in rows]
 
 
+def _logistic_nll(
+    x_rows: Sequence[Sequence[float]],
+    y_vals: Sequence[int],
+    bias: float,
+    weights: Sequence[float],
+    l2_reg: float,
+) -> float:
+    d = len(weights)
+    loss = 0.0
+    for xi, yi in zip(x_rows, y_vals, strict=True):
+        z = bias + sum(weights[j] * xi[j] for j in range(d))
+        # Overflow-safe log(1 + exp(z)) - y*z
+        log_term = z + math.log1p(math.exp(-z)) if z >= 0.0 else math.log1p(math.exp(z))
+        loss += log_term - yi * z
+    return loss + 0.5 * l2_reg * sum(w * w for w in weights)
+
+
+def _backtrack_logistic_step(
+    x_rows: Sequence[Sequence[float]],
+    y_vals: Sequence[int],
+    bias: float,
+    weights: list[float],
+    grad: Sequence[float],
+    step: Sequence[float],
+    l2_reg: float,
+) -> tuple[float, list[float], float]:
+    d = len(weights)
+    dir_deriv = -sum(g * s for g, s in zip(grad, step, strict=True))
+    cur_loss = _logistic_nll(x_rows, y_vals, bias, weights, l2_reg)
+    alpha = 1.0
+    while alpha >= 1e-4:
+        cand_b = bias - alpha * step[0]
+        cand_w = [weights[j] - alpha * step[j + 1] for j in range(d)]
+        cand_loss = _logistic_nll(x_rows, y_vals, cand_b, cand_w, l2_reg)
+        if cand_loss <= cur_loss + 1e-4 * alpha * dir_deriv:
+            return cand_b, cand_w, alpha
+        alpha *= 0.5
+    return bias, weights, 0.0
+
+
 def fit_logistic_l2(
     x_rows: Sequence[Sequence[float]],
     y_vals: Sequence[int],
@@ -319,7 +391,9 @@ def fit_logistic_l2(
     l2_reg: float = 10.0,
     max_iter: int = 25,
 ) -> tuple[float, list[float]]:
-    """Fit unweighted L2-regularized Logistic Regression via damped Newton-Raphson."""
+    """Fit L2-regularized Logistic Regression via Armijo-damped Newton-Raphson."""
+    if not x_rows or len(x_rows) != len(y_vals) or l2_reg < 0.0:
+        raise ValueError("Invalid training arrays or negative l2_reg for fit_logistic_l2")
     d = len(x_rows[0])
     n = len(x_rows)
     p_bar = min(max(sum(y_vals) / n, 1e-4), 1.0 - 1e-4)
@@ -329,11 +403,10 @@ def fit_logistic_l2(
     for _ in range(max_iter):
         grad = [0.0] * (d + 1)
         hess = [[0.0] * (d + 1) for _ in range(d + 1)]
-        for i in range(n):
-            xi = x_rows[i]
+        for xi, yi in zip(x_rows, y_vals, strict=True):
             z = bias + sum(weights[j] * xi[j] for j in range(d))
             pi = _sigmoid(z)
-            err = pi - y_vals[i]
+            err = pi - yi
             wi = max(pi * (1.0 - pi), 1e-6)
             grad[0] += err
             hess[0][0] += wi
@@ -352,10 +425,12 @@ def fit_logistic_l2(
             hess[j + 1][j + 1] += l2_reg
         hess[0][0] += 1e-6
         step = _solve_linear(hess, grad)
-        bias -= step[0]
-        for j in range(d):
-            weights[j] -= step[j + 1]
-        if max(abs(s) for s in step) < 1e-6:
+        bias, weights, alpha = _backtrack_logistic_step(
+            x_rows, y_vals, bias, weights, grad, step, l2_reg
+        )
+        if alpha == 0.0 or (
+            max(abs(alpha * s) for s in step) < 1e-6 and max(abs(g) for g in grad) < 1e-4
+        ):
             break
     return bias, weights
 
@@ -575,7 +650,7 @@ def audit_recent_window(
     samples: Sequence[DaySample],
     *,
     threshold_bps: int = 50,
-    cutoff: float = 0.55,
+    cutoff: float = 0.60,
     window_start: date,
     purge_days: int = 5,
     l2_reg: float = 10.0,
@@ -598,13 +673,14 @@ def audit_recent_window(
     x_te = _transform(x_te_raw, means, stds)
     b_log, w_log = fit_logistic_l2(x_tr, y_tr, l2_reg=l2_reg)
     b_reg, w_reg = fit_ridge(x_tr, y_tr_log, l2_reg=ridge_l2)
+    smear = compute_duan_smearing(x_tr, y_tr_log, b_reg, w_reg)
 
     rows: list[DayAuditRow] = []
     y_true: list[int] = []
     y_prob: list[float] = []
     for st, xt in zip(test, x_te, strict=True):
         prob = _sigmoid(b_log + sum(w_log[j] * xt[j] for j in range(len(w_log))))
-        pred_bps = _clamped_exp(b_reg + sum(w_reg[j] * xt[j] for j in range(len(w_reg))))
+        pred_bps = smear * _clamped_exp(b_reg + sum(w_reg[j] * xt[j] for j in range(len(w_reg))))
         trade = prob >= cutoff
         y_true.append(1 if st.max_excursion_bps >= threshold_bps else 0)
         y_prob.append(prob)
@@ -651,7 +727,9 @@ def evaluate_walk_forward_variance(
         x_te_raw = [s.features for s in test]
         y_tr = [math.log(max(s.max_excursion_bps, 1.0)) for s in train]
         means, stds = _fit_scaler(x_tr_raw)
-        bias, weights = fit_ridge(_transform(x_tr_raw, means, stds), y_tr, l2_reg=l2_reg)
+        x_tr_scaled = _transform(x_tr_raw, means, stds)
+        bias, weights = fit_ridge(x_tr_scaled, y_tr, l2_reg=l2_reg)
+        smear = compute_duan_smearing(x_tr_scaled, y_tr, bias, weights)
 
         # Calibrate simple scalar factor from rv_20d -> mean(max_excursion) strictly on train
         rv_ratio = sum(s.max_excursion_bps for s in train) / max(
@@ -659,7 +737,9 @@ def evaluate_walk_forward_variance(
         )
         for st, xt in zip(test, _transform(x_te_raw, means, stds), strict=True):
             actuals.append(st.max_excursion_bps)
-            preds.append(_clamped_exp(bias + sum(weights[j] * xt[j] for j in range(len(weights)))))
+            preds.append(
+                smear * _clamped_exp(bias + sum(weights[j] * xt[j] for j in range(len(weights))))
+            )
             rv20_preds.append(st.features[6] * rv_ratio)
         cursor = test_end
 
@@ -698,6 +778,22 @@ class LiveGateDecision:
     reason: str
 
 
+def compute_duan_smearing(
+    x_tr: Sequence[Sequence[float]],
+    y_tr_log: Sequence[float],
+    bias_r: float,
+    weights_r: Sequence[float],
+) -> float:
+    """Compute Duan's smearing factor on training residuals to correct Jensen's inequality bias."""
+    if not x_tr:
+        return 1.0
+    total = 0.0
+    for xi, yi in zip(x_tr, y_tr_log, strict=True):
+        pred_log = bias_r + sum(weights_r[j] * xi[j] for j in range(len(weights_r)))
+        total += math.exp(min(max(yi - pred_log, -10.0), 10.0))
+    return total / len(x_tr)
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedMoveGate:
     """Pre-fitted pre-market move-gate artifacts enabling <0.1ms live 09:20 scoring."""
@@ -714,6 +810,7 @@ class PreparedMoveGate:
     bias_r: float
     weights_r: tuple[float, ...]
     day_hist: tuple[tuple[float, float, float, float, float], ...]
+    smear_factor: float = 1.0
 
 
 def prepare_live_move_gate(
@@ -726,6 +823,7 @@ def prepare_live_move_gate(
     min_train_days: int = 250,
     l2_reg: float = 10.0,
     ridge_l2: float = 20.0,
+    max_history_age_days: int | None = None,
 ) -> PreparedMoveGate | None:
     """Fit logistic/ridge move-gate once pre-market strictly on completed days < trade_d."""
     if trade_d.weekday() in skip_weekdays:
@@ -734,7 +832,13 @@ def prepare_live_move_gate(
     samples = build_daily_samples(prior_bars, skip_weekdays=skip_weekdays)
     if len(samples) < min_train_days:
         return None
-    day_hist = _recent_day_history(prior_bars, min_bars=10, limit=20)
+    if max_history_age_days is not None:
+        last_d = max(b.ts_ist.date() for b in prior_bars)
+        if (trade_d - last_d).days > max_history_age_days:
+            raise ValueError(
+                f"Move-gate history CSV stale: last bar {last_d} vs trade date {trade_d}"
+            )
+    day_hist = _recent_day_history(prior_bars, min_bars=_MIN_COMPLETE_DAY_BARS, limit=20)
     if len(day_hist) < 20:
         return None
     x_tr_raw = [s.features for s in samples]
@@ -744,6 +848,7 @@ def prepare_live_move_gate(
     x_tr = _transform(x_tr_raw, means, stds)
     bias_c, w_c = fit_logistic_l2(x_tr, y_cls, l2_reg=l2_reg)
     bias_r, w_r = fit_ridge(x_tr, y_reg, l2_reg=ridge_l2)
+    smear = compute_duan_smearing(x_tr, y_reg, bias_r, w_r)
     return PreparedMoveGate(
         trade_date=trade_d,
         threshold_bps=threshold_bps,
@@ -757,19 +862,29 @@ def prepare_live_move_gate(
         bias_r=bias_r,
         weights_r=tuple(w_r),
         day_hist=tuple(day_hist),
+        smear_factor=smear,
     )
 
 
 def score_prepared_gate(prepared: PreparedMoveGate, or5_bar: Bar5m) -> LiveGateDecision:
     """Score today's live 09:15-09:20 OR5 bar in O(d) (<0.1ms) using pre-fitted weights."""
+    if (
+        not all(math.isfinite(v) for v in (or5_bar.open, or5_bar.high, or5_bar.low, or5_bar.close))
+        or or5_bar.open <= 0
+    ):
+        raise ValueError("OR5 bar contains non-finite or non-positive OHLC prices")
     feat_today = _build_features(prepared.trade_date, or5_bar, list(prepared.day_hist))
+    if not all(math.isfinite(v) for v in feat_today):
+        raise ValueError("Computed non-finite live move-gate feature vector")
     x_te = _transform([feat_today], prepared.means, prepared.stds)[0]
     p_move = _sigmoid(
         prepared.bias_c + sum(prepared.weights_c[j] * x_te[j] for j in range(len(x_te)))
     )
-    exp_bps = _clamped_exp(
+    exp_bps = prepared.smear_factor * _clamped_exp(
         prepared.bias_r + sum(prepared.weights_r[j] * x_te[j] for j in range(len(x_te)))
     )
+    if not math.isfinite(p_move) or not math.isfinite(exp_bps):
+        raise ValueError("Non-finite move-gate prediction")
     allow = p_move >= prepared.cutoff
     return LiveGateDecision(
         trade_date=prepared.trade_date,

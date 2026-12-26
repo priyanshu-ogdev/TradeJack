@@ -16,6 +16,8 @@ from algotrader.models import (
     StrangleState,
     Tick,
 )
+from algotrader.move_gate import is_sensex_weekly_expiry_day
+from algotrader.paper_sim import PaperSimConfig
 from algotrader.scrip_master import SensexScripMaster
 from algotrader.strategy import StrangleEngine
 
@@ -57,23 +59,39 @@ class BacktestReport:
     max_drawdown_paise: int
     max_losing_streak: int
     trades: tuple[DailyTradeResult, ...]
+    breakeven_trades: int = 0
+
+
+def _validate_tick_row(row: HistoricalTickRow, row_idx: int) -> HistoricalTickRow:
+    if row.spot_paise <= 0 or row.ce_ltp_paise <= 0 or row.pe_ltp_paise <= 0:
+        raise ValueError(f"Row {row_idx} ({row.trade_date} {row.ist_time}) has non-positive price")
+    if row.ce_bid_paise < 0 or row.ce_ask_paise < 0 or row.pe_bid_paise < 0 or row.pe_ask_paise < 0:
+        raise ValueError(f"Row {row_idx} ({row.trade_date} {row.ist_time}) has negative bid/ask")
+    if row.ce_bid_paise > 0 and row.ce_ask_paise > 0 and row.ce_ask_paise < row.ce_bid_paise:
+        raise ValueError(f"Row {row_idx} ({row.trade_date} {row.ist_time}) has crossed CE quote")
+    if row.pe_bid_paise > 0 and row.pe_ask_paise > 0 and row.pe_ask_paise < row.pe_bid_paise:
+        raise ValueError(f"Row {row_idx} ({row.trade_date} {row.ist_time}) has crossed PE quote")
+    return row
 
 
 def load_historical_csv(path: str | Path) -> list[HistoricalTickRow]:
-    with Path(path).open("r", encoding="utf-8", newline="") as handle:
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as handle:
         return [
-            HistoricalTickRow(
-                trade_date=rec["trade_date"].strip(),
-                ist_time=rec["ist_time"].strip(),
-                spot_paise=int(rec["spot_paise"]),
-                ce_ltp_paise=int(rec["ce_ltp_paise"]),
-                pe_ltp_paise=int(rec["pe_ltp_paise"]),
-                ce_bid_paise=int(rec.get("ce_bid_paise") or 0),
-                ce_ask_paise=int(rec.get("ce_ask_paise") or 0),
-                pe_bid_paise=int(rec.get("pe_bid_paise") or 0),
-                pe_ask_paise=int(rec.get("pe_ask_paise") or 0),
+            _validate_tick_row(
+                HistoricalTickRow(
+                    trade_date=rec["trade_date"].strip(),
+                    ist_time=rec["ist_time"].strip(),
+                    spot_paise=int(rec["spot_paise"]),
+                    ce_ltp_paise=int(rec["ce_ltp_paise"]),
+                    pe_ltp_paise=int(rec["pe_ltp_paise"]),
+                    ce_bid_paise=int(rec.get("ce_bid_paise") or 0),
+                    ce_ask_paise=int(rec.get("ce_ask_paise") or 0),
+                    pe_bid_paise=int(rec.get("pe_bid_paise") or 0),
+                    pe_ask_paise=int(rec.get("pe_ask_paise") or 0),
+                ),
+                idx,
             )
-            for rec in csv.DictReader(handle)
+            for idx, rec in enumerate(csv.DictReader(handle), start=2)
         ]
 
 
@@ -88,16 +106,16 @@ def _row_to_ticks(
         Tick(
             ce_token,
             row.ce_ltp_paise,
-            row.ce_bid_paise if row.ce_bid_paise > 0 else row.ce_ltp_paise,
-            row.ce_ask_paise if row.ce_ask_paise > 0 else row.ce_ltp_paise,
+            row.ce_bid_paise,
+            row.ce_ask_paise,
             ts_ns,
             ist_sec,
         ),
         Tick(
             pe_token,
             row.pe_ltp_paise,
-            row.pe_bid_paise if row.pe_bid_paise > 0 else row.pe_ltp_paise,
-            row.pe_ask_paise if row.pe_ask_paise > 0 else row.pe_ltp_paise,
+            row.pe_bid_paise,
+            row.pe_ask_paise,
             ts_ns,
             ist_sec,
         ),
@@ -112,10 +130,12 @@ class Backtester:
         strategy_config: StrategyConfig,
         cost_config: CostConfig,
         scrip_master: SensexScripMaster,
+        sim_config: PaperSimConfig | None = None,
     ) -> None:
         self._cfg = strategy_config
         self._costs = cost_config
         self._master = scrip_master
+        self._sim_cfg = sim_config
 
     def run(self, rows: Iterable[HistoricalTickRow]) -> BacktestReport:
         by_day: dict[date, list[HistoricalTickRow]] = {}
@@ -126,25 +146,72 @@ class Backtester:
         results: list[DailyTradeResult] = []
         for trade_d in sorted(by_day.keys()):
             ordered = sorted(by_day[trade_d], key=lambda r: parse_ist_time_sec(r.ist_time))
-            day_result = self._run_day(trade_d, ordered)
-            if day_result is not None:
-                results.append(day_result)
+            results.extend(self._run_day(trade_d, ordered))
         return self._summarize(results)
 
-    def _run_day(self, trade_d: date, day_rows: list[HistoricalTickRow]) -> DailyTradeResult | None:
+    @staticmethod
+    def _record_closed_trade(
+        results: list[DailyTradeResult],
+        day_str: str,
+        state: StrangleState,
+        prev_realized: int,
+        prev_charges: int,
+    ) -> tuple[int, int]:
+        gross = state.realized_pnl_paise - prev_realized
+        chg = state.charges_paise - prev_charges
+        results.append(
+            DailyTradeResult(
+                trade_date=day_str,
+                gross_pnl_paise=gross,
+                charges_paise=chg,
+                net_pnl_paise=gross - chg,
+                ce_exit_reason=state.ce_leg.exit_reason if state.ce_leg else None,
+                pe_exit_reason=state.pe_leg.exit_reason if state.pe_leg else None,
+            )
+        )
+        return state.realized_pnl_paise, state.charges_paise
+
+    def _is_expiry_day(self, trade_d: date) -> bool:
+        try:
+            exp = self._master.select_expiry(trade_d, self._cfg.min_dte, self._cfg.max_dte)
+            return exp == trade_d
+        except LookupError:
+            return is_sensex_weekly_expiry_day(trade_d)
+
+    def _finalize_day(
+        self,
+        engine: StrangleEngine,
+        broker: PaperBroker,
+        state: StrangleState,
+        day_results: list[DailyTradeResult],
+        day_str: str,
+        last_ts_ns: int,
+        base_realized: int,
+        base_charges: int,
+    ) -> list[DailyTradeResult]:
+        if state.trades_today == 0:
+            return day_results
+        if state.phase not in (StranglePhase.CLOSED, StranglePhase.HALTED):
+            state, sq_intents = engine.force_squareoff(state, ExitReason.TIME_SQUAREOFF)
+            if sq_intents:
+                state = dispatch_intents(engine, broker, state, sq_intents, last_ts_ns)
+            self._record_closed_trade(day_results, day_str, state, base_realized, base_charges)
+        elif state.trades_today > len(day_results):
+            self._record_closed_trade(day_results, day_str, state, base_realized, base_charges)
+        return day_results
+
+    def _run_day(self, trade_d: date, day_rows: list[HistoricalTickRow]) -> list[DailyTradeResult]:
         day_str = trade_d.isoformat()
         day_costs = self._costs.for_date(trade_d)
         engine = StrangleEngine(self._cfg, day_costs)
-        broker = PaperBroker(day_costs)
-        try:
-            exp = self._master.select_expiry(trade_d, self._cfg.min_dte, self._cfg.max_dte)
-            is_expiry_day = exp == trade_d
-        except LookupError:
-            is_expiry_day = trade_d.weekday() == 3
-        state = engine.initial_state(day_str, is_expiry_day=is_expiry_day)
+        broker = PaperBroker(day_costs, sim_config=self._sim_cfg)
+        state = engine.initial_state(day_str, is_expiry_day=self._is_expiry_day(trade_d))
         ce_contract: OptionContract | None = None
         pe_contract: OptionContract | None = None
         last_ts_ns = 0
+        day_results: list[DailyTradeResult] = []
+        base_realized = 0
+        base_charges = 0
 
         for row in day_rows:
             ist_sec = parse_ist_time_sec(row.ist_time)
@@ -154,9 +221,15 @@ class Backtester:
             if state.phase is StranglePhase.IDLE or (
                 state.phase is StranglePhase.CLOSED and self._cfg.allow_reentry
             ):
+                prev_trades = state.trades_today
                 state, ce_contract, pe_contract = self._try_day_entry(
                     engine, broker, state, trade_d, row, ist_sec, ts_ns
                 )
+                if state.trades_today > prev_trades and state.phase is StranglePhase.CLOSED:
+                    state = replace(state, last_closed_ist_sec=ist_sec)
+                    base_realized, base_charges = self._record_closed_trade(
+                        day_results, day_str, state, base_realized, base_charges
+                    )
                 continue
 
             if state.phase in (StranglePhase.CLOSED, StranglePhase.HALTED):
@@ -170,22 +243,12 @@ class Backtester:
             )
             if state.phase is StranglePhase.CLOSED and prev_phase is not StranglePhase.CLOSED:
                 state = replace(state, last_closed_ist_sec=ist_sec)
+                base_realized, base_charges = self._record_closed_trade(
+                    day_results, day_str, state, base_realized, base_charges
+                )
 
-        if state.trades_today == 0:
-            return None
-
-        if state.phase not in (StranglePhase.CLOSED, StranglePhase.HALTED):
-            state, sq_intents = engine.force_squareoff(state, ExitReason.TIME_SQUAREOFF)
-            if sq_intents:
-                state = dispatch_intents(engine, broker, state, sq_intents, last_ts_ns)
-
-        return DailyTradeResult(
-            trade_date=day_str,
-            gross_pnl_paise=state.realized_pnl_paise,
-            charges_paise=state.charges_paise,
-            net_pnl_paise=state.realized_pnl_paise - state.charges_paise,
-            ce_exit_reason=state.ce_leg.exit_reason if state.ce_leg else None,
-            pe_exit_reason=state.pe_leg.exit_reason if state.pe_leg else None,
+        return self._finalize_day(
+            engine, broker, state, day_results, day_str, last_ts_ns, base_realized, base_charges
         )
 
     def _try_day_entry(
@@ -227,7 +290,9 @@ class Backtester:
         ts_ns: int,
     ) -> StrangleState:
         ce_tick, pe_tick = _row_to_ticks(row, ce_token, pe_token, ist_sec, ts_ns)
-        # Refresh both leg quotes in broker before evaluating ticks (prevents stale EOD fill).
+        # Refresh both leg LTPs and broker quotes before order updates (prevents stale t-1 SL).
+        engine.record_tick_ltp(ce_tick.token, ce_tick.ltp_paise)
+        engine.record_tick_ltp(pe_tick.token, pe_tick.ltp_paise)
         broker_updates = broker.on_tick(ce_tick) + broker.on_tick(pe_tick)
         for upd in broker_updates:
             state, followups = engine.on_order_update(state, upd)
@@ -257,7 +322,7 @@ class Backtester:
         if total == 0:
             return BacktestReport(0, 0, 0, 0.0, 0, 0, 0, 0, 0.0, 0, 0, ())
 
-        wins = losses = gross_wins = gross_losses = 0
+        wins = losses = breakevens = gross_wins = gross_losses = 0
         gross_pnl = charges = net_pnl = equity = peak = max_dd = cur_streak = max_streak = 0
 
         for r in results:
@@ -278,6 +343,7 @@ class Backtester:
                 cur_streak += 1
                 max_streak = max(max_streak, cur_streak)
             else:
+                breakevens += 1
                 cur_streak = 0
 
         pf = (
@@ -298,4 +364,5 @@ class Backtester:
             max_drawdown_paise=max_dd,
             max_losing_streak=max_streak,
             trades=tuple(results),
+            breakeven_trades=breakevens,
         )

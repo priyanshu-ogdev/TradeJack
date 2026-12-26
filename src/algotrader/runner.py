@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import queue
 import time
 from dataclasses import dataclass, replace
@@ -41,6 +42,7 @@ from algotrader.move_gate import (
     Bar5m,
     LiveGateDecision,
     PreparedMoveGate,
+    is_sensex_weekly_expiry_day,
     load_5m_bars_csv,
     prepare_live_move_gate,
     score_prepared_gate,
@@ -87,6 +89,12 @@ class MoveGateConfig:
     skip_weekdays: tuple[int, ...] = ()
     fail_open: bool = False
 
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.cutoff) or not (0.0 < self.cutoff < 1.0):
+            raise ValueError(f"MoveGateConfig cutoff must be in (0, 1), got {self.cutoff}")
+        if self.threshold_bps <= 0:
+            raise ValueError(f"MoveGateConfig threshold_bps must be > 0, got {self.threshold_bps}")
+
 
 @dataclass(frozen=True, slots=True)
 class SessionConfig:
@@ -94,7 +102,7 @@ class SessionConfig:
     strategy: StrategyConfig
     costs: CostConfig
     risk: RiskConfig
-    spot_token: str = "SENSEX_SPOT"  # noqa: S105
+    spot_token: str = "99919000"  # noqa: S105
     order_poll_interval_sec: float = 1.5
     reconcile_interval_sec: float = 60.0
     rest_fallback_interval_sec: float = 2.0
@@ -120,7 +128,8 @@ class TradingSessionRunner:
     ) -> None:
         self._trade_date = session_config.trade_date
         self._cfg = session_config.strategy
-        self._costs = session_config.costs
+        effective_costs = session_config.costs.for_date(session_config.trade_date)
+        self._costs = effective_costs
         self._risk_cfg = session_config.risk
         self._spot_token = session_config.spot_token
         self._product_type = session_config.product_type
@@ -146,7 +155,7 @@ class TradingSessionRunner:
         self._store = state_store
         self._ledger = ledger
         self._risk = DailyRiskGuard(session_config.risk)
-        self._engine = StrangleEngine(session_config.strategy, session_config.costs)
+        self._engine = StrangleEngine(session_config.strategy, effective_costs)
         self._queue: queue.SimpleQueue[Tick] = queue.SimpleQueue()
         self._quotes: dict[str, Tick] = {}
         self._pending = PendingIntentQueue()
@@ -181,6 +190,7 @@ class TradingSessionRunner:
                 threshold_bps=self._move_gate_cfg.threshold_bps,
                 cutoff=self._move_gate_cfg.cutoff,
                 skip_weekdays=self._move_gate_cfg.skip_weekdays,
+                max_history_age_days=4,
             )
         except (OSError, ValueError) as exc:
             self._health.record_alert(f"MOVE_GATE_LOAD_FAILED: {exc}")
@@ -398,7 +408,7 @@ class TradingSessionRunner:
             )
             return expiry == self._trade_date
         except LookupError:
-            return self._trade_date.weekday() == 3
+            return is_sensex_weekly_expiry_day(self._trade_date)
 
     def _save_state(self, state: StrangleState) -> bool:
         if self._store is None:
@@ -1054,12 +1064,6 @@ class TradingSessionRunner:
 
     def _evaluate_or5_decision(self) -> None:
         assert self._move_gate_cfg is not None  # noqa: S101 — guarded by caller
-        if self._gate_history is None:
-            self._gate_decision = self._missing_gate_decision("NO_HISTORY_DATA")
-            return
-        if not self._or5_prices:
-            self._gate_decision = self._missing_gate_decision("NO_OR5_DATA")
-            return
         if self._trade_date.weekday() in self._move_gate_cfg.skip_weekdays:
             self._gate_decision = LiveGateDecision(
                 trade_date=self._trade_date,
@@ -1071,6 +1075,12 @@ class TradingSessionRunner:
                 train_days=0,
                 reason="SKIPPED_WEEKDAY",
             )
+            return
+        if self._gate_history is None:
+            self._gate_decision = self._missing_gate_decision("NO_HISTORY_DATA")
+            return
+        if not self._or5_prices:
+            self._gate_decision = self._missing_gate_decision("NO_OR5_DATA")
             return
         if self._prepared_gate is None:
             self._gate_decision = self._missing_gate_decision("INSUFFICIENT_HISTORY")

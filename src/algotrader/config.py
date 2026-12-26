@@ -200,14 +200,19 @@ class CostConfig:
 
     @classmethod
     def for_trade_date(cls, trade_date: date) -> CostConfig:
-        """Return CostConfig with date-effective BSE transaction fee schedule."""
+        """Return CostConfig with date-effective BSE txn & Budget 2026 STT schedule."""
         txn_ppm = 355 if trade_date >= date(2027, 1, 1) else 325
-        return cls(exchange_txn_ppm=txn_ppm)
+        stt_ppm = 1500 if trade_date >= date(2026, 4, 1) else 1000
+        return cls(exchange_txn_ppm=txn_ppm, stt_sell_ppm=stt_ppm)
 
     def for_date(self, trade_date: date) -> CostConfig:
-        """Return copy with date-effective BSE txn fee, preserving custom overrides."""
-        txn_ppm = 355 if trade_date >= date(2027, 1, 1) else 325
-        return replace(self, exchange_txn_ppm=txn_ppm)
+        """Apply date-effective statutory rates only to fields still at class defaults."""
+        updates: dict[str, int] = {}
+        if self.exchange_txn_ppm in (325, 355):
+            updates["exchange_txn_ppm"] = 355 if trade_date >= date(2027, 1, 1) else 325
+        if self.stt_sell_ppm in (1000, 1500):
+            updates["stt_sell_ppm"] = 1500 if trade_date >= date(2026, 4, 1) else 1000
+        return replace(self, **updates) if updates else self
 
 
 @dataclass(frozen=True, slots=True)

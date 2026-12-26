@@ -417,6 +417,11 @@ class StrangleEngine:
             emergency=reason is ExitReason.KILL_SWITCH,
         )
 
+    def record_tick_ltp(self, token: str, ltp_paise: int) -> None:
+        """Cache latest valid option LTP so order-update callbacks avoid stale sibling prices."""
+        if ltp_paise > 0:
+            self._last_ltp_by_token[token] = ltp_paise
+
     def on_option_tick(
         self,
         state: StrangleState,
