@@ -52,13 +52,13 @@ def build_order_tag(
     attempt: int = 1,
     boot_nonce: str = "",
 ) -> str:
-    """Build deterministic <= 20-char Angel One ordertag for timeout correlation."""
+    """Build deterministic <= 15-char Angel One ordertag (leaves slice suffix room <= 19)."""
     day_part = trade_date_iso.replace("-", "")[-2:] if len(trade_date_iso) >= 2 else "00"
     leg_part = "C" if leg_side is OptionType.CE else "P"
     slot_part = "E" if slot is OrderSlot.ENTRY else ("S" if slot is OrderSlot.SL else "X")
     seq = max(1, attempt)
     nonce = "".join(ch for ch in boot_nonce if ch.isalnum())[:4]
-    return f"TJ{day_part}{nonce}{leg_part}{slot_part}{seq}"[:20]
+    return f"TJ{day_part}{nonce}{leg_part}{slot_part}{seq}"[:15]
 
 
 @contextlib.contextmanager
@@ -148,7 +148,15 @@ class PendingIntentQueue:
 
     def __init__(self, *, max_attempts: int = 20) -> None:
         self._max_attempts = max(1, max_attempts)
-        self._items: dict[tuple[OptionType, IntentType], PendingIntent] = {}
+        self._items: dict[tuple[object, ...], PendingIntent] = {}
+
+    @staticmethod
+    def _intent_key(intent: OrderIntent) -> tuple[object, ...]:
+        if intent.intent_type is IntentType.CANCEL_ORDER:
+            return (intent.leg_side, IntentType.CANCEL_ORDER, intent.order_id or "")
+        if intent.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND):
+            return (intent.leg_side, "EXIT")
+        return (intent.leg_side, intent.intent_type)
 
     def __len__(self) -> int:
         return len(self._items)
@@ -168,13 +176,23 @@ class PendingIntentQueue:
                 attempt - 1,
             )
             return False
+        key = self._intent_key(intent)
+        existing = self._items.get(key)
+        effective_attempt = max(attempt, existing.attempt) if existing is not None else attempt
+        # Preserve the more urgent intent when coalescing EXIT_MARKET and EMERGENCY_UNWIND.
+        stored_intent = intent
+        if (
+            existing is not None
+            and existing.intent.intent_type is IntentType.EMERGENCY_UNWIND
+            and intent.intent_type is IntentType.EXIT_MARKET
+        ):
+            stored_intent = existing.intent
         cap_sec = 2.0 if is_emergency else 15.0
-        delay_sec = min(cap_sec, 0.5 * (2 ** min(attempt - 1, 6)))
-        key = (intent.leg_side, intent.intent_type)
+        delay_sec = min(cap_sec, 0.5 * (2 ** min(effective_attempt - 1, 6)))
         self._items[key] = PendingIntent(
-            intent=intent,
+            intent=stored_intent,
             next_retry_ns=now_ns + round(delay_sec * _ONE_SEC_NS),
-            attempt=attempt,
+            attempt=effective_attempt,
             is_emergency=is_emergency,
         )
         return True
@@ -187,7 +205,18 @@ class PendingIntentQueue:
         for key in [k for k in self._items if k[0] is leg_side]:
             self._items.pop(key, None)
 
-    def has_key(self, leg_side: OptionType, intent_type: IntentType) -> bool:
+    def has_key(
+        self,
+        leg_side: OptionType,
+        intent_type: IntentType,
+        order_id: str | None = None,
+    ) -> bool:
+        if intent_type is IntentType.CANCEL_ORDER:
+            if order_id is not None:
+                return (leg_side, IntentType.CANCEL_ORDER, order_id) in self._items
+            return any(k[0] is leg_side and k[1] is IntentType.CANCEL_ORDER for k in self._items)
+        if intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND):
+            return (leg_side, "EXIT") in self._items
         return (leg_side, intent_type) in self._items
 
     def clear(self) -> None:

@@ -275,7 +275,11 @@ def slice_intent(intent: OrderIntent) -> tuple[OrderIntent, ...]:
             trigger_paise=intent.trigger_paise,
             order_id=intent.order_id,
             reason=intent.reason,
-            order_tag=f"{intent.order_tag[:17]}S{idx}" if intent.order_tag else "",
+            order_tag=(
+                f"{intent.order_tag[: max(0, 19 - len(f'S{idx}'))]}S{idx}"
+                if intent.order_tag
+                else ""
+            ),
         )
         for idx, sq in enumerate(slices, start=1)
     )

@@ -311,7 +311,7 @@ def reconcile_full_broker_snapshot(
         correlated, enriched_orders, cfg, costs
     )
     if reconciled.phase is StranglePhase.HALTED:
-        return reconciled, repair_intents
+        return reconciled, ()
 
     ce_leg, ce_pos_int, ce_pnl, ce_chg, ce_halt = _apply_position_crosscheck_for_leg(
         reconciled.ce_leg,

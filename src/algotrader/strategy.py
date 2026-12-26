@@ -1023,13 +1023,27 @@ class StrangleEngine:
         leg: LegPosition,
         update: OrderUpdate,
     ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
+        is_sl = update.order_id == leg.sl_order_id
+        already = leg.sl_filled_qty if is_sl else leg.exit_filled_qty
+        # Never clear order ID or re-sell full qty when broker omits fill price on partial fills.
+        if update.filled_qty > already and update.avg_price_paise <= 0:
+            return state, ()
         if update.filled_qty > 0:
             state, leg = self._apply_partial_exit_fill(state, leg_side, leg, update)
             if leg.status is LegStatus.CLOSED:
                 return state, ()
 
-        if update.order_id == leg.sl_order_id:
-            cleared = replace(leg, sl_order_id=None, pending_cancel_order_id=None)
+        pending_clr = (
+            None if leg.pending_cancel_order_id == update.order_id else leg.pending_cancel_order_id
+        )
+        if is_sl:
+            cleared = replace(
+                leg,
+                sl_order_id=None,
+                sl_filled_qty=0,
+                sl_filled_value_paise=0,
+                pending_cancel_order_id=pending_clr,
+            )
             need_exit = leg.status is LegStatus.OPEN or (
                 leg.status is LegStatus.EXIT_PENDING and leg.exit_order_id is None
             )
@@ -1039,7 +1053,12 @@ class StrangleEngine:
                     if leg.status is LegStatus.EXIT_PENDING and leg.exit_reason is not None
                     else ExitReason.SL_REJECTED_EXIT
                 )
-                unwound, intents = self._close_leg_market(cleared, exit_reason, force_market=True)
+                unwound, intents = self._close_leg_market(
+                    cleared,
+                    exit_reason,
+                    force_market=True,
+                    emergency=(exit_reason is ExitReason.KILL_SWITCH),
+                )
                 next_state = self._with_leg(state, leg_side, unwound)
                 return replace(
                     next_state,
@@ -1048,21 +1067,39 @@ class StrangleEngine:
             return self._with_leg(state, leg_side, cleared), ()
 
         if update.order_id == leg.exit_order_id and leg.status is LegStatus.EXIT_PENDING:
-            if leg.exit_retries < self._cfg.max_exit_retries:
+            urgent_escalation = leg.pending_cancel_order_id == update.order_id and (
+                leg.pending_cancel_reason in (ExitReason.KILL_SWITCH, ExitReason.TIME_SQUAREOFF)
+                or leg.exit_reason in (ExitReason.KILL_SWITCH, ExitReason.TIME_SQUAREOFF)
+            )
+            if urgent_escalation or leg.exit_retries < self._cfg.max_exit_retries:
                 reason = leg.exit_reason or ExitReason.MANUAL
+                next_retries = leg.exit_retries if urgent_escalation else leg.exit_retries + 1
                 retried = replace(
                     leg,
                     exit_order_id=None,
-                    pending_cancel_order_id=None,
-                    exit_retries=leg.exit_retries + 1,
+                    exit_filled_qty=0,
+                    exit_filled_value_paise=0,
+                    pending_cancel_order_id=pending_clr,
+                    exit_retries=next_retries,
                 )
-                retried, intents = self._close_leg_market(retried, reason, force_market=True)
+                retried, intents = self._close_leg_market(
+                    retried,
+                    reason,
+                    force_market=True,
+                    emergency=(reason is ExitReason.KILL_SWITCH),
+                )
                 next_state = self._with_leg(state, leg_side, retried)
                 return replace(
                     next_state,
                     phase=_compute_phase(state.phase, next_state.ce_leg, next_state.pe_leg),
                 ), intents
-            halted = replace(leg, exit_order_id=None, pending_cancel_order_id=None)
+            halted = replace(
+                leg,
+                exit_order_id=None,
+                exit_filled_qty=0,
+                exit_filled_value_paise=0,
+                pending_cancel_order_id=pending_clr,
+            )
             next_state = self._with_leg(state, leg_side, halted)
             return replace(
                 next_state,
@@ -1124,11 +1161,16 @@ class StrangleEngine:
                 closed_exit_value_paise=cum_val,
                 sl_order_id=None if is_sl else leg.sl_order_id,
                 exit_order_id=None if not is_sl else leg.exit_order_id,
-                sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
-                sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
-                exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
-                exit_filled_value_paise=new_ord_val if not is_sl else leg.exit_filled_value_paise,
-                pending_cancel_order_id=None,
+                # Reset per-order cumulative trackers when retiring a finished partial order ID.
+                sl_filled_qty=0 if is_sl else leg.sl_filled_qty,
+                sl_filled_value_paise=0 if is_sl else leg.sl_filled_value_paise,
+                exit_filled_qty=0 if not is_sl else leg.exit_filled_qty,
+                exit_filled_value_paise=0 if not is_sl else leg.exit_filled_value_paise,
+                pending_cancel_order_id=(
+                    None
+                    if leg.pending_cancel_order_id == update.order_id
+                    else leg.pending_cancel_order_id
+                ),
                 sell_order_count=new_sell_cnt,
             )
             return self._with_leg(

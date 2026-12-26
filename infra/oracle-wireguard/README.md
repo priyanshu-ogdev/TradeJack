@@ -58,7 +58,7 @@ ssh -i "$HOME\.ssh\tradejack-oci.key" ubuntu@<ORACLE_RESERVED_IP> "sudo rm -f /r
    ```
 
 > **Important Note on `preflight.ps1` / `ANGEL_STATIC_IPV4`:**
-> Because split-tunneling routes **only** Angel One SmartAPI IPs through the tunnel, `https://api.ipify.org` still shows your home ISP IP unless you either add `api.ipify.org` to `AllowedIPs` or run an IP-check endpoint on the tunnel. Once active, confirm `Find-NetRoute -RemoteIPAddress 103.82.178.77` shows the `tradejack-mumbai` tunnel interface before placing live orders!
+> WireGuard `AllowedIPs` accepts **CIDR IP blocks only** (never hostnames like `api.ipify.org`). Because split-tunneling routes only the listed Angel One SmartAPI CIDRs through the tunnel, `https://api.ipify.org` still exits over your home ISP IP — causing `SmartAPIBroker._ensure_static_ip()` to fail closed in live mode. To pass live static-IP verification reliably, either host a lightweight IP-echo endpoint inside `10.88.0.1` (already routed through WireGuard) or switch `AllowedIPs` to full-tunnel (`0.0.0.0/0, ::/0`) with `ip6tables` rules so IPv6 cannot leak outside the tunnel. Do **not** rely on adding CDN IP-echo IPs alone, because if Angel One rotates IPs, orders could leak while the echo check still passes.
 
 ---
 

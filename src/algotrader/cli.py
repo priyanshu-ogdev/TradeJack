@@ -18,6 +18,7 @@ from algotrader.broker import (
     SmartAPIBroker,
     _attach_redactor,
     _harden_logzero,
+    _redact_text,
     download_scrip_master,
 )
 from algotrader.config import (
@@ -524,6 +525,29 @@ def _drain_exit_pending_grace(runner: TradingSessionRunner, stop_event: threadin
         stop_event.wait(0.2)
 
 
+def _handle_startup_kill_switch(
+    runner: TradingSessionRunner,
+    stop_event: threading.Event,
+) -> bool:
+    if not runner._risk.is_kill_switch_active(force=True):
+        return False
+    logger.warning("KILL_SWITCH active at startup; unwinding and aborting session start")
+    sq_state, sq_int = runner._engine.force_squareoff(runner.state, ExitReason.KILL_SWITCH)
+    if sq_int:
+        runner._dispatch_resilient(sq_state, sq_int, time.monotonic_ns())
+    _drain_exit_pending_grace(runner, stop_event)
+    return True
+
+
+def _drain_safe(runner: TradingSessionRunner, now_s: int) -> None:
+    try:
+        runner.drain_queue(now_ist_sec=now_s)
+    except Exception as exc:
+        runner.health.broker_errors += 1
+        runner.health.record_alert(f"DRAIN_ERROR: {exc}")
+        logger.exception("Unhandled error in drain_queue; continuing loop")
+
+
 def _run_session_loop(
     args: argparse.Namespace,
     live_feed: SmartAPIBroker,
@@ -538,6 +562,8 @@ def _run_session_loop(
     _connect_with_retry(live_feed, stop_event)
     if is_live:
         runner.run_reconcile()
+        if _handle_startup_kill_switch(runner, stop_event):
+            return
     if args.duration_sec <= 0 and _now_ist_sec() < _MARKET_PREOPEN_CONNECT_SEC:
         logger.info("Waiting until 09:14:30 IST pre-open connect...")
         _wait_pre_open(stop_event, runner)
@@ -550,7 +576,7 @@ def _run_session_loop(
     deadline = time.monotonic() + args.duration_sec if args.duration_sec > 0 else None
     while not stop_event.is_set() and (deadline is None or time.monotonic() < deadline):
         now_s = _now_ist_sec()
-        runner.drain_queue(now_ist_sec=now_s)
+        _drain_safe(runner, now_s)
         if args.duration_sec <= 0 and now_s >= auto_exit_sec:
             logger.info("Reached auto-exit %s IST; running EOD finalize", args.auto_exit_ist)
             break
@@ -952,7 +978,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if fn is not None:
             return fn(args)
     except (OSError, ValueError, KeyError, LookupError, RuntimeError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {_redact_text(str(exc))}", file=sys.stderr)
         return 1
     return 1
 

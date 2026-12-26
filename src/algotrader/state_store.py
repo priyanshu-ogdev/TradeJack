@@ -445,10 +445,11 @@ def _reconcile_complete_exit_row(
             closed_exit_value_paise=cum_val,
             sl_order_id=None if is_sl else leg.sl_order_id,
             exit_order_id=None if not is_sl else leg.exit_order_id,
-            sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
-            sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
-            exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
-            exit_filled_value_paise=new_ord_val if not is_sl else leg.exit_filled_value_paise,
+            # Reset per-order cumulative trackers when retiring a finished partial order ID.
+            sl_filled_qty=0 if is_sl else leg.sl_filled_qty,
+            sl_filled_value_paise=0 if is_sl else leg.sl_filled_value_paise,
+            exit_filled_qty=0 if not is_sl else leg.exit_filled_qty,
+            exit_filled_value_paise=0 if not is_sl else leg.exit_filled_value_paise,
             sell_order_count=new_sell_cnt,
         )
         return updated, False, pnl_delta, charges
@@ -487,9 +488,25 @@ def _reconcile_cancelled_exit_row(
     delta_fill = max(0, fill_qty - already)
     if delta_fill <= 0:
         cleared = (
-            replace(leg, sl_order_id=None, pending_cancel_order_id=None)
+            replace(
+                leg,
+                sl_order_id=None,
+                sl_filled_qty=0,
+                sl_filled_value_paise=0,
+                pending_cancel_order_id=None
+                if leg.pending_cancel_order_id == oid
+                else leg.pending_cancel_order_id,
+            )
             if is_sl
-            else replace(leg, exit_order_id=None, pending_cancel_order_id=None)
+            else replace(
+                leg,
+                exit_order_id=None,
+                exit_filled_qty=0,
+                exit_filled_value_paise=0,
+                pending_cancel_order_id=None
+                if leg.pending_cancel_order_id == oid
+                else leg.pending_cancel_order_id,
+            )
         )
         return cleared, [], False, 0, 0
     avg_px = round(_safe_float(row.get("averageprice")) * 100)
@@ -535,11 +552,14 @@ def _reconcile_cancelled_exit_row(
         closed_exit_value_paise=cum_val,
         sl_order_id=None if is_sl else leg.sl_order_id,
         exit_order_id=None if not is_sl else leg.exit_order_id,
-        sl_filled_qty=new_ord_qty if is_sl else leg.sl_filled_qty,
-        sl_filled_value_paise=new_ord_val if is_sl else leg.sl_filled_value_paise,
-        exit_filled_qty=new_ord_qty if not is_sl else leg.exit_filled_qty,
-        exit_filled_value_paise=new_ord_val if not is_sl else leg.exit_filled_value_paise,
-        pending_cancel_order_id=None,
+        # Reset per-order cumulative trackers when retiring a cancelled partial order ID.
+        sl_filled_qty=0 if is_sl else leg.sl_filled_qty,
+        sl_filled_value_paise=0 if is_sl else leg.sl_filled_value_paise,
+        exit_filled_qty=0 if not is_sl else leg.exit_filled_qty,
+        exit_filled_value_paise=0 if not is_sl else leg.exit_filled_value_paise,
+        pending_cancel_order_id=(
+            None if leg.pending_cancel_order_id == oid else leg.pending_cancel_order_id
+        ),
         sell_order_count=new_sell_cnt,
     )
     cancel_intents = (

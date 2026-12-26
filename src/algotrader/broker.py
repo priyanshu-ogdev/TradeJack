@@ -158,6 +158,16 @@ _SECRET_LOG_PATTERN = re.compile(
 )
 _BEARER_LOG_PATTERN = re.compile(r"(?i)(Bearer\s+)([^'\",}\s]+)")
 _ORDER_TAG = "TRADEJACK"
+_VALID_ORDER_TAG_RE = re.compile(r"^[A-Za-z0-9_-]*$")
+_PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+_CUSTOM_CA_ENV_VARS = ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE")
 _CANCEL_VERIFY_ATTEMPTS = 3
 _CANCEL_VERIFY_SLEEP_SEC = 0.25
 _WS_STABLE_OPEN_NS = 15_000_000_000
@@ -199,6 +209,11 @@ class _SecretRedactingFilter(logging.Filter):
 def _attach_redactor(target_logger: logging.Logger) -> None:
     if not any(isinstance(f, _SecretRedactingFilter) for f in target_logger.filters):
         target_logger.addFilter(_SecretRedactingFilter())
+    # Python callHandlers() skips parent logger filters on propagated child logs;
+    # attach directly to every handler so child/third-party loggers are always scrubbed.
+    for handler in target_logger.handlers:
+        if not any(isinstance(f, _SecretRedactingFilter) for f in handler.filters):
+            handler.addFilter(_SecretRedactingFilter())
 
 
 def _harden_logzero() -> None:
@@ -412,9 +427,10 @@ def extract_ws_depth(
     token = message.get("token") or message.get("tk")
     if token is None:
         return None
+    has_keys = "best_5_buy_data" in message or "best_5_sell_data" in message
     bids = _extract_depth_levels(message.get("best_5_buy_data"))
     asks = _extract_depth_levels(message.get("best_5_sell_data"))
-    if not bids and not asks:
+    if not bids and not asks and not has_keys:
         return None
     return str(token), bids, asks
 
@@ -468,6 +484,10 @@ def validate_bfo_order_intent(intent: OrderIntent) -> None:
         raise ValueError(
             f"Order qty {intent.qty} exceeds BFO freeze_qty {c.freeze_qty}; "
             "slice order before submitting"
+        )
+    if len(intent.order_tag) > 19 or not _VALID_ORDER_TAG_RE.fullmatch(intent.order_tag):
+        raise ValueError(
+            f"Invalid BFO order_tag {intent.order_tag!r}; must be <= 19 chars [A-Za-z0-9_-]"
         )
     _validate_order_pricing(intent, c.tick_size_paise)
 
@@ -944,6 +964,17 @@ class PaperBroker:
     def on_tick(self, tick: Tick) -> list[OrderUpdate]:
         if tick.ltp_paise <= 0:
             return []
+        if tick.bids or tick.asks:
+            self.update_depth(tick.token, tick.bids, tick.asks)
+        elif tick.is_rest_fallback:
+            self.update_depth(tick.token, (), ())
+        else:
+            cached_bids = self._depth_bids.get(tick.token)
+            if cached_bids and tick.bid_paise > 0 and tick.bid_paise != cached_bids[0].price_paise:
+                self._depth_bids[tick.token] = ()
+            cached_asks = self._depth_asks.get(tick.token)
+            if cached_asks and tick.ask_paise > 0 and tick.ask_paise != cached_asks[0].price_paise:
+                self._depth_asks[tick.token] = ()
         self._last_ticks[tick.token] = tick
         if (
             not self._open_stops
@@ -1298,7 +1329,36 @@ class SmartAPIBroker:
         self._ensure_static_ip(force=True)
         self._login_session_locked()
 
+    def _reject_proxy_or_custom_ca_env(self) -> None:
+        if not self._risk.require_static_ip_for_live:
+            return
+        active_proxies = [k for k in _PROXY_ENV_VARS if os.environ.get(k)]
+        if active_proxies:
+            raise BrokerStaticIpError(
+                f"Refusing live SmartAPI session with proxy env vars set: "
+                f"{','.join(sorted(active_proxies))}"
+            )
+        active_ca = [k for k in _CUSTOM_CA_ENV_VARS if os.environ.get(k)]
+        if active_ca:
+            # Note: Conda sets SSL_CERT_FILE automatically; warn and force trust_env=False below.
+            logger.warning(
+                "Custom CA env vars detected (%s); forcing trust_env=False / default TLS verify",
+                ",".join(sorted(active_ca)),
+            )
+
+    @staticmethod
+    def _disable_client_env_proxies(client: object) -> None:
+        for attr in ("reqsession", "session"):
+            sess = getattr(client, attr, None)
+            if sess is not None and hasattr(sess, "trust_env"):
+                sess.trust_env = False
+            if sess is not None and hasattr(sess, "proxies"):
+                sess.proxies = {}
+            if sess is not None and hasattr(sess, "verify"):
+                sess.verify = True
+
     def _login_session_locked(self) -> None:
+        self._reject_proxy_or_custom_ca_env()
         with self._auth_lock:
             _harden_logzero()
             client = self._client
@@ -1310,6 +1370,7 @@ class SmartAPIBroker:
                     else "https://apiconnect.angelone.in"
                 )
                 client = smart_mod.SmartConnect(api_key=self._cfg.api_key, root=root_url)
+                self._disable_client_env_proxies(client)
                 _harden_logzero()
                 self._client = client
 
@@ -1704,7 +1765,7 @@ class SmartAPIBroker:
         if self._client is None:
             raise BrokerAuthError("SmartAPIBroker is not connected")
         self._validate_order_intent(intent)
-        order_tag = (intent.order_tag or _ORDER_TAG)[:20]
+        order_tag = (intent.order_tag or _ORDER_TAG)[:19]
         params = {
             "variety": intent.variety.value,
             "tradingsymbol": intent.contract.symbol,
@@ -1723,10 +1784,23 @@ class SmartAPIBroker:
             "stoploss": "0",
             "ordertag": order_tag,
         }
-        try:
-            raw_oid = self._client.placeOrder(params)
-        except Exception as exc:
-            raise classify_broker_exception(exc, "placeOrder", is_write=True) from exc
+        full_fn = getattr(self._client, "placeOrderFullResponse", None)
+        if callable(full_fn):
+            try:
+                resp = full_fn(params)
+            except Exception as exc:
+                raise classify_broker_exception(exc, "placeOrder", is_write=True) from exc
+            if not isinstance(resp, Mapping):
+                raise BrokerAmbiguousOrderError("SmartAPI placeOrder returned non-mapping payload")
+            if resp.get("status") is not True:
+                raise classify_smartapi_response(resp, "SmartAPI placeOrder")
+            data = resp.get("data")
+            raw_oid = data.get("orderid") if isinstance(data, Mapping) else None
+        else:
+            try:
+                raw_oid = self._client.placeOrder(params)
+            except Exception as exc:
+                raise classify_broker_exception(exc, "placeOrder", is_write=True) from exc
         if not isinstance(raw_oid, str) or not raw_oid.strip():
             raise BrokerAmbiguousOrderError(
                 f"SmartAPI placeOrder returned invalid order id: {type(raw_oid).__name__}"
@@ -1882,6 +1956,8 @@ class SmartAPIBroker:
             sslopt={"cert_reqs": ssl.CERT_REQUIRED, "context": ssl_ctx},
             ping_interval=hb_interval,
             ping_timeout=ping_timeout,
+            http_proxy_host=None,
+            proxy_type=None,
         )
 
     def _handle_ws_message(
@@ -2035,6 +2111,28 @@ def _is_leg_already_closed(state: StrangleState, leg_side: OptionType) -> bool:
     return leg is not None and leg.status is LegStatus.CLOSED
 
 
+def _prepare_followup_intents(
+    state: StrangleState,
+    followups: tuple[OrderIntent, ...],
+    outer_exit_legs: frozenset[OptionType],
+    tag_intent: Callable[[StrangleState, OrderIntent], tuple[StrangleState, OrderIntent]] | None,
+) -> tuple[StrangleState, list[OrderIntent]]:
+    kept: list[OrderIntent] = []
+    cur = state
+    for raw_followup in followups:
+        # Defer nested exit followups when the outer batch already carries an exit for this leg.
+        if (
+            raw_followup.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND)
+            and raw_followup.leg_side in outer_exit_legs
+        ):
+            continue
+        tagged = raw_followup
+        if tag_intent is not None:
+            cur, tagged = tag_intent(cur, raw_followup)
+        kept.append(tagged)
+    return cur, kept
+
+
 def _apply_immediate_update(
     engine: StrangleEngine,
     broker: BrokerAdapter,
@@ -2043,15 +2141,36 @@ def _apply_immediate_update(
     ts_ns: int,
     on_state_step: Callable[[StrangleState], None] | None,
     failures: list[tuple[OrderIntent, Exception]],
+    *,
+    tag_intent: Callable[[StrangleState, OrderIntent], tuple[StrangleState, OrderIntent]]
+    | None = None,
+    outer_exit_legs: frozenset[OptionType] = frozenset(),
+    blocked_exit_legs: set[OptionType] | None = None,
 ) -> StrangleState:
     state, followups = engine.on_order_update(state, upd)
     if on_state_step is not None:
         on_state_step(state)
-    if followups:
-        state, nested = dispatch_intents_safe(
-            engine, broker, state, followups, ts_ns, on_state_step
-        )
-        failures.extend(nested)
+    if not followups:
+        return state
+    state, kept_followups = _prepare_followup_intents(state, followups, outer_exit_legs, tag_intent)
+    if not kept_followups:
+        return state
+    if tag_intent is not None and on_state_step is not None:
+        on_state_step(state)
+    state, nested = dispatch_intents_safe(
+        engine,
+        broker,
+        state,
+        tuple(kept_followups),
+        ts_ns,
+        on_state_step,
+        tag_intent=tag_intent,
+    )
+    if blocked_exit_legs is not None:
+        for failed_int, _ in nested:
+            if failed_int.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND):
+                blocked_exit_legs.add(failed_int.leg_side)
+    failures.extend(nested)
     return state
 
 
@@ -2117,8 +2236,15 @@ def _handle_cancel_updates(
     on_state_step: Callable[[StrangleState], None] | None,
     unconfirmed_cancel_legs: set[OptionType],
     failures: list[tuple[OrderIntent, Exception]],
+    *,
+    tag_intent: Callable[[StrangleState, OrderIntent], tuple[StrangleState, OrderIntent]]
+    | None = None,
+    outer_exit_legs: frozenset[OptionType] = frozenset(),
 ) -> StrangleState:
-    terminal_seen = any(
+    # A terminal/partial fill lacking avg_price_paise cannot shrink leg.qty safely:
+    # treat as unconfirmed so outer EXIT_MARKET never sells already-filled shares.
+    zero_price_fill = any(u.filled_qty > 0 and u.avg_price_paise <= 0 for u in upds)
+    terminal_seen = (not zero_price_fill) and any(
         u.status in (OrderStatus.CANCELLED, OrderStatus.COMPLETE, OrderStatus.REJECTED)
         for u in upds
     )
@@ -2131,7 +2257,18 @@ def _handle_cancel_updates(
             on_state_step(state)
     for upd in upds:
         # Apply CANCELLED (even 0-filled) immediately before any EXIT_MARKET runs.
-        state = _apply_immediate_update(engine, broker, state, upd, ts_ns, on_state_step, failures)
+        state = _apply_immediate_update(
+            engine,
+            broker,
+            state,
+            upd,
+            ts_ns,
+            on_state_step,
+            failures,
+            tag_intent=tag_intent,
+            outer_exit_legs=outer_exit_legs,
+            blocked_exit_legs=unconfirmed_cancel_legs,
+        )
     return state
 
 
@@ -2154,11 +2291,19 @@ def dispatch_intents_safe(
     intents: tuple[OrderIntent, ...],
     ts_ns: int = 0,
     on_state_step: Callable[[StrangleState], None] | None = None,
+    *,
+    tag_intent: Callable[[StrangleState, OrderIntent], tuple[StrangleState, OrderIntent]]
+    | None = None,
 ) -> tuple[StrangleState, list[tuple[OrderIntent, Exception]]]:
     """Execute intents safely: isolate per-leg failures & never blind-exit unconfirmed cancels."""
     failures: list[tuple[OrderIntent, Exception]] = []
     unconfirmed_cancel_legs: set[OptionType] = set()
     deferred: list[OrderUpdate] = []
+    outer_exit_legs = frozenset(
+        i.leg_side
+        for i in intents
+        if i.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND)
+    )
 
     for raw_intent in intents:
         exec_intent = _prepare_dispatch_intent(state, raw_intent, unconfirmed_cancel_legs)
@@ -2174,6 +2319,8 @@ def dispatch_intents_safe(
                 )
                 if on_state_step is not None:
                     on_state_step(state)
+            elif exec_intent.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND):
+                unconfirmed_cancel_legs.add(exec_intent.leg_side)
             failures.append((exec_intent, exc))
             continue
 
@@ -2191,12 +2338,24 @@ def dispatch_intents_safe(
                 on_state_step,
                 unconfirmed_cancel_legs,
                 failures,
+                tag_intent=tag_intent,
+                outer_exit_legs=outer_exit_legs,
             )
             continue
         deferred.extend(upds)
 
     for upd in deferred:
-        state = _apply_immediate_update(engine, broker, state, upd, ts_ns, on_state_step, failures)
+        state = _apply_immediate_update(
+            engine,
+            broker,
+            state,
+            upd,
+            ts_ns,
+            on_state_step,
+            failures,
+            tag_intent=tag_intent,
+            blocked_exit_legs=unconfirmed_cancel_legs,
+        )
     return state, failures
 
 

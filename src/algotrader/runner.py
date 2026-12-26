@@ -64,6 +64,7 @@ _OR5_END_SEC = 9 * 3600 + 20 * 60
 _OR5_LATE_START_SEC = 9 * 3600 + 16 * 60
 _ONE_SEC_NS = 1_000_000_000
 _CANCEL_ALERT_NS = 5_000_000_000
+_FUNDS_CACHE_TTL_NS = 5_000_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +154,8 @@ class TradingSessionRunner:
         self._last_poll_ns = 0
         self._last_reconcile_ns = 0
         self._last_rest_poll_ns = 0
+        self._last_funds_ns = 0
+        self._cached_funds_cash_paise = 0
         self._last_ist_sec = -1
         self._reconcile_needed = False
         self._boot_nonce = f"{(time.time_ns() // 1_000_000) & 0xFFFF:04x}"
@@ -257,10 +260,14 @@ class TradingSessionRunner:
             return base_state
 
         self._seed_tag_seq_from_state(loaded)
+        if carry_open:
+            loaded = self._rollover_carryforward_state(loaded)
         if not connected:
             self._reconcile_needed = True
             return loaded
-        reconciled = self._reconcile_state_snapshot(loaded, allow_repairs=True)
+        reconciled = self._reconcile_state_snapshot(
+            loaded, allow_repairs=not self._risk.is_kill_switch_active(force=True)
+        )
         if self._risk.is_kill_switch_active(force=True):
             reconciled, sq_intents = self._engine.force_squareoff(
                 reconciled, ExitReason.KILL_SWITCH
@@ -322,12 +329,53 @@ class TradingSessionRunner:
             return self._state
         return reconciled
 
+    def _rollover_carryforward_state(self, loaded: StrangleState) -> StrangleState:
+        today_iso = self._trade_date.isoformat()
+        active_legs = [
+            leg
+            for leg in (loaded.ce_leg, loaded.pe_leg)
+            if leg is not None and leg.status is not LegStatus.CLOSED
+        ]
+        is_exp = any(leg.contract.expiry == today_iso for leg in active_legs)
+
+        def _clear_day_orders(leg: LegPosition | None) -> LegPosition | None:
+            if leg is None or leg.status is LegStatus.CLOSED:
+                return leg
+            # Angel One DAY SL/exit orders expire at EOD; clear so day-2 reconcile re-protects.
+            return replace(
+                leg,
+                sl_order_id=None,
+                exit_order_id=None,
+                pending_cancel_order_id=None,
+                pending_cancel_sent_ns=-1,
+                sl_filled_qty=0,
+                sl_filled_value_paise=0,
+                exit_filled_qty=0,
+                exit_filled_value_paise=0,
+            )
+
+        return replace(
+            loaded,
+            trade_date=today_iso,
+            is_expiry_day=is_exp,
+            trades_today=0,
+            ce_leg=_clear_day_orders(loaded.ce_leg),
+            pe_leg=_clear_day_orders(loaded.pe_leg),
+        )
+
     def run_reconcile(self, now_ns: int | None = None) -> StrangleState:
         """Public hook for periodic, post-reconnect, or EOD triple-source reconciliation."""
         ts = time.monotonic_ns() if now_ns is None else now_ns
         self._last_reconcile_ns = ts
         prev = self._state
-        self._state = self._reconcile_state_snapshot(self._state, allow_repairs=True)
+        kill_active = self._risk.is_kill_switch_active(force=True)
+        self._state = self._reconcile_state_snapshot(self._state, allow_repairs=not kill_active)
+        if kill_active and self._state.phase is not StranglePhase.HALTED:
+            self._state, sq_intents = self._engine.force_squareoff(
+                self._state, ExitReason.KILL_SWITCH
+            )
+            if sq_intents and not self._reconcile_needed:
+                self._dispatch_resilient(self._state, sq_intents, ts)
         self._persist_structural_change(prev)
         return self._state
 
@@ -430,6 +478,7 @@ class TradingSessionRunner:
             tuple(tagged),
             ts_ns=ts_ns,
             on_state_step=self._save_state,
+            tag_intent=self._tag_intent_and_state,
         )
         self._state = next_state
         for failed_intent, exc in failures:
@@ -525,30 +574,94 @@ class TradingSessionRunner:
         ):
             self._enqueue_if_retryable(intent, ts_ns)
 
-    def _should_skip_pending_intent(self, leg: LegPosition, intent: OrderIntent) -> bool:
+    def _should_skip_pending_intent(
+        self,
+        leg: LegPosition,
+        intent: OrderIntent,
+        *,
+        kill_active: bool = False,
+    ) -> bool:
         if leg.status is LegStatus.CLOSED:
             return True
-        if intent.intent_type is IntentType.PLACE_ENTRY and leg.entry_order_id is not None:
-            return True
-        if intent.intent_type is IntentType.PLACE_SL and leg.sl_order_id is not None:
-            return True
-        if (
-            intent.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND)
-            and leg.exit_order_id is not None
-        ):
-            return True
+        if intent.intent_type is IntentType.PLACE_ENTRY:
+            return (
+                kill_active
+                or self._state.phase is not StranglePhase.ENTERING
+                or leg.status is not LegStatus.ENTRY_PENDING
+                or leg.entry_order_id is not None
+                or leg.exit_reason is not None
+            )
+        if intent.intent_type is IntentType.PLACE_SL:
+            return kill_active or leg.status is not LegStatus.OPEN or leg.sl_order_id is not None
+        if intent.intent_type is IntentType.MODIFY_SL:
+            return (
+                kill_active
+                or leg.status is not LegStatus.OPEN
+                or leg.sl_order_id != intent.order_id
+                or intent.trigger_paise <= leg.sl_trigger_paise
+            )
+        if intent.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND):
+            return (
+                leg.exit_order_id is not None
+                or leg.sl_order_id is not None
+                or leg.pending_cancel_order_id is not None
+            )
         if intent.intent_type is IntentType.CANCEL_ORDER:
             active_ids = (leg.entry_order_id, leg.sl_order_id, leg.exit_order_id)
             return intent.order_id is None or intent.order_id not in active_ids
         return False
 
-    def _drain_pending_intents(self, now_ns: int) -> None:
+    def _handle_pending_retry_failure(
+        self,
+        intent: OrderIntent,
+        attempt: int,
+        exc: Exception,
+        now_ns: int,
+    ) -> bool:
+        """Handle a failed queued retry. Return True if caller must stop draining."""
+        if isinstance(exc, BrokerAmbiguousOrderError):
+            self._health.ambiguous_orders += 1
+            self._reconcile_needed = True
+            return True
+        if isinstance(exc, BrokerStaticIpError):
+            self._health.record_alert(f"STATIC_IP_BLOCKED: {exc}")
+            return False
+        if isinstance(exc, BrokerAuthError):
+            self._try_refresh_auth()
+            self._pending.enqueue(intent, now_ns, attempt=attempt + 1)
+        elif isinstance(exc, BrokerRejectedError):
+            self._handle_rejected_order(intent, now_ns)
+        else:
+            self._pending.enqueue(intent, now_ns, attempt=attempt + 1)
+        return False
+
+    def _record_pending_retry_success(self, intent: OrderIntent) -> None:
+        after_leg = self._state.ce_leg if intent.leg_side is OptionType.CE else self._state.pe_leg
+        cancel_done = (
+            intent.intent_type is not IntentType.CANCEL_ORDER
+            or after_leg is None
+            or intent.order_id
+            not in (after_leg.entry_order_id, after_leg.sl_order_id, after_leg.exit_order_id)
+        )
+        if cancel_done:
+            self._health.pending_retries_succeeded += 1
+
+    def _drain_pending_intents(self, now_ns: int, *, kill_active: bool = False) -> None:
+        if self._reconcile_needed or (
+            self._state.phase is StranglePhase.HALTED and not kill_active
+        ):
+            return
         due = self._pending.pop_due(now_ns)
         for item in due:
+            if self._reconcile_needed:
+                self._pending.enqueue(item.intent, now_ns, attempt=item.attempt)
+                break
             leg = (
                 self._state.ce_leg if item.intent.leg_side is OptionType.CE else self._state.pe_leg
             )
-            if leg is None or self._should_skip_pending_intent(leg, item.intent):
+            if leg is None or self._should_skip_pending_intent(
+                leg, item.intent, kill_active=kill_active
+            ):
                 continue
             try:
                 next_state, failures = dispatch_intents_safe(
@@ -558,38 +671,16 @@ class TradingSessionRunner:
                     (item.intent,),
                     ts_ns=now_ns,
                     on_state_step=self._save_state,
+                    tag_intent=self._tag_intent_and_state,
                 )
                 self._state = next_state
                 if not failures:
-                    after_leg = (
-                        self._state.ce_leg
-                        if item.intent.leg_side is OptionType.CE
-                        else self._state.pe_leg
-                    )
-                    cancel_done = (
-                        item.intent.intent_type is not IntentType.CANCEL_ORDER
-                        or after_leg is None
-                        or item.intent.order_id
-                        not in (
-                            after_leg.entry_order_id,
-                            after_leg.sl_order_id,
-                            after_leg.exit_order_id,
-                        )
-                    )
-                    if cancel_done:
-                        self._health.pending_retries_succeeded += 1
+                    self._record_pending_retry_success(item.intent)
                     continue
-                _, exc = failures[0]
-                if isinstance(exc, BrokerAmbiguousOrderError):
-                    self._health.ambiguous_orders += 1
-                    self._reconcile_needed = True
-                elif isinstance(exc, BrokerAuthError):
-                    self._try_refresh_auth()
-                    self._pending.enqueue(item.intent, now_ns, attempt=item.attempt + 1)
-                elif isinstance(exc, BrokerRejectedError):
-                    self._handle_rejected_order(item.intent, now_ns)
-                else:
-                    self._pending.enqueue(item.intent, now_ns, attempt=item.attempt + 1)
+                if self._handle_pending_retry_failure(
+                    item.intent, item.attempt, failures[0][1], now_ns
+                ):
+                    break
             except Exception as exc:  # noqa: BLE001 — keep runner alive
                 self._health.broker_errors += 1
                 self._pending.enqueue(item.intent, now_ns, attempt=item.attempt + 1)
@@ -626,6 +717,8 @@ class TradingSessionRunner:
         self._persist_structural_change(prev_state)
 
     def _repair_missing_exchange_orders(self, now_ns: int) -> None:
+        if self._reconcile_needed or self._state.phase is StranglePhase.HALTED:
+            return
         for leg_side, leg in (
             (OptionType.CE, self._state.ce_leg),
             (OptionType.PE, self._state.pe_leg),
@@ -677,22 +770,20 @@ class TradingSessionRunner:
             if (
                 leg.status is LegStatus.OPEN
                 and leg.sl_order_id is None
+                and leg.exit_order_id is None
+                and leg.pending_cancel_order_id is None
                 and leg.sl_trigger_paise > 0
                 and not self._pending.has_key(leg_side, IntentType.PLACE_SL)
+                and not self._pending.has_key(leg_side, IntentType.EXIT_MARKET)
             ):
                 quote = self._quotes.get(leg.contract.token)
                 fresh = quote is not None and not self._is_quote_stale(now_ns, quote.ts_ns)
                 if fresh and quote is not None and 0 < quote.ltp_paise <= leg.sl_trigger_paise:
-                    intent = OrderIntent(
-                        intent_type=IntentType.EXIT_MARKET,
-                        leg_side=leg_side,
-                        contract=leg.contract,
-                        transaction_type=Side.SELL,
-                        variety=OrderVariety.NORMAL,
-                        order_type=OrderType.MARKET,
-                        qty=leg.qty,
-                        reason=ExitReason.SL_REJECTED_EXIT,
+                    self._state, sq_intents = self._engine.force_squareoff(
+                        self._state, ExitReason.SL_REJECTED_EXIT
                     )
+                    if sq_intents:
+                        self._dispatch_resilient(self._state, sq_intents, now_ns)
                 else:
                     intent = OrderIntent(
                         intent_type=IntentType.PLACE_SL,
@@ -706,7 +797,7 @@ class TradingSessionRunner:
                         trigger_paise=leg.sl_trigger_paise,
                         reason="REPAIR_MISSING_SL",
                     )
-                self._dispatch_resilient(self._state, (intent,), now_ns)
+                    self._dispatch_resilient(self._state, (intent,), now_ns)
 
     def _check_ws_and_rest_fallback(self, now_ist_sec: int, now_ns: int) -> None:
         md = self._md_client
@@ -797,6 +888,41 @@ class TradingSessionRunner:
         elif self._last_reconcile_ns == 0:
             self._last_reconcile_ns = now_ns
 
+    def _has_queued_exit(self, state: StrangleState) -> bool:
+        for side, leg in ((OptionType.CE, state.ce_leg), (OptionType.PE, state.pe_leg)):
+            if (
+                leg is not None
+                and leg.status is not LegStatus.CLOSED
+                and self._pending.has_key(side, IntentType.EXIT_MARKET)
+            ):
+                return True
+        return False
+
+    def _drain_active_cycle(
+        self,
+        now_ist_sec: int | None,
+        now_ns: int,
+        prev_state: StrangleState,
+    ) -> int:
+        if now_ist_sec is not None:
+            self._check_time_squareoff(now_ist_sec, now_ns, prev_state)
+        while True:
+            try:
+                tick = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            self.process_tick(tick)
+        refreshed_ns = time.monotonic_ns()
+        if not self._reconcile_needed and self._state.phase is not StranglePhase.HALTED:
+            self._state, gap_intents = self._engine.check_gap_escalation_timeouts(
+                self._state, refreshed_ns
+            )
+            if gap_intents:
+                self._health.gap_escalations += 1
+                self._dispatch_resilient(self._state, gap_intents, refreshed_ns)
+            self._check_mtm_daily_loss(refreshed_ns)
+        return refreshed_ns
+
     def drain_queue(self, now_ist_sec: int | None = None) -> None:
         prev_state = self._state
         now_ns = time.monotonic_ns()
@@ -804,31 +930,20 @@ class TradingSessionRunner:
             self._last_ist_sec = now_ist_sec
             self._check_ws_and_rest_fallback(now_ist_sec, now_ns)
             now_ns = time.monotonic_ns()
+        # Reconcile BEFORE any squareoff/repair/retry write when state is ambiguous.
+        self._maybe_reconcile_periodic(now_ns)
+        now_ns = time.monotonic_ns()
         kill_active = self._risk.is_kill_switch_active(force=True)
         if kill_active:
-            self._state, intents = self._engine.force_squareoff(self._state, ExitReason.KILL_SWITCH)
-            if intents:
-                self._dispatch_resilient(self._state, intents, now_ns)
+            if not self._reconcile_needed and not self._has_queued_exit(self._state):
+                self._state, intents = self._engine.force_squareoff(
+                    self._state, ExitReason.KILL_SWITCH
+                )
+                if intents:
+                    self._dispatch_resilient(self._state, intents, now_ns)
         else:
-            if now_ist_sec is not None:
-                self._check_time_squareoff(now_ist_sec, now_ns, prev_state)
-            while True:
-                try:
-                    tick = self._queue.get_nowait()
-                except queue.Empty:
-                    break
-                self.process_tick(tick)
-            now_ns = time.monotonic_ns()
-            self._state, gap_intents = self._engine.check_gap_escalation_timeouts(
-                self._state, now_ns
-            )
-            if gap_intents:
-                self._health.gap_escalations += 1
-                self._dispatch_resilient(self._state, gap_intents, now_ns)
-            self._check_mtm_daily_loss(now_ns)
-        self._drain_pending_intents(now_ns)
-        now_ns = time.monotonic_ns()
-        self._maybe_reconcile_periodic(now_ns)
+            now_ns = self._drain_active_cycle(now_ist_sec, now_ns, prev_state)
+        self._drain_pending_intents(now_ns, kill_active=kill_active)
         now_ns = time.monotonic_ns()
         if self._last_poll_ns == 0 or (now_ns - self._last_poll_ns) >= self._order_poll_interval_ns:
             self._last_poll_ns = now_ns
@@ -841,6 +956,8 @@ class TradingSessionRunner:
         now_ns: int,
         prev_state: StrangleState,
     ) -> None:
+        if self._reconcile_needed or self._has_queued_exit(self._state):
+            return
         sq_sec = self._cfg.effective_squareoff_sec(self._state.is_expiry_day)
         if now_ist_sec >= sq_sec and self._state.phase not in (
             StranglePhase.IDLE,
@@ -1052,12 +1169,20 @@ class TradingSessionRunner:
             return self._cfg.lots
         capital_paise = self._sizing.capital_paise
         if self._sizing.mode == "rms":
-            fetch_funds = getattr(self._broker, "fetch_funds", None) or getattr(
-                self._md_client, "fetch_funds", None
-            )
-            if callable(fetch_funds):
-                funds = fetch_funds()
-                capital_paise = int(funds.available_cash_paise)
+            now_ns = time.monotonic_ns()
+            if (
+                self._last_funds_ns == 0
+                or now_ns < self._last_funds_ns
+                or (now_ns - self._last_funds_ns) >= _FUNDS_CACHE_TTL_NS
+            ):
+                fetch_funds = getattr(self._broker, "fetch_funds", None) or getattr(
+                    self._md_client, "fetch_funds", None
+                )
+                if callable(fetch_funds):
+                    funds = fetch_funds()
+                    self._cached_funds_cash_paise = max(0, int(funds.available_cash_paise))
+                    self._last_funds_ns = now_ns
+            capital_paise = self._cached_funds_cash_paise
         if not isinstance(ce_c, OptionContract) or not isinstance(pe_c, OptionContract):
             return 0
         alloc = allocate_strangle_lots(
@@ -1142,7 +1267,17 @@ class TradingSessionRunner:
 
             quotes = EntryQuotes(ce, pe, ce_q, pe_q, tick.ltp_paise)
             self._state, intents = self._engine.request_entry(self._state, quotes)
-        except (LookupError, ValueError, BrokerTransientError, BrokerAuthError) as exc:
+        except BrokerAuthError as exc:
+            self._try_refresh_auth()
+            logger.warning("Entry skipped on auth error: %s", exc)
+            return
+        except (
+            LookupError,
+            ValueError,
+            BrokerTransientError,
+            BrokerRateLimitError,
+            BrokerStaticIpError,
+        ) as exc:
             logger.warning("Entry skipped on tick: %s", exc)
             return
 
@@ -1155,6 +1290,8 @@ class TradingSessionRunner:
         return (now_ns - quote_ts_ns) > self._risk_cfg.quote_max_age_ns
 
     def _apply_order_update(self, update: OrderUpdate) -> None:
+        if update.filled_qty > 0:
+            self._last_funds_ns = 0
         prev_phase = self._state.phase
         prev_legs = self._snapshot_open_legs()
         self._state, followups = self._engine.on_order_update(self._state, update)

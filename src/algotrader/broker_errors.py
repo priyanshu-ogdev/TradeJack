@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import ssl
 import urllib.error
 from collections.abc import Mapping
@@ -15,7 +16,8 @@ _AUTH_KEYWORDS = (
     "jwt",
     "login required",
 )
-_RATE_KEYWORDS = ("exceeding access rate", "rate limit", "too many requests", "429")
+_RATE_KEYWORDS = ("exceeding access rate", "rate limit", "too many requests")
+_HTTP_429_PATTERN = re.compile(r"\b429\b")
 _TRANSIENT_KEYWORDS = (
     "timed out",
     "timeout",
@@ -32,6 +34,10 @@ _TRANSIENT_KEYWORDS = (
     "name or service not known",
     "getaddrinfo failed",
 )
+
+
+def _is_rate_limit_msg(lower: str) -> bool:
+    return any(k in lower for k in _RATE_KEYWORDS) or bool(_HTTP_429_PATTERN.search(lower))
 
 
 class BrokerError(RuntimeError):
@@ -71,7 +77,7 @@ def classify_smartapi_response(resp: object, context: str) -> BrokerError:
     lower = msg.lower()
     if code in _AUTH_CODES or any(k in lower for k in _AUTH_KEYWORDS):
         return BrokerAuthError(f"{context} auth error ({code or 'AUTH'}): {msg}")
-    if code in _RATE_CODES or any(k in lower for k in _RATE_KEYWORDS):
+    if code in _RATE_CODES or _is_rate_limit_msg(lower):
         return BrokerRateLimitError(f"{context} rate limited ({code or 'RATE'}): {msg}")
     if any(k in lower for k in _TRANSIENT_KEYWORDS):
         return BrokerTransientError(f"{context} transient error ({code or 'NET'}): {msg}")
@@ -91,7 +97,12 @@ def classify_broker_exception(
         return BrokerStaticIpError(f"{context}: {exc}")
     msg = str(exc)
     lower = msg.lower()
-    if any(k in lower for k in _RATE_KEYWORDS):
+    # For write calls, transport/parse/unstructured errors are ambiguous: never blind-retry!
+    if is_write:
+        return BrokerAmbiguousOrderError(
+            f"{context} ambiguous after write error ({type(exc).__name__}): {msg}"
+        )
+    if _is_rate_limit_msg(lower):
         return BrokerRateLimitError(f"{context}: {msg}")
     if any(k in lower for k in _AUTH_KEYWORDS):
         return BrokerAuthError(f"{context}: {msg}")
@@ -108,15 +119,7 @@ def classify_broker_exception(
         ),
     ) or any(k in lower for k in _TRANSIENT_KEYWORDS)
     if is_net:
-        if is_write:
-            return BrokerAmbiguousOrderError(
-                f"{context} ambiguous after write transport error: {msg}"
-            )
         return BrokerTransientError(f"{context} transport error: {msg}")
     if isinstance(exc, ValueError):
         return BrokerRejectedError(f"{context}: {exc}")
-    if is_write:
-        return BrokerAmbiguousOrderError(
-            f"{context} ambiguous after unexpected write error ({type(exc).__name__}): {msg}"
-        )
     return BrokerTransientError(f"{context} unexpected error ({type(exc).__name__}): {msg}")
