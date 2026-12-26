@@ -15,4 +15,4 @@ tradejack tax-report --mode LIVE --fy FY2026-27 --export-csv data/tradejack_fy20
 
 Paper writes to `data/paper_ledger.jsonl`; live writes to `data/tradejack_ledger.jsonl`.
 
-Docs: [Live Operator Guide](docs/AGENT_LIVE_TRADING_GUIDE.md) · [Runbook](docs/OPERATIONS_RUNBOOK.md) · [Sensex Observability & Orders](docs/SENSEX_OBSERVABILITY_AND_EXECUTION.md) · [Blueprint](docs/TRADEJACK_BLUEPRINT.md) · [Network / Static IP](docs/NETWORK_AND_STATIC_IP.md) · [Oracle WireGuard](infra/oracle-wireguard/README.md)
+Docs: [Co-Pilot Rules](AGENTS.md) · [Live Operator Guide](docs/AGENT_LIVE_TRADING_GUIDE.md) · [Runbook](docs/OPERATIONS_RUNBOOK.md) · [Sensex Observability & Orders](docs/SENSEX_OBSERVABILITY_AND_EXECUTION.md) · [Blueprint](docs/TRADEJACK_BLUEPRINT.md) · [Network / Static IP](docs/NETWORK_AND_STATIC_IP.md) · [Oracle WireGuard](infra/oracle-wireguard/README.md)

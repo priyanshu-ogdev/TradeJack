@@ -4,15 +4,18 @@ Internal run instructions for supervising **TradeJack** (`BFO` `SENSEX` `OPTIDX`
 
 ---
 
-## 1. Execution Model & Responsibility Boundary
+## 1. Execution Model & Responsibility Boundary (Half Algorithm, Half Manual)
 
-- **Deterministic Python runner executes every live order:** `TradingSessionRunner` ([runner.py](../src/algotrader/runner.py)) handles real-time WebSocket ticks, REST fallbacks, exchange-side `SELL STOPLOSS_LIMIT` placement, trailing SL, marketable `LIMIT` escalation (`LimitLadderConfig`), `DynamicPairCoordinator`, daily MTM kill switch, and triple-source reconciliation (`orderBook` + `tradeBook` + `position`). An AI session **cannot** replace a continuous tick-level loop across reconnects or chat pauses.
-- **Operator / AI agent responsibilities when invoked:**
-  1. Run pre-market checks (`preflight.ps1`, `tradejack status`, ScripMaster refresh, move-gate review).
-  2. Start/verify the scheduled or CLI `paper-live` / `live` process (only after explicit user confirmation for real capital).
-  3. Monitor session logs/alerts (`logs/tradejack.log`), ledger writes, and health stats when asked.
-  4. Execute post-market reconciliation, contract-note charge verification, `entry_iv_vs_gate` review, and FY tax CSV export.
-  5. Halt immediately (`KILL_SWITCH`) on any anomaly — never override broker reconciliation or bypass safety flags.
+- **Deal:** TradeJack operates **half algorithm, half manual** — you and the AI co-pilot **collaborate on every session** (live spot/chain context, exact parameter selection, Python/config refinements between runs, anomaly triage, and explicit go/no-go), while the deterministic Python **`TradingSessionRunner`** ([runner.py](../src/algotrader/runner.py)) executes the continuous tick loop, WebSocket/REST fallback, exchange-side `SELL STOPLOSS_LIMIT` triggers, trailing SL, marketable `LIMIT` escalation (`LimitLadderConfig`), `DynamicPairCoordinator`, daily MTM kill switch, and triple-source reconciliation (`orderBook` + `tradeBook` + `position`).
+- **Workspace auto-config:** Every future session in `d:\AlgoTrader` loads [AGENTS.md](../AGENTS.md) automatically and uses the on-demand skill [`.agents/skills/tradejack-session-copilot/SKILL.md`](../.agents/skills/tradejack-session-copilot/SKILL.md) for the interactive Pre-Market -> Decision Card -> Launch/Monitor -> Safe Mid-Day Change -> Emergency Halt -> Post-Market workflow.
+- **Why Python owns the tick loop:** Even when we sit together live, an AI chat turn has latency/pause/reconnect gaps — letting Python hold the live WebSocket and exchange-side `STOPLOSS_LIMIT` ensures open positions stay protected continuously.
+- **Safe mid-day code/parameter changes:** Edit freely before entry or while flat, always run the full `ruff`/`ty`/`pytest` gate before relaunching, and **never** assume edits hot-reload inside a running open-position process.
+- **Operator / AI agent responsibilities:**
+  1. Run pre-market checks (`preflight.ps1`, `tradejack status`, ScripMaster refresh, expiry/lot check, `move-gate`).
+  2. Build a **Parameter Decision Card** (`plan-allocation`, exact rupee fees, `be_ratio`, worst-case loss) and wait for explicit user approval before any `--mode live` order.
+  3. Launch/monitor the `paper-live` or `live` session alongside the owner's Angel One mobile app.
+  4. Apply requested Python/parameter changes cleanly (flat -> edit -> verify -> relaunch), run post-market reconciliation, verify contract-note charges, review `entry_iv_vs_gate`, and export FY tax CSVs.
+  5. Trigger `KILL_SWITCH` immediately on any anomaly — never override broker reconciliation or bypass safety flags.
 - **Not financial advice:** Live capital sizing, strategy rules, and `--confirm-live` authorization remain strictly the account owner's decision.
 
 ---
