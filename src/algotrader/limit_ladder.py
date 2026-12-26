@@ -186,6 +186,9 @@ def resolve_reference_price_paise(
 
     Returns 0 when no valid side quote or LTP is available (never invents prices).
     """
+    if bid_paise > 0 and ask_paise > 0 and bid_paise > ask_paise:
+        return ltp_paise if ltp_paise > 0 else 0
+
     if side is Side.SELL:
         if bid_paise > 0:
             return bid_paise

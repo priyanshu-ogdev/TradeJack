@@ -24,8 +24,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Compute TradeJack mid-trade payoff snapshot")
     p.add_argument("--ce-entry", type=float, required=True)
     p.add_argument("--pe-entry", type=float, required=True)
-    p.add_argument("--ce-mark", type=float, required=True, help="Live CE bid (or LTP for stag)")
-    p.add_argument("--pe-mark", type=float, required=True, help="Live PE bid (or LTP for stag)")
+    p.add_argument("--ce-mark", type=float, required=True, help="Live CE bid for net liquidation")
+    p.add_argument("--pe-mark", type=float, required=True, help="Live PE bid for net liquidation")
+    p.add_argument("--ce-ltp", type=float, default=None, help="Live CE LTP for stagnation band")
+    p.add_argument("--pe-ltp", type=float, default=None, help="Live PE LTP for stagnation band")
     p.add_argument("--qty", type=int, required=True, help="Contracts per leg (e.g. 20 or 25)")
     p.add_argument(
         "--lot-size",
@@ -65,6 +67,8 @@ def main() -> int:
         sl_limit_buffer_bps=args.sl_limit_buffer_bps,
         tp_multiplier=args.tp_multiplier,
         trail_activate_pct=args.trail_activate_pct,
+        ce_ltp_paise=round(args.ce_ltp * 100) if args.ce_ltp is not None else None,
+        pe_ltp_paise=round(args.pe_ltp * 100) if args.pe_ltp is not None else None,
     )
     print(
         f"net_liq_pnl_inr={snap.net_liquidation_pnl_paise / 100:+.2f} "

@@ -17,9 +17,9 @@ _AUTH_KEYWORDS = (
     "login required",
 )
 _RATE_KEYWORDS = ("exceeding access rate", "rate limit", "too many requests")
-_HTTP_429_PATTERN = re.compile(r"\b(?:http[/\s]*|status[:=\s]+)429\b")
+_HTTP_429_PATTERN = re.compile(r"\b(?:http(?:/\d(?:\.\d)?)?\s+|status(?:_code)?[:=\s]+)429\b")
 _HTTP_TRANSIENT_PATTERN = re.compile(
-    r"\b(?:http[/\s]*|status[:=\s]+)(?:408|500|502|503|504|520|522|524)\b"
+    r"\b(?:http(?:/\d(?:\.\d)?)?\s+|status(?:_code)?[:=\s]+)(?:408|500|502|503|504|520|522|524)\b"
 )
 _AMBIGUOUS_WRITE_CODES = frozenset({"AB1000", "AB2001"})
 _ERR_AUTH_SCHEME_RE = re.compile(r"(?i)((?:Bearer|Basic)\s+)([^'\",;&\r\n}\s]+)")

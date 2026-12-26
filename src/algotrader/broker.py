@@ -21,6 +21,7 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from email.message import Message
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -326,18 +327,43 @@ def download_scrip_master(dest_path: str | Path, timeout_sec: float = 20.0) -> P
 
 
 def _paise_to_rupee_str(paise: int) -> str:
-    return f"{paise / 100.0:.2f}"
+    sign = "-" if paise < 0 else ""
+    rupees, rem = divmod(abs(paise), 100)
+    return f"{sign}{rupees}.{rem:02d}"
 
 
 def _parse_rupee_str_paise(raw_val: object) -> int:
     if raw_val is None or isinstance(raw_val, bool):
         return 0
-    text = str(raw_val).strip()
+    text = str(raw_val).strip().replace(",", "")
     if not text:
         return 0
-    val = float(text)
-    scaled = val * 100.0
-    return round(scaled) if math.isfinite(scaled) else 0
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return 0
+    if not dec.is_finite():
+        return 0
+    try:
+        scaled = (dec * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        return int(scaled)
+    except (InvalidOperation, OverflowError, ValueError):
+        return 0
+
+
+def _safe_nonneg_int(raw_val: object) -> int:
+    if raw_val is None or isinstance(raw_val, bool):
+        return 0
+    text = str(raw_val).strip().replace(",", "")
+    if not text:
+        return 0
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return 0
+    if not dec.is_finite() or dec < 0 or dec != dec.to_integral_value():
+        return 0
+    return int(dec)
 
 
 def _parse_price_paise(raw_val: object) -> int | None:
@@ -346,18 +372,21 @@ def _parse_price_paise(raw_val: object) -> int | None:
     if isinstance(raw_val, int):
         return raw_val if raw_val > 0 else None
     if isinstance(raw_val, float):
-        scaled = raw_val * 100.0
-        if not math.isfinite(scaled) or scaled <= 0.0:
+        if not math.isfinite(raw_val) or raw_val <= 0.0:
             return None
-        return round(scaled)
+        rounded = _parse_rupee_str_paise(repr(raw_val))
+        return rounded if rounded > 0 else None
     if isinstance(raw_val, str):
-        stripped = raw_val.strip()
+        stripped = raw_val.strip().replace(",", "")
         if not stripped:
             return None
-        if "." in stripped:
-            scaled = float(stripped) * 100.0
-            return round(scaled) if math.isfinite(scaled) and scaled > 0.0 else None
-        parsed_int = int(stripped)
+        if "." in stripped or "e" in stripped or "E" in stripped:
+            rounded = _parse_rupee_str_paise(stripped)
+            return rounded if rounded > 0 else None
+        try:
+            parsed_int = int(stripped)
+        except ValueError:
+            return None
         return parsed_int if parsed_int > 0 else None
     return None
 
@@ -639,8 +668,11 @@ class PaperBroker:
     ) -> None:
         self._costs = cost_config
         self._sim = sim_config or PaperSimConfig()
+        self._sim_clock_ns = 0
         self._limiter = (
-            TokenBucketRateLimiter(self._sim.max_ops) if self._sim.max_ops is not None else None
+            TokenBucketRateLimiter(self._sim.max_ops, clock_ns=lambda: self._sim_clock_ns)
+            if self._sim.max_ops is not None
+            else None
         )
         self._seq = 0
         self._run_nonce = secrets.token_hex(2)
@@ -713,11 +745,17 @@ class PaperBroker:
         ).get(token)
         if not raw or not consumed:
             return raw
-        eff = [
-            DepthLevel(lv.price_paise, lv.qty - consumed.get(lv.price_paise, 0))
-            for lv in raw
-            if lv.price_paise > 0 and lv.qty - consumed.get(lv.price_paise, 0) > 0
-        ]
+        rem = dict(consumed)
+        eff: list[DepthLevel] = []
+        for lv in raw:
+            if lv.price_paise <= 0 or lv.qty <= 0:
+                continue
+            used = min(lv.qty, rem.get(lv.price_paise, 0))
+            if used > 0:
+                rem[lv.price_paise] = rem.get(lv.price_paise, 0) - used
+            left = lv.qty - used
+            if left > 0:
+                eff.append(DepthLevel(lv.price_paise, left))
         return tuple(eff)
 
     def _consume_depth(self, token: str, side: Side, filled_qty: int, limit_paise: int) -> None:
@@ -1002,6 +1040,8 @@ class PaperBroker:
         if self._sim.validate_bfo_rules and intent.intent_type is not IntentType.CANCEL_ORDER:
             validate_bfo_order_intent(intent)
         if self._limiter is not None:
+            if ts_ns > self._sim_clock_ns:
+                self._sim_clock_ns = ts_ns
             self._limiter.acquire_or_raise(max_wait_sec=0.0)
         self._orders_submitted += 1
         return self._route_intent(intent, ts_ns)
@@ -1798,11 +1838,7 @@ class SmartAPIBroker:
         force_terminal: bool = False,
     ) -> OrderUpdate | None:
         status = _map_order_status(str(row.get("status") or ""))
-        filled_raw = row.get("filledshares")
-        filled_float = float(str(filled_raw)) if filled_raw not in (None, "") else 0.0
-        filled_qty = round(filled_float) if math.isfinite(filled_float) else 0
-        if filled_qty < 0:
-            filled_qty = 0
+        filled_qty = _safe_nonneg_int(row.get("filledshares"))
         variety_str = str(row.get("variety") or "NORMAL").upper()
         ordertype_str = str(row.get("ordertype") or "").upper()
         variety = (
@@ -1815,9 +1851,7 @@ class SmartAPIBroker:
         is_triggered_sl_open = status is OrderStatus.OPEN and variety is OrderVariety.STOPLOSS
         if not is_terminal and not is_partial_open and not is_triggered_sl_open:
             return None
-        avg_raw = row.get("averageprice")
-        avg_float = float(str(avg_raw)) if avg_raw not in (None, "") else 0.0
-        avg_px = round(avg_float * 100) if math.isfinite(avg_float) and avg_float > 0 else 0
+        avg_px = max(0, _parse_rupee_str_paise(row.get("averageprice")))
         key = (status, filled_qty, avg_px)
         prev = self._emitted_order_states.get(oid)
         if not force_terminal and prev == key:

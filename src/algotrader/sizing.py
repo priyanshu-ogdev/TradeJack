@@ -61,7 +61,35 @@ def compute_total_buy_cost_paise(
     cost_config: CostConfig,
 ) -> tuple[int, int]:
     """Return (premium_paise, buy_charges_paise) in O(1) including per-slice brokerage & GST."""
-    if qty <= 0:
+    return _compute_total_side_cost_paise(
+        Side.BUY, qty, price_paise, lot_size, freeze_qty, cost_config
+    )
+
+
+def compute_total_sell_cost_paise(
+    qty: int,
+    price_paise: int,
+    lot_size: int,
+    freeze_qty: int,
+    cost_config: CostConfig,
+) -> tuple[int, int]:
+    """Return (proceeds_paise, sell_charges_paise) in O(1) incl. per-slice brokerage, STT & GST."""
+    return _compute_total_side_cost_paise(
+        Side.SELL, qty, price_paise, lot_size, freeze_qty, cost_config
+    )
+
+
+def _compute_total_side_cost_paise(
+    side: Side,
+    qty: int,
+    price_paise: int,
+    lot_size: int,
+    freeze_qty: int,
+    cost_config: CostConfig,
+) -> tuple[int, int]:
+    if qty < 0:
+        raise ValueError(f"qty must be >= 0, got {qty}")
+    if qty == 0:
         return 0, 0
     if price_paise <= 0:
         raise ValueError(f"price_paise must be > 0, got {price_paise}")
@@ -69,15 +97,15 @@ def compute_total_buy_cost_paise(
         raise ValueError("Invalid qty, lot_size, or freeze_qty for slice cost calculation")
     max_slice_qty = (freeze_qty // lot_size) * lot_size
     full_slices, rem = divmod(qty, max_slice_qty)
-    premium = qty * price_paise
+    notional = qty * price_paise
     total_charges = 0
     if full_slices > 0:
         total_charges += full_slices * compute_order_charges_paise(
-            Side.BUY, max_slice_qty * price_paise, cost_config
+            side, max_slice_qty * price_paise, cost_config
         )
     if rem > 0:
-        total_charges += compute_order_charges_paise(Side.BUY, rem * price_paise, cost_config)
-    return premium, total_charges
+        total_charges += compute_order_charges_paise(side, rem * price_paise, cost_config)
+    return notional, total_charges
 
 
 def _max_affordable_lots(

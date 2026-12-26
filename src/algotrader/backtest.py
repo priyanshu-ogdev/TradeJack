@@ -8,11 +8,14 @@ from pathlib import Path
 
 from algotrader.broker import PaperBroker, dispatch_intents
 from algotrader.config import CostConfig, StrategyConfig, parse_ist_time_sec
+from algotrader.costs import compute_order_charges_paise
 from algotrader.models import (
     EntryQuotes,
     ExitReason,
     LegStatus,
     OptionContract,
+    OptionType,
+    Side,
     StranglePhase,
     StrangleState,
     Tick,
@@ -185,31 +188,85 @@ class Backtester:
         broker: PaperBroker,
         state: StrangleState,
         last_ts_ns: int,
+        last_row: HistoricalTickRow | None,
     ) -> StrangleState:
         lat_ns = self._sim_cfg.order_latency_ns if self._sim_cfg is not None else 0
-        flush_ns = last_ts_ns + max(lat_ns, 0) + 1_000_000
+        flush_ns = last_ts_ns + max(lat_ns, 0) + 1_000_000_000
+        last_ist_sec = parse_ist_time_sec(last_row.ist_time) if last_row is not None else 55_200
         for leg in (state.ce_leg, state.pe_leg):
             if leg is None or leg.status is LegStatus.CLOSED:
                 continue
-            last_px = leg.exit_price_paise or leg.highest_ltp_paise or leg.entry_price_paise
-            if last_px <= 0:
+            if last_row is not None:
+                is_ce = leg.contract.option_type is OptionType.CE
+                last_ltp = last_row.ce_ltp_paise if is_ce else last_row.pe_ltp_paise
+                last_bid = last_row.ce_bid_paise if is_ce else last_row.pe_bid_paise
+                last_ask = last_row.ce_ask_paise if is_ce else last_row.pe_ask_paise
+            else:
+                last_ltp = engine._last_ltp_by_token.get(leg.contract.token, 0)
+                last_bid = engine._last_bid_by_token.get(leg.contract.token, 0)
+                last_ask = 0
+            if last_ltp <= 0:
                 continue
-            flush_tick = Tick(leg.contract.token, last_px, last_px, last_px, flush_ns, 55_200)
+            eff_bid = last_bid if last_bid > 0 else last_ltp
+            eff_ask = last_ask if last_ask > 0 else last_ltp
+            flush_tick = Tick(
+                leg.contract.token, last_ltp, eff_bid, eff_ask, flush_ns, last_ist_sec
+            )
             for upd in broker.on_tick(flush_tick):
                 state, follow = engine.on_order_update(state, upd)
                 if follow:
                     state = dispatch_intents(engine, broker, state, follow, flush_ns)
-            if (
-                self._sim_cfg is not None
-                and self._sim_cfg.require_trade_through_for_limit
-                and leg.contract.tick_size_paise > 0
-            ):
-                tt_px = max(leg.contract.tick_size_paise, last_px - leg.contract.tick_size_paise)
-                tt_tick = Tick(leg.contract.token, tt_px, tt_px, tt_px, flush_ns + 1_000, 55_201)
-                for upd in broker.on_tick(tt_tick):
-                    state, follow = engine.on_order_update(state, upd)
-                    if follow:
-                        state = dispatch_intents(engine, broker, state, follow, flush_ns + 1_000)
+        return state
+
+    @staticmethod
+    def _settle_unclosed_legs_eod(
+        state: StrangleState,
+        engine: StrangleEngine,
+        last_row: HistoricalTickRow | None,
+        day_costs: CostConfig,
+    ) -> StrangleState:
+        """Mark remaining open legs at final bar bid/LTP so EOD P&L is never dropped as zero."""
+        for is_ce, leg in ((True, state.ce_leg), (False, state.pe_leg)):
+            if leg is None or leg.status is LegStatus.CLOSED or leg.qty <= 0:
+                continue
+            if leg.status is LegStatus.ENTRY_PENDING and leg.entry_filled_qty <= 0:
+                continue
+            settle_qty = leg.entry_filled_qty if leg.status is LegStatus.ENTRY_PENDING else leg.qty
+            if settle_qty <= 0 or leg.entry_price_paise <= 0:
+                continue
+            if last_row is not None:
+                bid = last_row.ce_bid_paise if is_ce else last_row.pe_bid_paise
+                ltp = last_row.ce_ltp_paise if is_ce else last_row.pe_ltp_paise
+            else:
+                bid = engine._last_bid_by_token.get(leg.contract.token, 0)
+                ltp = engine._last_ltp_by_token.get(leg.contract.token, 0)
+            settle_px = bid if bid > 0 else ltp
+            if settle_px <= 0:
+                continue
+            val = settle_qty * settle_px
+            chg = compute_order_charges_paise(Side.SELL, val, day_costs)
+            pnl = val - settle_qty * leg.entry_price_paise
+            cum_qty = leg.closed_exit_qty + settle_qty
+            cum_val = leg.closed_exit_value_paise + val
+            closed_leg = replace(
+                leg,
+                qty=cum_qty,
+                status=LegStatus.CLOSED,
+                exit_price_paise=cum_val // cum_qty if cum_qty > 0 else settle_px,
+                exit_reason=leg.exit_reason or ExitReason.TIME_SQUAREOFF,
+                sl_order_id=None,
+                exit_order_id=None,
+                closed_exit_qty=cum_qty,
+                closed_exit_value_paise=cum_val,
+                sell_order_count=leg.sell_order_count + 1,
+            )
+            state = replace(
+                state,
+                ce_leg=closed_leg if is_ce else state.ce_leg,
+                pe_leg=state.pe_leg if is_ce else closed_leg,
+                realized_pnl_paise=state.realized_pnl_paise + pnl,
+                charges_paise=state.charges_paise + chg,
+            )
         return state
 
     def _finalize_day(
@@ -220,6 +277,8 @@ class Backtester:
         day_results: list[DailyTradeResult],
         day_str: str,
         last_ts_ns: int,
+        last_row: HistoricalTickRow | None,
+        day_costs: CostConfig,
         base_realized: int,
         base_charges: int,
     ) -> list[DailyTradeResult]:
@@ -230,10 +289,17 @@ class Backtester:
             if sq_intents:
                 state = dispatch_intents(engine, broker, state, sq_intents, last_ts_ns)
             if state.phase not in (StranglePhase.CLOSED, StranglePhase.HALTED):
-                state = self._flush_open_legs_eod(engine, broker, state, last_ts_ns)
+                state = self._flush_open_legs_eod(engine, broker, state, last_ts_ns, last_row)
+            if state.phase not in (StranglePhase.CLOSED, StranglePhase.HALTED):
+                state = self._settle_unclosed_legs_eod(state, engine, last_row, day_costs)
             self._record_closed_trade(day_results, day_str, state, base_realized, base_charges)
         elif state.trades_today > len(day_results):
-            self._record_closed_trade(day_results, day_str, state, base_realized, base_charges)
+            has_fill = any(
+                leg is not None and (leg.entry_filled_qty > 0 or leg.closed_exit_qty > 0)
+                for leg in (state.ce_leg, state.pe_leg)
+            )
+            if has_fill:
+                self._record_closed_trade(day_results, day_str, state, base_realized, base_charges)
         return day_results
 
     def _run_day(self, trade_d: date, day_rows: list[HistoricalTickRow]) -> list[DailyTradeResult]:
@@ -245,6 +311,7 @@ class Backtester:
         ce_contract: OptionContract | None = None
         pe_contract: OptionContract | None = None
         last_ts_ns = 0
+        last_row: HistoricalTickRow | None = None
         day_results: list[DailyTradeResult] = []
         base_realized = 0
         base_charges = 0
@@ -253,6 +320,7 @@ class Backtester:
             ist_sec = parse_ist_time_sec(row.ist_time)
             ts_ns = ist_sec * 1_000_000_000
             last_ts_ns = ts_ns
+            last_row = row
 
             if state.phase is StranglePhase.IDLE or (
                 state.phase is StranglePhase.CLOSED and self._cfg.allow_reentry
@@ -284,7 +352,16 @@ class Backtester:
                 )
 
         return self._finalize_day(
-            engine, broker, state, day_results, day_str, last_ts_ns, base_realized, base_charges
+            engine,
+            broker,
+            state,
+            day_results,
+            day_str,
+            last_ts_ns,
+            last_row,
+            day_costs,
+            base_realized,
+            base_charges,
         )
 
     def _try_day_entry(

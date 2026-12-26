@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from datetime import date
 
 from algotrader.config import CostConfig, StrategyConfig
 from algotrader.costs import compute_order_charges_paise
@@ -51,6 +52,14 @@ def _row_matches_exch_prod(row: Mapping[str, object], want_prod: str) -> bool:
     return not (prod and prod != want_prod)
 
 
+def _row_fill_paise(row: Mapping[str, object]) -> int:
+    for key in ("fillprice", "averageprice", "price"):
+        px = _safe_paise(row.get(key))
+        if px > 0:
+            return px
+    return 0
+
+
 def _tradebook_vwap_by_order(
     trade_book: Sequence[Mapping[str, object]],
     *,
@@ -76,7 +85,7 @@ def _tradebook_vwap_by_order(
         if raw_qty in (None, ""):
             raw_qty = row.get("filledshares")
         qty = _safe_int(raw_qty)
-        px = _safe_paise(row.get("fillprice") or row.get("averageprice") or row.get("price"))
+        px = _row_fill_paise(row)
         if qty <= 0 or px <= 0:
             continue
         qty_by_oid[oid] = qty_by_oid.get(oid, 0) + qty
@@ -97,7 +106,7 @@ def _enrich_order_book_with_trades(
         oid = str(copy.get("orderid") or "").strip()
         if oid in totals:
             t_qty, t_val = totals[oid]
-            t_vwap = t_val // t_qty
+            t_vwap = (t_val + t_qty // 2) // t_qty
             prev_qty = _safe_int(copy.get("filledshares"))
             if (_safe_paise(copy.get("averageprice")) <= 0 or t_qty > prev_qty) and t_vwap > 0:
                 copy["averageprice"] = f"{t_vwap / 100.0:.2f}"
@@ -231,7 +240,7 @@ def _tradebook_sell_stats_by_token(
         if raw_qty in (None, ""):
             raw_qty = row.get("filledshares")
         qty = _safe_int(raw_qty)
-        px = _safe_paise(row.get("fillprice") or row.get("averageprice") or row.get("price"))
+        px = _row_fill_paise(row)
         if qty <= 0 or px <= 0:
             continue
         qty_by_tok[tok] = qty_by_tok.get(tok, 0) + qty
@@ -256,7 +265,7 @@ def _match_sell_for_order_id(
     is_sl = oid == leg.sl_order_id
     already = leg.sl_filled_qty if is_sl else leg.exit_filled_qty
     prev_val = leg.sl_filled_value_paise if is_sl else leg.exit_filled_value_paise
-    if t_qty - already < leg.qty:
+    if t_qty - already != leg.qty:
         return None
     delta_val = t_val - prev_val
     if delta_val <= 0:
@@ -283,11 +292,11 @@ def _sell_tag_delta(
     oid = str(row.get("orderid") or "").strip()
     if oid and oid in trade_totals:
         t_qty, t_val = trade_totals[oid]
-        if t_qty - already >= leg.qty and t_val - prev_val > 0:
+        if t_qty - already == leg.qty and t_val - prev_val > 0:
             return t_val - prev_val, (already == 0)
     status_str = str(row.get("status") or "").strip().lower()
     row_qty = _safe_int(row.get("filledshares"))
-    if status_str == "complete" and row_qty - already >= leg.qty:
+    if status_str == "complete" and row_qty - already == leg.qty:
         px = _safe_paise(row.get("averageprice"))
         if px > 0 and row_qty * px - prev_val > 0:
             return row_qty * px - prev_val, (already == 0)
@@ -338,6 +347,22 @@ def _match_single_complete_sell_order(
     return None
 
 
+def _token_sell_match(
+    leg: LegPosition,
+    stats: tuple[int, int, frozenset[str]],
+) -> tuple[int, bool] | None:
+    tok_qty, tok_val, tok_oids = stats
+    if len(tok_oids) != 1 or tok_val <= 0:
+        return None
+    if leg.closed_exit_qty > 0:
+        if tok_qty - leg.closed_exit_qty != leg.qty or tok_val <= leg.closed_exit_value_paise:
+            return None
+        return tok_val - leg.closed_exit_value_paise, False
+    if tok_qty == leg.qty:
+        return tok_val, True
+    return None
+
+
 def _match_sell_for_leg(
     leg: LegPosition,
     orders: Sequence[Mapping[str, object]],
@@ -361,14 +386,7 @@ def _match_sell_for_leg(
     stats = sell_stats_by_tok.get(leg.contract.token)
     if stats is None:
         return _match_single_complete_sell_order(leg, orders, product_type=product_type)
-    tok_qty, tok_val, tok_oids = stats
-    if len(tok_oids) != 1:
-        return None
-    if leg.closed_exit_qty > 0:
-        if tok_qty - leg.closed_exit_qty != leg.qty or tok_val <= leg.closed_exit_value_paise:
-            return None
-        return tok_val - leg.closed_exit_value_paise, False
-    return ((tok_val // tok_qty) * leg.qty, True) if (tok_qty >= leg.qty and tok_val > 0) else None
+    return _token_sell_match(leg, stats)
 
 
 def _sl_cancel_variety(orders: Sequence[Mapping[str, object]], sl_oid: str) -> OrderVariety:
@@ -449,7 +467,7 @@ def _handle_flat_position_leg(
         exit_price_paise=cum_val // cum_qty if cum_qty > 0 else corroborated_px,
         exit_reason=ExitReason.MANUAL,
         sl_order_id=None,
-        exit_order_id=leg.exit_order_id,
+        exit_order_id=leg.exit_order_id or leg.sl_order_id,
         closed_exit_qty=cum_qty,
         closed_exit_value_paise=cum_val,
         exit_order_is_limit=False,
@@ -517,7 +535,7 @@ def reconcile_full_broker_snapshot(
 ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
     """Triple-source reconciliation: orderBook + tradeBook + position cross-check."""
     cfg = strategy_config or StrategyConfig()
-    costs = cost_config or CostConfig()
+    costs = cost_config or CostConfig.for_trade_date(date.fromisoformat(state.trade_date))
     netqty_by_tok, other_prod_tokens = _bfo_netqty_by_token(positions, product_type)
     trade_vwaps = _tradebook_vwap_by_order(trade_book, product_type=product_type)
     sell_stats_by_tok = _tradebook_sell_stats_by_token(trade_book, product_type=product_type)

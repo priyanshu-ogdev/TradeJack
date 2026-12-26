@@ -13,7 +13,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 _SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
@@ -198,6 +198,30 @@ def _has_weekday(start_d: date, end_d: date) -> bool:
     )
 
 
+def _login_candle_client(env_file: str) -> tuple[Any, str]:
+    b_cfg, _ = load_broker_config_from_env(env_file)
+    root_url = (
+        "https://apiconnect-v2.angelone.in"
+        if b_cfg.use_ipv6_endpoint
+        else "https://apiconnect.angelone.in"
+    )
+    smart_mod = importlib.import_module("SmartApi")
+    pyotp_mod = importlib.import_module("pyotp")
+    _harden_logzero()
+    SmartAPIBroker.reject_proxy_or_custom_ca_env()
+    client = smart_mod.SmartConnect(api_key=b_cfg.api_key, root=root_url)
+    SmartAPIBroker._disable_client_env_proxies(client)
+    _harden_logzero()
+    totp = pyotp_mod.TOTP(b_cfg.totp_secret).now()
+    try:
+        auth = client.generateSession(b_cfg.client_code, b_cfg.pin, totp)
+    except Exception as exc:  # noqa: BLE001 — scrub secrets before re-raising
+        raise RuntimeError(f"SmartAPI login error: {redact_secret_text(str(exc))}") from None
+    if not auth or not auth.get("status"):
+        raise RuntimeError("SmartAPI login failed while fetching Sensex history")
+    return client, b_cfg.client_code
+
+
 def fetch_sensex_history(
     start_date: date,
     end_date: date,
@@ -217,23 +241,7 @@ def fetch_sensex_history(
             f"Unsupported interval {interval!r}; expected one of {sorted(_CHUNK_DAYS_BY_INTERVAL)}"
         )
     chunk_days = _CHUNK_DAYS_BY_INTERVAL[norm_interval]
-    b_cfg, _ = load_broker_config_from_env(env_file)
-    root_url = (
-        "https://apiconnect-v2.angelone.in"
-        if b_cfg.use_ipv6_endpoint
-        else "https://apiconnect.angelone.in"
-    )
-    smart_mod = importlib.import_module("SmartApi")
-    pyotp_mod = importlib.import_module("pyotp")
-    _harden_logzero()
-    SmartAPIBroker.reject_proxy_or_custom_ca_env()
-    client = smart_mod.SmartConnect(api_key=b_cfg.api_key, root=root_url)
-    SmartAPIBroker._disable_client_env_proxies(client)
-    _harden_logzero()
-    totp = pyotp_mod.TOTP(b_cfg.totp_secret).now()
-    auth = client.generateSession(b_cfg.client_code, b_cfg.pin, totp)
-    if not auth or not auth.get("status"):
-        raise RuntimeError("SmartAPI login failed while fetching Sensex history")
+    client, client_code = _login_candle_client(env_file)
 
     rows_by_ts = _load_existing_rows(out_path) if merge else {}
     try:
@@ -259,7 +267,7 @@ def fetch_sensex_history(
             cur = chunk_end + timedelta(days=1)
     finally:
         with contextlib.suppress(Exception):
-            client.terminateSession(b_cfg.client_code)
+            client.terminateSession(client_code)
 
     _write_history_csv_atomic(out_path, rows_by_ts)
     return len(rows_by_ts)

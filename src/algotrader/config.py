@@ -208,33 +208,51 @@ class CostConfig:
     slippage_ticks: int = 1
 
     def __post_init__(self) -> None:
-        for val in (
-            self.brokerage_per_order_paise,
-            self.stt_sell_ppm,
-            self.exchange_txn_ppm,
-            self.sebi_turnover_ppm,
-            self.stamp_duty_buy_ppm,
-            self.gst_bps,
-            self.slippage_bps,
-            self.slippage_ticks,
+        for name, val in (
+            ("brokerage_per_order_paise", self.brokerage_per_order_paise),
+            ("stt_sell_ppm", self.stt_sell_ppm),
+            ("exchange_txn_ppm", self.exchange_txn_ppm),
+            ("sebi_turnover_ppm", self.sebi_turnover_ppm),
+            ("stamp_duty_buy_ppm", self.stamp_duty_buy_ppm),
+            ("gst_bps", self.gst_bps),
+            ("slippage_bps", self.slippage_bps),
+            ("slippage_ticks", self.slippage_ticks),
         ):
-            if val < 0:
-                raise ValueError("CostConfig rates and fees must be non-negative")
+            if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                raise ValueError(f"CostConfig.{name} must be a non-negative int, got {val!r}")
+        for name, val in (
+            ("stt_sell_ppm", self.stt_sell_ppm),
+            ("exchange_txn_ppm", self.exchange_txn_ppm),
+            ("sebi_turnover_ppm", self.sebi_turnover_ppm),
+            ("stamp_duty_buy_ppm", self.stamp_duty_buy_ppm),
+        ):
+            if val >= 1_000_000:
+                raise ValueError(f"CostConfig.{name} must be < 1_000_000 ppm, got {val}")
+        for name, val in (("gst_bps", self.gst_bps), ("slippage_bps", self.slippage_bps)):
+            if val >= 10_000:
+                raise ValueError(f"CostConfig.{name} must be < 10_000 bps, got {val}")
+
+    @staticmethod
+    def _statutory_stt_ppm(trade_date: date) -> int:
+        if trade_date >= date(2026, 4, 1):
+            return 1500
+        if trade_date >= date(2024, 10, 1):
+            return 1000
+        return 625
 
     @classmethod
     def for_trade_date(cls, trade_date: date) -> CostConfig:
-        """Return CostConfig with date-effective BSE txn & Budget 2026 STT schedule."""
+        """Return CostConfig with date-effective BSE txn & Finance Act STT schedule."""
         txn_ppm = 355 if trade_date >= date(2027, 1, 1) else 325
-        stt_ppm = 1500 if trade_date >= date(2026, 4, 1) else 1000
-        return cls(exchange_txn_ppm=txn_ppm, stt_sell_ppm=stt_ppm)
+        return cls(exchange_txn_ppm=txn_ppm, stt_sell_ppm=cls._statutory_stt_ppm(trade_date))
 
     def for_date(self, trade_date: date) -> CostConfig:
         """Apply date-effective statutory rates only to fields still at class defaults."""
         updates: dict[str, int] = {}
         if self.exchange_txn_ppm in (325, 355):
             updates["exchange_txn_ppm"] = 355 if trade_date >= date(2027, 1, 1) else 325
-        if self.stt_sell_ppm in (1000, 1500):
-            updates["stt_sell_ppm"] = 1500 if trade_date >= date(2026, 4, 1) else 1000
+        if self.stt_sell_ppm in (625, 1000, 1500):
+            updates["stt_sell_ppm"] = self._statutory_stt_ppm(trade_date)
         return replace(self, **updates) if updates else self
 
 

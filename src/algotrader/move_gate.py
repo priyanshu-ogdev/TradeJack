@@ -208,6 +208,10 @@ def compute_strangle_breakeven_metrics(
     """
     if spot_paise <= 0 or ce_price_paise < 0 or pe_price_paise < 0:
         return 0.0, 0.0
+    if round_trip_charges_paise > 0 and qty_per_leg <= 0:
+        raise ValueError("qty_per_leg must be > 0 when round_trip_charges_paise > 0")
+    if (ce_strike_paise > 0) != (pe_strike_paise > 0):
+        raise ValueError("ce_strike_paise and pe_strike_paise must be supplied together")
     chg_per_share = (
         round_trip_charges_paise / qty_per_leg
         if (round_trip_charges_paise > 0 and qty_per_leg > 0)
@@ -216,7 +220,7 @@ def compute_strangle_breakeven_metrics(
     total_prem = ce_price_paise + pe_price_paise + chg_per_share
     if ce_strike_paise > 0 and pe_strike_paise > 0:
         up_move = max(0.0, (ce_strike_paise - spot_paise) + total_prem)
-        dn_move = max(0.0, (spot_paise - pe_strike_paise) + total_prem)
+        dn_move = min(float(spot_paise), max(0.0, (spot_paise - pe_strike_paise) + total_prem))
         req_bps = (max(up_move, dn_move) * 10_000.0) / spot_paise
     else:
         req_bps = (total_prem * 10_000.0) / spot_paise
@@ -324,6 +328,8 @@ def _build_features(
     trade_d: date,
     or5: Bar5m,
     history: list[tuple[float, float, float, float, float]],
+    *,
+    holidays: frozenset[date] = BSE_TRADING_HOLIDAYS_2026_2027,
 ) -> tuple[float, ...]:
     _, prev_h, prev_l, prev_c, prev_rng_bps = history[-1]
     prev2_c = history[-2][3]
@@ -347,7 +353,7 @@ def _build_features(
         rv_5d / max(rv_20d, 1e-6),
         or5_rng_bps / max(rv_20d, 1e-6),
         prev_close_edge,
-        1.0 if is_sensex_weekly_expiry_day(trade_d) else 0.0,
+        1.0 if is_sensex_weekly_expiry_day(trade_d, holidays=holidays) else 0.0,
         1.0 if trade_d.weekday() == 0 else 0.0,
         1.0 if trade_d.weekday() == 4 else 0.0,
     )
@@ -360,6 +366,7 @@ def build_daily_samples(
     expiry_exit_hhmm: tuple[int, int] = (12, 0),
     regular_exit_hhmm: tuple[int, int] = (15, 10),
     min_history_bars: int = _MIN_COMPLETE_DAY_BARS,
+    holidays: frozenset[date] = BSE_TRADING_HOLIDAYS_2026_2027,
 ) -> list[DaySample]:
     """Build strictly causal 09:20 IST samples (excludes weekend/short special sessions).
 
@@ -380,7 +387,7 @@ def build_daily_samples(
             continue
         or5 = next((b for b in day_bars if (b.ts_ist.hour, b.ts_ist.minute) == (9, 15)), None)
         if or5 is not None and len(history) >= 20 and trade_d.weekday() not in skip_weekdays:
-            is_exp = is_sensex_weekly_expiry_day(trade_d)
+            is_exp = is_sensex_weekly_expiry_day(trade_d, holidays=holidays)
             exit_h, exit_m = expiry_exit_hhmm if is_exp else regular_exit_hhmm
             end_min = exit_h * 60 + exit_m
             # 5m bar starting at HH:MM ends 5 minutes later, so include start < end_min.
@@ -407,7 +414,7 @@ def build_daily_samples(
                         trade_date=trade_d,
                         weekday=trade_d.weekday(),
                         entry_spot=entry,
-                        features=_build_features(trade_d, or5, history),
+                        features=_build_features(trade_d, or5, history, holidays=holidays),
                         max_excursion_bps=max_exc,
                         range_bps=rng_bps,
                         net_close_abs_bps=net_abs,
@@ -551,8 +558,8 @@ def fit_logistic_l2(
     max_iter: int = 25,
 ) -> tuple[float, list[float]]:
     """Fit L2-regularized Logistic Regression via Armijo-damped Newton-Raphson."""
-    if not x_rows or len(x_rows) != len(y_vals) or l2_reg < 0.0:
-        raise ValueError("Invalid training arrays or negative l2_reg for fit_logistic_l2")
+    if not x_rows or len(x_rows) != len(y_vals) or not math.isfinite(l2_reg) or l2_reg < 0.0:
+        raise ValueError("Invalid training arrays or l2_reg for fit_logistic_l2")
     d = len(x_rows[0])
     n = len(x_rows)
     p_bar = min(max(sum(y_vals) / n, 1e-4), 1.0 - 1e-4)
@@ -1069,6 +1076,7 @@ def prepare_live_move_gate(
     max_history_age_days: int | None = None,
     expiry_exit_hhmm: tuple[int, int] = (12, 0),
     regular_exit_hhmm: tuple[int, int] = (15, 10),
+    holidays: frozenset[date] = BSE_TRADING_HOLIDAYS_2026_2027,
 ) -> PreparedMoveGate | None:
     """Fit logistic/ridge move-gate once pre-market strictly on completed days < trade_d."""
     if isinstance(threshold_bps, bool) or threshold_bps <= 0 or min_train_days < 1:
@@ -1093,6 +1101,7 @@ def prepare_live_move_gate(
         skip_weekdays=skip_weekdays,
         expiry_exit_hhmm=expiry_exit_hhmm,
         regular_exit_hhmm=regular_exit_hhmm,
+        holidays=holidays,
     )
     if len(samples) < min_train_days:
         return None
@@ -1171,6 +1180,7 @@ def score_live_day(
     l2_reg: float = 10.0,
     ridge_l2: float = 20.0,
     max_history_age_days: int | None = None,
+    holidays: frozenset[date] = BSE_TRADING_HOLIDAYS_2026_2027,
 ) -> LiveGateDecision:
     """Score today's 09:15-09:20 OR5 bar strictly against completed prior days."""
     if trade_d.weekday() in skip_weekdays:
@@ -1194,6 +1204,7 @@ def score_live_day(
         l2_reg=l2_reg,
         ridge_l2=ridge_l2,
         max_history_age_days=max_history_age_days,
+        holidays=holidays,
     )
     if prepared is None:
         return LiveGateDecision(

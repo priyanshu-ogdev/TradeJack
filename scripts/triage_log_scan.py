@@ -79,7 +79,7 @@ def scan_log_alerts(path: Path, *, max_recent: int = 20) -> tuple[Counter[str], 
                 for tag in set(matches):
                     if tag != "ALERT":
                         counts[tag] += 1
-                if not counts and "ALERT" in matches:
+                if set(matches) == {"ALERT"}:
                     counts["ALERT"] += 1
                 ts_m = _TS_RE.match(line)
                 ts = ts_m.group(1) if ts_m else "unknown_ts"

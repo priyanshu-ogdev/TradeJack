@@ -41,7 +41,8 @@ def _parse_tick_size_paise(raw_tick: object) -> int:
     if not math.isfinite(val) or val <= 0:
         return 5
     # Values < 1.0 represent rupees (0.05 -> 5 paise); >= 1.0 already represent paise.
-    return round(val * 100) if val < 1.0 else round(val)
+    rounded = round(val * 100) if val < 1.0 else round(val)
+    return rounded if rounded > 0 else 5
 
 
 def _infer_option_type(symbol: str) -> OptionType | None:
@@ -267,11 +268,19 @@ class SensexScripMaster:
         ce_ltp = ltp_by_token.get(base_ce.token, 0)
         pe_ltp = ltp_by_token.get(base_pe.token, 0)
         if ce_ltp <= 0 or pe_ltp <= 0:
+            if bid_ask_by_token is not None and max_spread_bps > 0:
+                raise LookupError("Missing live LTP quote for base strangle contracts")
             return base_ce, base_pe
 
+        base_ok = (
+            ce_ltp >= min_option_premium_paise
+            and pe_ltp >= min_option_premium_paise
+            and self._is_spread_acceptable(base_ce.token, bid_ask_by_token, max_spread_bps)
+            and self._is_spread_acceptable(base_pe.token, bid_ask_by_token, max_spread_bps)
+        )
         hi = max(ce_ltp, pe_ltp)
         skew_bps = (abs(ce_ltp - pe_ltp) * 10_000) // hi
-        if skew_bps <= max_skew_bps:
+        if base_ok and skew_bps <= max_skew_bps:
             return base_ce, base_pe
 
         ce_strikes = self._ce_strikes_by_expiry[expiry]
@@ -304,7 +313,7 @@ class SensexScripMaster:
             bid_ask_by_token=bid_ask_by_token,
             max_spread_bps=max_spread_bps,
         )
-        best_pair: tuple[OptionContract, OptionContract] = (base_ce, base_pe)
+        best_pair: tuple[OptionContract, OptionContract] | None = None
         best_score: tuple[int, int, int, int] | None = None
         for d_ce, inw_ce, cand_ce in ce_cands:
             for d_pe, inw_pe, cand_pe in pe_cands:
@@ -317,6 +326,8 @@ class SensexScripMaster:
                 if best_score is None or score < best_score:
                     best_score = score
                     best_pair = (cand_ce, cand_pe)
+        if best_pair is None:
+            raise LookupError("No strangle pair passes premium/spread filters")
         return best_pair
 
     @staticmethod
@@ -325,7 +336,7 @@ class SensexScripMaster:
         bid_ask_by_token: Mapping[str, tuple[int, int]] | None,
         max_spread_bps: int,
     ) -> bool:
-        if bid_ask_by_token is None or max_spread_bps <= 0 or not bid_ask_by_token:
+        if bid_ask_by_token is None or max_spread_bps <= 0:
             return True
         ba = bid_ask_by_token.get(token)
         if ba is None:
@@ -333,8 +344,7 @@ class SensexScripMaster:
         bid, ask = ba
         if bid <= 0 or ask <= 0 or ask < bid:
             return False
-        mid = (bid + ask) // 2
-        return mid > 0 and ((ask - bid) * 10_000) // mid <= max_spread_bps
+        return (ask - bid) * 20_000 <= max_spread_bps * (bid + ask)
 
     @staticmethod
     def _otm_candidates(

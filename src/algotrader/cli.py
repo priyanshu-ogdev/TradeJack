@@ -737,6 +737,10 @@ def _handle_startup_kill_switch(
     if not runner._risk.is_kill_switch_active(force=True):
         return False
     logger.warning("KILL_SWITCH active at startup; unwinding and aborting session start")
+    if runner._reconcile_needed:
+        runner.health.record_alert("STARTUP_KILL_SWITCH_RECONCILE_NEEDED")
+        logger.error("Startup reconcile incomplete; refusing blind squareoff while ambiguous")
+        return True
     sq_state, sq_int = runner._engine.force_squareoff(runner.state, ExitReason.KILL_SWITCH)
     if sq_int:
         runner._dispatch_resilient(sq_state, sq_int, time.monotonic_ns())
@@ -787,7 +791,12 @@ def _run_session_loop(
             break
         stop_event.wait(0.05)
     _drain_exit_pending_grace(runner, stop_event)
-    if args.squareoff_on_exit and runner.state.phase is not StranglePhase.HALTED:
+    if (
+        args.squareoff_on_exit
+        and runner.state.phase is not StranglePhase.HALTED
+        and not runner._reconcile_needed
+        and not runner._risk.is_kill_switch_active(force=True)
+    ):
         sq_state, sq_int = runner._engine.force_squareoff(runner.state, ExitReason.MANUAL)
         if sq_int:
             runner._dispatch_resilient(sq_state, sq_int, time.monotonic_ns())
@@ -1155,7 +1164,8 @@ def _run_tax_report(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
     summary = ledger.summarize_fy(fy, mode=eff_mode)
-    refused_mixed_export = bool(args.export_csv and len(mixed_modes) > 1 and args.mode is None)
+    has_non_live = any(m != "LIVE" for m in mixed_modes)
+    refused_mixed_export = bool(args.export_csv and args.mode is None and has_non_live)
     if args.export_csv and corrupt == 0 and not refused_mixed_export:
         ledger.export_csv(args.export_csv, fy=fy, mode=eff_mode)
     print(
@@ -1167,10 +1177,12 @@ def _run_tax_report(args: argparse.Namespace) -> int:
         f"sell_prem_inr={summary.option_sell_premium_paise / 100:.2f}"
     )
     if refused_mixed_export:
-        print(
-            "error=MIXED_LEDGER_MODES_EXPORT_REFUSED pass --mode LIVE, PAPER, or ALL",
-            file=sys.stderr,
+        reason = (
+            "MIXED_LEDGER_MODES_EXPORT_REFUSED"
+            if len(mixed_modes) > 1
+            else "NON_LIVE_LEDGER_EXPORT_REFUSED"
         )
+        print(f"error={reason} pass --mode LIVE, PAPER, or ALL", file=sys.stderr)
         return 2
     if corrupt > 0:
         print(f"error=CORRUPT_LEDGER_LINES count={corrupt}", file=sys.stderr)

@@ -5,14 +5,10 @@ from dataclasses import dataclass
 from datetime import date
 
 from algotrader.config import CostConfig
-from algotrader.costs import (
-    compute_order_charges_breakdown,
-    compute_sl_limit_paise,
-    round_to_tick,
-)
+from algotrader.costs import compute_sl_limit_paise, round_to_tick
 from algotrader.dynamic_entry import DynamicEntryConfig, compute_buy_stop_prices
-from algotrader.models import OptionType, Side
-from algotrader.sizing import compute_total_buy_cost_paise
+from algotrader.models import OptionType
+from algotrader.sizing import compute_total_buy_cost_paise, compute_total_sell_cost_paise
 
 _INV_SQRT_2 = 1.0 / math.sqrt(2.0)
 _INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
@@ -30,8 +26,10 @@ def _norm_pdf(x: float) -> float:
     return _INV_SQRT_2PI * math.exp(-0.5 * x * x)
 
 
-def default_sensex_lot_size(trade_d: date) -> int:
-    """Return statutory BSE Sensex option lot size by trade date (20 -> 25 from 07JAN2027)."""
+def default_sensex_lot_size(trade_d: date, *, expiry_date: date | None = None) -> int:
+    """Return statutory BSE Sensex option lot size (20 -> 25 from 07JAN2027 expiry)."""
+    if expiry_date is not None:
+        return 25 if expiry_date >= date(2027, 1, 7) else 20
     return 25 if trade_d >= date(2027, 1, 1) else 20
 
 
@@ -219,10 +217,8 @@ def solve_black76_iv(
     lo, hi = _MIN_IV, _MAX_IV
     p_lo = black76_price(forward, strike, t, lo, option_type, rate=rate)
     p_hi = black76_price(forward, strike, t, hi, option_type, rate=rate)
-    if market_price <= p_lo:
-        return lo
-    if market_price >= p_hi:
-        return hi
+    if market_price < p_lo - 1e-5 or market_price > p_hi + 1e-5:
+        return None
     for _ in range(60):
         mid = 0.5 * (lo + hi)
         p_mid = black76_price(forward, strike, t, mid, option_type, rate=rate)
@@ -243,19 +239,7 @@ def _sell_charges_paise(
     costs: CostConfig,
 ) -> int:
     """O(1) sell-side charge computation matching per-slice flat brokerage."""
-    if qty <= 0 or price_paise <= 0:
-        return 0
-    max_slice_qty = (freeze_qty // lot_size) * lot_size
-    if max_slice_qty <= 0:
-        raise ValueError(f"freeze_qty ({freeze_qty}) must be >= lot_size ({lot_size})")
-    full_slices, rem_qty = divmod(qty, max_slice_qty)
-    total = 0
-    if full_slices > 0:
-        bd_full = compute_order_charges_breakdown(Side.SELL, max_slice_qty * price_paise, costs)
-        total += full_slices * bd_full.total_paise
-    if rem_qty > 0:
-        bd_rem = compute_order_charges_breakdown(Side.SELL, rem_qty * price_paise, costs)
-        total += bd_rem.total_paise
+    _, total = compute_total_sell_cost_paise(qty, price_paise, lot_size, freeze_qty, costs)
     return total
 
 
@@ -294,7 +278,7 @@ def _solve_post_charge_breakeven(
     needed_intrinsic = lo
     if is_upper:
         return strike_paise + needed_intrinsic
-    if needed_intrinsic > strike_paise:
+    if needed_intrinsic >= strike_paise:
         return None
     return strike_paise - needed_intrinsic
 
@@ -309,8 +293,12 @@ def _validate_sl_and_contract(
 ) -> None:
     if lot_size <= 0 or tick_size_paise <= 0 or freeze_qty < lot_size:
         raise ValueError("Require lot_size > 0, tick_size_paise > 0, and freeze_qty >= lot_size")
-    if not math.isfinite(sl_pct) or not (0.0 < sl_pct < 1.0):
-        raise ValueError(f"sl_pct must be finite in (0, 1), got {sl_pct}")
+    if (
+        not math.isfinite(sl_pct)
+        or not (0.0 < sl_pct < 1.0)
+        or not (1 <= round(sl_pct * 10_000) < 10_000)
+    ):
+        raise ValueError(f"sl_pct must be finite in (0, 1) within [1, 9999] bps, got {sl_pct}")
     if not (0 <= sl_limit_buffer_bps < 10_000) or sl_limit_min_ticks < 1:
         raise ValueError("Require 0 <= sl_limit_buffer_bps < 10000 and sl_limit_min_ticks >= 1")
 
@@ -333,8 +321,14 @@ def _strangle_greeks_summary(
     qty_per_leg: int,
     t_years: float,
     rate: float,
+    forward_paise: int | None = None,
 ) -> tuple[float | None, float | None, float | None, float | None, float | None, float | None]:
-    fwd = spot_paise / 100.0
+    t_eff = max(t_years, _MIN_T_YEARS)
+    fwd = (
+        forward_paise / 100.0
+        if forward_paise is not None and forward_paise > 0
+        else (spot_paise / 100.0) * math.exp(rate * t_eff)
+    )
     k_ce = ce_strike_paise / 100.0
     k_pe = pe_strike_paise / 100.0
     ce_iv = solve_black76_iv(ce_price_paise / 100.0, fwd, k_ce, t_years, OptionType.CE, rate=rate)
@@ -503,6 +497,8 @@ def compute_midtrade_snapshot(
     trail_activate_pct: float | None = None,
     stagnation_max_loss_bps: int = 1500,
     stagnation_max_profit_bps: int = 1500,
+    ce_ltp_paise: int | None = None,
+    pe_ltp_paise: int | None = None,
 ) -> MidTradeSnapshot:
     """Compute live mid-trade net liquidation P&L, SL gap risk, TP, trail & stagnation band."""
     _validate_sl_and_contract(
@@ -514,12 +510,22 @@ def compute_midtrade_snapshot(
         raise ValueError("entry prices must be positive")
     if ce_mark_paise < 0 or pe_mark_paise < 0:
         raise ValueError("mark prices must be non-negative")
-    if tp_multiplier is not None and (not math.isfinite(tp_multiplier) or tp_multiplier <= 1.0):
-        raise ValueError("tp_multiplier must be finite > 1.0")
-    if trail_activate_pct is not None and (
-        not math.isfinite(trail_activate_pct) or trail_activate_pct <= 0.0
+    eff_ce_ltp = ce_mark_paise if ce_ltp_paise is None else ce_ltp_paise
+    eff_pe_ltp = pe_mark_paise if pe_ltp_paise is None else pe_ltp_paise
+    if eff_ce_ltp < 0 or eff_pe_ltp < 0:
+        raise ValueError("LTP prices must be non-negative")
+    if tp_multiplier is not None and (
+        not math.isfinite(tp_multiplier)
+        or tp_multiplier <= 1.0
+        or round(tp_multiplier * 10_000) <= 10_000
     ):
-        raise ValueError("trail_activate_pct must be finite > 0.0")
+        raise ValueError("tp_multiplier must be finite > 1.0 (> 10000 bps)")
+    if trail_activate_pct is not None and (
+        not math.isfinite(trail_activate_pct)
+        or trail_activate_pct <= 0.0
+        or round(trail_activate_pct * 10_000) < 1
+    ):
+        raise ValueError("trail_activate_pct must be finite >= 1 bps")
     if stagnation_max_loss_bps < 0 or stagnation_max_profit_bps < 0:
         raise ValueError("stagnation bps bounds must be non-negative")
 
@@ -536,7 +542,7 @@ def compute_midtrade_snapshot(
     est_sell_chg = ce_sell_chg + pe_sell_chg
     gross = (ce_mark_paise - ce_entry_paise + pe_mark_paise - pe_entry_paise) * qty_per_leg
     net_liq = gross - ce_buy_chg - pe_buy_chg - est_sell_chg
-    cur_val = (ce_mark_paise + pe_mark_paise) * qty_per_leg
+    cur_val = (eff_ce_ltp + eff_pe_ltp) * qty_per_leg
     pnl_bps = ((cur_val - entry_cost) * 10_000) // entry_cost if entry_cost > 0 else 0
 
     sl_bps = round(sl_pct * 10_000)
@@ -581,6 +587,16 @@ def compute_midtrade_snapshot(
     )
 
 
+def _validate_preview_args(
+    current_ltp_paise: int, tick_size_paise: int, dip_pcts: tuple[float, ...]
+) -> None:
+    if current_ltp_paise <= 0 or tick_size_paise <= 0:
+        raise ValueError("current_ltp_paise and tick_size_paise must be positive")
+    for dip in dip_pcts:
+        if not math.isfinite(dip) or not (0.0 <= dip < 100.0):
+            raise ValueError(f"dip_pct must be finite in [0, 100), got {dip}")
+
+
 def compute_dynamic_buy_stop_preview(
     current_ltp_paise: int,
     cfg: DynamicEntryConfig,
@@ -589,27 +605,33 @@ def compute_dynamic_buy_stop_preview(
     dip_pcts: tuple[float, ...] = (0.0, 5.0, 10.0, 20.0, 30.0),
 ) -> tuple[DynamicStopStep, ...]:
     """Preview downward-ratcheting BUY STOPLOSS_LIMIT levels honoring step_ticks & floor rules."""
-    if current_ltp_paise <= 0 or tick_size_paise <= 0:
-        raise ValueError("current_ltp_paise and tick_size_paise must be positive")
-    for dip in dip_pcts:
-        if not math.isfinite(dip) or not (0.0 <= dip < 100.0):
-            raise ValueError(f"dip_pct must be finite in [0, 100), got {dip}")
+    _validate_preview_args(current_ltp_paise, tick_size_paise, dip_pcts)
     steps: list[DynamicStopStep] = []
     lowest_seen = 0
     armed_trigger: int | None = None
     armed_limit: int | None = None
+    cancelled = False
     step_paise = cfg.step_ticks * tick_size_paise
     for dip in dip_pcts:
-        dip_px = round_to_tick(
-            max(tick_size_paise, round(current_ltp_paise * (1.0 - dip / 100.0))),
-            tick_size_paise,
-            "down",
+        dip_px = (
+            current_ltp_paise
+            if dip == 0.0
+            else round_to_tick(
+                max(tick_size_paise, round(current_ltp_paise * (1.0 - dip / 100.0))),
+                tick_size_paise,
+                "down",
+            )
         )
-        lowest_seen = dip_px if lowest_seen <= 0 else min(lowest_seen, dip_px)
+        if cancelled:
+            steps.append(DynamicStopStep(dip, lowest_seen, None, None, "CANCELLED"))
+            continue
         if dip_px < cfg.min_entry_price_paise:
-            if cfg.cancel_on_floor_breach or armed_trigger is None:
+            if cfg.cancel_on_floor_breach and armed_trigger is not None:
                 armed_trigger = None
                 armed_limit = None
+                cancelled = True
+                steps.append(DynamicStopStep(dip, lowest_seen, None, None, "BELOW_FLOOR"))
+            elif armed_trigger is None:
                 steps.append(DynamicStopStep(dip, lowest_seen, None, None, "BELOW_FLOOR"))
             else:
                 steps.append(
@@ -618,6 +640,7 @@ def compute_dynamic_buy_stop_preview(
                     )
                 )
             continue
+        lowest_seen = dip_px if lowest_seen <= 0 else min(lowest_seen, dip_px)
         prices = compute_buy_stop_prices(lowest_seen, tick_size_paise, cfg)
         if prices is None:
             steps.append(
@@ -625,6 +648,11 @@ def compute_dynamic_buy_stop_preview(
             )
             continue
         trig, lim = prices
+        if trig <= dip_px:
+            steps.append(
+                DynamicStopStep(dip, lowest_seen, armed_trigger, armed_limit, "TRIGGER_BELOW_LTP")
+            )
+            continue
         if armed_trigger is None or trig <= armed_trigger - step_paise:
             armed_trigger, armed_limit = trig, lim
             status = "ARMED"

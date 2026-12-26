@@ -25,6 +25,7 @@ from algotrader.move_gate import (  # noqa: E402
     is_sensex_weekly_expiry_day,
 )
 from algotrader.runtime import now_ist_datetime  # noqa: E402
+from algotrader.sizing import compute_total_sell_cost_paise  # noqa: E402
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -104,17 +105,40 @@ def main() -> int:
     is_exp = is_sensex_weekly_expiry_day(trade_d)
     hard_exit = "12:00:00 IST" if is_exp else "15:10:00 IST"
     exp_bps = args.expected_exc_bps if args.expected_exc_bps is not None else 0.0
-    strangle_bps, be_ratio = compute_strangle_breakeven_metrics(
-        spot_p,
-        ce_p,
-        pe_p,
-        exp_bps,
-        ce_strike_paise=k_ce_p,
-        pe_strike_paise=k_pe_p,
-        round_trip_charges_paise=card.total_buy_charges_paise * 2,
-        qty_per_leg=card.qty_per_leg,
+    req_cands = [v for v in (card.required_up_bps, card.required_down_bps) if v is not None]
+    if req_cands:
+        strangle_bps = max(req_cands)
+    else:
+        day_costs = CostConfig.for_trade_date(trade_d)
+        _, ce_sell_chg = compute_total_sell_cost_paise(
+            card.qty_per_leg, ce_p, lot_size, args.freeze_qty, day_costs
+        )
+        _, pe_sell_chg = compute_total_sell_cost_paise(
+            card.qty_per_leg, pe_p, lot_size, args.freeze_qty, day_costs
+        )
+        strangle_bps = compute_strangle_breakeven_metrics(
+            spot_p,
+            ce_p,
+            pe_p,
+            exp_bps,
+            ce_strike_paise=k_ce_p,
+            pe_strike_paise=k_pe_p,
+            round_trip_charges_paise=card.total_buy_charges_paise + ce_sell_chg + pe_sell_chg,
+            qty_per_leg=card.qty_per_leg,
+        )[0]
+    be_ratio_s = (
+        f"{strangle_bps / exp_bps:.2f}"
+        if (
+            args.expected_exc_bps is not None
+            and exp_bps > 0.0
+            and card.lower_breakeven_paise is not None
+        )
+        else (
+            "n/a (lower_be unreachable)"
+            if (args.expected_exc_bps is not None and exp_bps > 0.0)
+            else "n/a"
+        )
     )
-    be_ratio_s = f"{be_ratio:.2f}" if args.expected_exc_bps is not None else "n/a"
     print(f"date={card.trade_date} expiry_day={is_exp} hard_exit={hard_exit}")
     print(f"qty={card.qty_per_leg}/leg (lot={card.lot_size}) slices={list(card.ce_slices)}")
     print(
@@ -135,12 +159,12 @@ def main() -> int:
         f"full_wipeout_inr={card.full_wipeout_loss_paise / 100:.2f}"
     )
     up_s = (
-        f"{card.upper_breakeven_paise / 100:.2f} (+{card.required_up_bps:.1f} bps)"
+        f"{card.upper_breakeven_paise / 100:.2f} ({card.required_up_bps:+.1f} bps)"
         if card.upper_breakeven_paise is not None and card.required_up_bps is not None
         else "n/a"
     )
     dn_s = (
-        f"{card.lower_breakeven_paise / 100:.2f} (-{card.required_down_bps:.1f} bps)"
+        f"{card.lower_breakeven_paise / 100:.2f} ({-card.required_down_bps:+.1f} bps)"
         if card.lower_breakeven_paise is not None and card.required_down_bps is not None
         else "n/a"
     )
@@ -150,7 +174,7 @@ def main() -> int:
     ce_iv_s = f"{card.ce_iv:.1%}" if card.ce_iv is not None else "n/a"
     pe_iv_s = f"{card.pe_iv:.1%}" if card.pe_iv is not None else "n/a"
     delta_s = f"{card.net_delta:+.3f}" if card.net_delta is not None else "n/a"
-    gamma_s = f"{card.net_gamma:.5f}" if card.net_gamma is not None else "n/a"
+    gamma_s = f"{card.net_gamma:.6f}" if card.net_gamma is not None else "n/a"
     vega_s = (
         f"{card.net_vega_per_1pct_inr:+.2f}" if card.net_vega_per_1pct_inr is not None else "n/a"
     )

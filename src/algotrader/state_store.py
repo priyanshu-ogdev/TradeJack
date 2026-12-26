@@ -677,7 +677,9 @@ def _reconcile_complete_exit_row(
             closed_exit_qty=cum_qty,
             closed_exit_value_paise=cum_val,
             sl_order_id=None if is_sl else leg.sl_order_id,
+            sl_tag="" if is_sl else leg.sl_tag,
             exit_order_id=None if not is_sl else leg.exit_order_id,
+            exit_tag="" if not is_sl else leg.exit_tag,
             exit_order_is_limit=False if not is_sl else leg.exit_order_is_limit,
             exit_order_sent_ns=-1 if not is_sl else leg.exit_order_sent_ns,
             # Reset per-order cumulative trackers when retiring a finished partial order ID.
@@ -728,6 +730,7 @@ def _reconcile_cancelled_exit_row(
             replace(
                 leg,
                 sl_order_id=None,
+                sl_tag="",
                 sl_filled_qty=0,
                 sl_filled_value_paise=0,
                 pending_cancel_order_id=None
@@ -738,6 +741,7 @@ def _reconcile_cancelled_exit_row(
             else replace(
                 leg,
                 exit_order_id=None,
+                exit_tag="",
                 exit_order_is_limit=False,
                 exit_order_sent_ns=-1,
                 exit_filled_qty=0,
@@ -792,7 +796,9 @@ def _reconcile_cancelled_exit_row(
         closed_exit_qty=cum_qty,
         closed_exit_value_paise=cum_val,
         sl_order_id=None if is_sl else leg.sl_order_id,
+        sl_tag="" if is_sl else leg.sl_tag,
         exit_order_id=None if not is_sl else leg.exit_order_id,
+        exit_tag="" if not is_sl else leg.exit_tag,
         exit_order_is_limit=False if not is_sl else leg.exit_order_is_limit,
         exit_order_sent_ns=-1 if not is_sl else leg.exit_order_sent_ns,
         # Reset per-order cumulative trackers when retiring a cancelled partial order ID.
@@ -974,16 +980,31 @@ def _reconcile_leg(
     unbooked_sl = max(0, sl_filled - leg.sl_filled_qty)
     unbooked_exit = max(0, exit_filled - leg.exit_filled_qty)
     unbooked_total = unbooked_sl + unbooked_exit
-    if (sl_done and exit_done and unbooked_total == 0) or unbooked_total > leg.qty:
+    if (sl_done and exit_done and (unbooked_total == 0 or sl_filled == 0 or exit_filled == 0)) or (
+        unbooked_total > leg.qty
+    ):
         return leg, [], 0, 0, "DOUBLE_FILL_DETECTED"
 
     if reset_monotonic_timers:
         # Reset monotonic timers ONLY after restart/reboot (never on in-process periodic reconcile).
         cancel_ns = -1 if leg.pending_cancel_sent_ns >= 0 else leg.pending_cancel_sent_ns
         exit_ns = -1 if leg.exit_order_sent_ns >= 0 else leg.exit_order_sent_ns
+        pend_oid = leg.pending_cancel_order_id
+        if pend_oid is not None and leg.status is not LegStatus.CLOSED:
+            pend_row = orders_by_id.get(pend_oid)
+            pend_st = str(pend_row.get("status") or "").strip().lower() if pend_row else ""
+            if pend_st in (
+                "open",
+                "trigger pending",
+                "after market order req received",
+                "validation pending",
+            ):
+                pend_oid = None
+                cancel_ns = -1
         leg = replace(
             leg,
             sl_breached_ts_ns=-1,
+            pending_cancel_order_id=pend_oid,
             pending_cancel_sent_ns=cancel_ns,
             exit_order_sent_ns=exit_ns,
         )
@@ -1074,23 +1095,7 @@ def _handle_orphan_legs(
         and pe_leg.qty == 0
     ):
         ce_leg = replace(ce_leg, exit_reason=ExitReason.ORPHAN_UNWIND)
-        cancel = (
-            [
-                OrderIntent(
-                    intent_type=IntentType.CANCEL_ORDER,
-                    leg_side=OptionType.CE,
-                    contract=ce_leg.contract,
-                    transaction_type=Side.BUY,
-                    variety=OrderVariety.NORMAL,
-                    order_type=OrderType.LIMIT,
-                    qty=ce_leg.qty,
-                    order_id=ce_leg.entry_order_id,
-                    reason=ExitReason.ORPHAN_UNWIND,
-                )
-            ]
-            if ce_leg.entry_order_id
-            else []
-        )
+        cancel = _build_orphan_entry_cancel(ce_leg, OptionType.CE, strategy_config, orders_by_id)
         return ce_leg, pe_leg, cancel, pe_intents
     if (
         pe_leg.status is LegStatus.ENTRY_PENDING
@@ -1098,25 +1103,41 @@ def _handle_orphan_legs(
         and ce_leg.qty == 0
     ):
         pe_leg = replace(pe_leg, exit_reason=ExitReason.ORPHAN_UNWIND)
-        cancel = (
-            [
-                OrderIntent(
-                    intent_type=IntentType.CANCEL_ORDER,
-                    leg_side=OptionType.PE,
-                    contract=pe_leg.contract,
-                    transaction_type=Side.BUY,
-                    variety=OrderVariety.NORMAL,
-                    order_type=OrderType.LIMIT,
-                    qty=pe_leg.qty,
-                    order_id=pe_leg.entry_order_id,
-                    reason=ExitReason.ORPHAN_UNWIND,
-                )
-            ]
-            if pe_leg.entry_order_id
-            else []
-        )
+        cancel = _build_orphan_entry_cancel(pe_leg, OptionType.PE, strategy_config, orders_by_id)
         return ce_leg, pe_leg, ce_intents, cancel
     return ce_leg, pe_leg, ce_intents, pe_intents
+
+
+def _build_orphan_entry_cancel(
+    leg: LegPosition,
+    leg_side: OptionType,
+    strategy_config: StrategyConfig,
+    orders_by_id: Mapping[str, Mapping[str, object]],
+) -> list[OrderIntent]:
+    if not leg.entry_order_id:
+        return []
+    row = orders_by_id.get(leg.entry_order_id)
+    if row is not None:
+        variety = _sl_variety_from_row(row)
+    elif strategy_config.entry_mode == "dynamic_buy_stop":
+        variety = OrderVariety.STOPLOSS
+    else:
+        variety = OrderVariety.NORMAL
+    return [
+        OrderIntent(
+            intent_type=IntentType.CANCEL_ORDER,
+            leg_side=leg_side,
+            contract=leg.contract,
+            transaction_type=Side.BUY,
+            variety=variety,
+            order_type=(
+                OrderType.STOPLOSS_LIMIT if variety is OrderVariety.STOPLOSS else OrderType.LIMIT
+            ),
+            qty=leg.qty,
+            order_id=leg.entry_order_id,
+            reason=ExitReason.ORPHAN_UNWIND,
+        )
+    ]
 
 
 def _resolve_reconciled_phase(

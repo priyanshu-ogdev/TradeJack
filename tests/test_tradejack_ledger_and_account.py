@@ -229,6 +229,21 @@ def test_cli_tax_report_command(tmp_path: Path, capsys: pytest.CaptureFixture[st
     )
     ledger.record_strangle_state(state, CostConfig(), mode="PAPER")
 
+    rc_refused = cli.main(
+        [
+            "tax-report",
+            "--ledger",
+            str(ledger_path),
+            "--fy",
+            "FY2026-27",
+            "--export-csv",
+            str(export_path),
+        ]
+    )
+    assert rc_refused == 2
+    assert not export_path.exists()
+    capsys.readouterr()
+
     rc = cli.main(
         [
             "tax-report",
@@ -236,6 +251,8 @@ def test_cli_tax_report_command(tmp_path: Path, capsys: pytest.CaptureFixture[st
             str(ledger_path),
             "--fy",
             "FY2026-27",
+            "--mode",
+            "PAPER",
             "--export-csv",
             str(export_path),
         ]

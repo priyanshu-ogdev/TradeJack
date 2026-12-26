@@ -126,14 +126,14 @@ def _leg_to_entry(
     base_sell_ord = 1 if sell_turnover > 0 else 0
     extra_orders = max(0, buy_cnt - base_buy_ord) + max(0, sell_cnt - base_sell_ord)
     extra_brok = extra_orders * costs.brokerage_per_order_paise
-    extra_gst = (extra_brok * costs.gst_bps) // 10_000
 
     brokerage = buy_bd.brokerage_paise + sell_bd.brokerage_paise + extra_brok
     stt = buy_bd.stt_paise + sell_bd.stt_paise
     exch = buy_bd.exchange_fee_paise + sell_bd.exchange_fee_paise
     sebi = buy_bd.sebi_fee_paise + sell_bd.sebi_fee_paise
     stamp = buy_bd.stamp_duty_paise + sell_bd.stamp_duty_paise
-    gst = buy_bd.gst_paise + sell_bd.gst_paise + extra_gst
+    # Compute GST once on the combined taxable fee base to avoid split-order floor drift.
+    gst = ((brokerage + exch + sebi) * costs.gst_bps) // 10_000
     total_charges = brokerage + stt + exch + sebi + stamp + gst
     gross_pnl = sell_turnover - buy_turnover
 
@@ -208,6 +208,20 @@ def _validate_and_build_entry(data: object) -> LedgerEntry:
         val = data.get(key)
         if not isinstance(val, int) or isinstance(val, bool):
             raise TypeError(f"Ledger field {key!r} must be int")
+    if data["qty"] <= 0 or data["entry_price_paise"] < 0 or data["exit_price_paise"] < 0:
+        raise ValueError("Ledger qty must be > 0 and prices must be >= 0")
+    charge_sum = (
+        data["brokerage_paise"]
+        + data["stt_paise"]
+        + data["exchange_fee_paise"]
+        + data["sebi_fee_paise"]
+        + data["stamp_duty_paise"]
+        + data["gst_paise"]
+    )
+    if charge_sum != data["total_charges_paise"]:
+        raise ValueError("Ledger total_charges_paise does not match component sum")
+    if data["net_pnl_paise"] != data["gross_pnl_paise"] - data["total_charges_paise"]:
+        raise ValueError("Ledger net_pnl_paise does not match gross_pnl_paise - total_charges")
     return LedgerEntry(**data)
 
 

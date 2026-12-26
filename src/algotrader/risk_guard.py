@@ -332,6 +332,8 @@ class DailyRiskGuard:
         trades_today: int,
         combined_premium_paise: int,
     ) -> bool:
+        if trades_today < 0 or combined_premium_paise <= 0:
+            return False
         if self.is_kill_switch_active():
             return False
         if self.is_daily_loss_breached(net_realized_pnl_paise):

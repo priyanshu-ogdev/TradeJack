@@ -245,7 +245,7 @@ class DynamicBuyWatchEngine:
                 order_id=watch.order_id,
                 reason=reason,
             )
-            if confirm_immediately:
+            if confirm_immediately and watch.filled_qty <= 0:
                 return (
                     replace(
                         watch,
@@ -401,18 +401,25 @@ class DynamicBuyWatchEngine:
         if watch.status is WatchStatus.FILLED:
             return watch
         if update.status is OrderStatus.OPEN:
+            new_qty = max(watch.filled_qty, update.filled_qty)
+            accept_avg = update.avg_price_paise > 0 and (
+                update.filled_qty >= watch.filled_qty or watch.avg_fill_paise <= 0
+            )
+            eff_avg = update.avg_price_paise if accept_avg else watch.avg_fill_paise
             new_val = (
-                max(watch.filled_value_paise, update.filled_qty * update.avg_price_paise)
-                if update.filled_qty > 0 and update.avg_price_paise > 0
-                else watch.filled_value_paise
+                new_qty * eff_avg
+                if accept_avg and new_qty > 0
+                else (
+                    max(watch.filled_value_paise, new_qty * eff_avg)
+                    if new_qty > 0 and eff_avg > 0
+                    else watch.filled_value_paise
+                )
             )
             return replace(
                 watch,
                 order_triggered=True,
-                filled_qty=max(watch.filled_qty, update.filled_qty),
-                avg_fill_paise=(
-                    update.avg_price_paise if update.avg_price_paise > 0 else watch.avg_fill_paise
-                ),
+                filled_qty=new_qty,
+                avg_fill_paise=eff_avg,
                 filled_value_paise=new_val,
             )
         if update.status is OrderStatus.COMPLETE or (
@@ -421,15 +428,14 @@ class DynamicBuyWatchEngine:
             eff_qty = max(watch.filled_qty, update.filled_qty)
             if update.filled_qty > watch.filled_qty and update.avg_price_paise <= 0:
                 return watch
-            eff_avg = update.avg_price_paise if update.avg_price_paise > 0 else watch.avg_fill_paise
+            accept_avg = update.avg_price_paise > 0 and (
+                update.filled_qty >= watch.filled_qty or watch.avg_fill_paise <= 0
+            )
+            eff_avg = update.avg_price_paise if accept_avg else watch.avg_fill_paise
             if (eff_qty > 0 or update.status is OrderStatus.COMPLETE) and eff_avg <= 0:
                 return watch
             qty = eff_qty if eff_qty > 0 else watch.qty
-            new_val = (
-                max(watch.filled_value_paise, qty * eff_avg)
-                if eff_avg > 0
-                else watch.filled_value_paise
-            )
+            new_val = qty * eff_avg if eff_avg > 0 else watch.filled_value_paise
             return replace(
                 watch,
                 status=WatchStatus.FILLED,

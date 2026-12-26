@@ -77,12 +77,9 @@ def _with_watch(pair: DynamicPairState, s: OptionType, w: LegEntryWatch) -> Dyna
 def _spread_too_wide(tick: Tick, max_spread_bps: int) -> bool:
     if max_spread_bps <= 0 or tick.bid_paise <= 0 or tick.ask_paise <= 0:
         return False
-    mid = (tick.bid_paise + tick.ask_paise) // 2
-    return (
-        tick.ask_paise < tick.bid_paise
-        or mid <= 0
-        or ((tick.ask_paise - tick.bid_paise) * 10_000) // mid > max_spread_bps
-    )
+    return tick.ask_paise < tick.bid_paise or (
+        tick.ask_paise - tick.bid_paise
+    ) * 20_000 > max_spread_bps * (tick.bid_paise + tick.ask_paise)
 
 
 def _derive_status(
@@ -92,8 +89,19 @@ def _derive_status(
     reason: str,
     *,
     orphan_on_pending: bool = False,
+    ce_filled_qty: int = 0,
+    pe_filled_qty: int = 0,
+    ce_target_qty: int = 0,
+    pe_target_qty: int = 0,
 ) -> tuple[PairStatus, str]:
     if ce_s is WatchStatus.FILLED and pe_s is WatchStatus.FILLED:
+        partial_mismatch = ce_filled_qty != pe_filled_qty and (
+            (ce_target_qty == pe_target_qty and ce_target_qty > 0)
+            or (ce_target_qty > 0 and ce_filled_qty < ce_target_qty)
+            or (pe_target_qty > 0 and pe_filled_qty < pe_target_qty)
+        )
+        if partial_mismatch:
+            return PairStatus.BOTH_FILLED, reason or "IMBALANCED_FILL_QTY"
         return PairStatus.BOTH_FILLED, ""
     if ce_s in _CANCELLED_WATCH and pe_s in _CANCELLED_WATCH:
         return PairStatus.ABORTED, reason or "BOTH_CANCELLED"
@@ -169,11 +177,7 @@ class DynamicPairCoordinator:
     def on_option_tick(
         self, pair: DynamicPairState, tick: Tick
     ) -> tuple[DynamicPairState, tuple[OrderIntent, ...]]:
-        if (
-            pair.status in (*_TERMINAL_PAIR, PairStatus.UNWINDING_ORPHAN)
-            or tick.is_rest_fallback
-            or _spread_too_wide(tick, self._cfg.max_bid_ask_spread_bps)
-        ):
+        if pair.status in (*_TERMINAL_PAIR, PairStatus.UNWINDING_ORPHAN) or tick.is_rest_fallback:
             return pair, ()
         matched = self._match_side(pair, tick.token)
         if matched is None:
@@ -181,6 +185,17 @@ class DynamicPairCoordinator:
         side, other_side = matched
 
         watch = _watch_for(pair, side)
+        # Always evaluate window expiry and floor-breach cancels even during wide-spread crashes.
+        if _spread_too_wide(tick, self._cfg.max_bid_ask_spread_bps):
+            if tick.ist_sec_of_day >= self._cfg.entry.entry_end_sec:
+                return self._cancel_both(pair, "ENTRY_WINDOW_EXPIRED", expired=True)
+            if (
+                0 < tick.ltp_paise < self._cfg.entry.min_entry_price_paise
+                and self._cfg.entry.cancel_on_floor_breach
+                and watch.status is WatchStatus.ORDER_RESTING
+            ):
+                return self._cancel_both(pair, "BELOW_MIN_PREMIUM_FLOOR", expired=False)
+            return pair, ()
         next_w, leg_ints = self._entry.on_tick(
             watch, tick.ltp_paise, tick.ts_ns, tick.ist_sec_of_day, confirm_immediately=False
         )
@@ -268,7 +283,14 @@ class DynamicPairCoordinator:
                 reason = reason or "ORPHAN_SIBLING_CANCELLED"
         updated = _with_watch(_with_watch(pair, side, next_w), other_side, other_w)
         st, r = _derive_status(
-            pair.status, updated.ce_watch.status, updated.pe_watch.status, reason
+            pair.status,
+            updated.ce_watch.status,
+            updated.pe_watch.status,
+            reason,
+            ce_filled_qty=updated.ce_watch.filled_qty,
+            pe_filled_qty=updated.pe_watch.filled_qty,
+            ce_target_qty=updated.ce_watch.qty,
+            pe_target_qty=updated.pe_watch.qty,
         )
         out = replace(
             updated,
