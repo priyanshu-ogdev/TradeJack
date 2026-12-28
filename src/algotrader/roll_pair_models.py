@@ -130,6 +130,7 @@ class RollLegWatch:
     retired_order_ids: tuple[str, ...] = ()
     roll_attempts: int = 0
     match_attempts: int = 0
+    reanchor_attempts: int = 0
     chase_steps: int = 0
     spike_confirm_count: int = 0
     cancel_intent: RollCancelIntent = RollCancelIntent.NONE
@@ -183,9 +184,9 @@ def _derive_pair_status(
 ) -> tuple[RollPairStatus, str]:
     ce_s, pe_s = ce_w.status, pe_w.status
     if ce_s is RollWatchStatus.FILLED and pe_s is RollWatchStatus.FILLED:
+        if prev is RollPairStatus.UNWINDING_ORPHAN:
+            return RollPairStatus.UNWINDING_ORPHAN, reason or "ORPHAN_RACE_FILLED"
         if ce_w.filled_qty != pe_w.filled_qty:
-            if prev is RollPairStatus.UNWINDING_ORPHAN:
-                return RollPairStatus.UNWINDING_ORPHAN, reason or "IMBALANCED_FILL_QTY"
             return RollPairStatus.BOTH_FILLED, reason or "IMBALANCED_FILL_QTY"
         return RollPairStatus.BOTH_FILLED, ""
     if ce_s in _CANCELLED_WATCH and pe_s in _CANCELLED_WATCH:
@@ -319,6 +320,7 @@ def _watch_to_dict(w: RollLegWatch) -> dict[str, object]:
         "retired_order_ids": list(w.retired_order_ids),
         "roll_attempts": w.roll_attempts,
         "match_attempts": w.match_attempts,
+        "reanchor_attempts": w.reanchor_attempts,
         "chase_steps": w.chase_steps,
         "spike_confirm_count": w.spike_confirm_count,
         "cancel_intent": w.cancel_intent.value,
@@ -415,6 +417,7 @@ def _watch_from_dict(raw: object) -> RollLegWatch:
         retired_order_ids=tuple(retired_raw),
         roll_attempts=_req_int(raw, "roll_attempts"),
         match_attempts=_req_int(raw, "match_attempts", default=0),
+        reanchor_attempts=_req_int(raw, "reanchor_attempts", default=0),
         chase_steps=_req_int(raw, "chase_steps", default=0),
         spike_confirm_count=_req_int(raw, "spike_confirm_count", default=0),
         cancel_intent=RollCancelIntent(_req_str(raw, "cancel_intent")),

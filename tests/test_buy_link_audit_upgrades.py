@@ -732,3 +732,408 @@ def test_review_fixes_exhausted_budget_qty_shrink_dip_switch_and_partial_cancel(
         OrderUpdate("CE_1", "C3", OrderStatus.CANCELLED, 0, 0, 1_000_000_200)
     )
     assert runner._reconcile_needed is True
+
+
+def test_baseline_crit_leg1_exiting_cancels_leg2_and_race_fill_unwinds(tmp_path: Path) -> None:
+    """CRIT-1: Leg 1 EXIT_PENDING cancels resting Leg 2; race fill still hands off & unwinds."""
+    master = _chain()
+    costs = CostConfig.for_trade_date(date(2026, 12, 28))
+    roll_cfg = TargetPremiumRollConfig(
+        target_premium_paise=4_900,
+        target_min_paise=4_400,
+        entry_limit_cap_paise=5_200,
+        roll_trigger_paise=6_000,
+        roll_max_buy_limit_paise=5_800,
+        limit_mode="pct_discount",
+        passive_discount_bps=1_500,
+        reanchor_down_bps=500,
+        pair_handoff_policy="per_leg_immediate",
+        pair_fill_timeout_sec=1_200,
+        chase_after_sec=900,
+        modify_cooldown_ns=0,
+    )
+    s_cfg = StrategyConfig(
+        entry_start_ist="09:20:00",
+        entry_end_ist="10:00:00",
+        entry_order_type="LIMIT",
+        exit_order_type="LIMIT",
+        allow_raw_market_orders=False,
+        entry_mode="target_premium_roll",
+        premium_roll=roll_cfg,
+    )
+    pb = PaperBroker(costs, sim_config=PaperSimConfig(cancel_latency_ns=1_000_000_000))
+    runner = TradingSessionRunner(
+        SessionConfig(date(2026, 12, 28), s_cfg, costs, RiskConfig()),
+        master,
+        pb,
+        JsonStateStore(tmp_path / "crit1.json"),
+    )
+    exp = date(2026, 12, 31)
+    ce = master._contracts_by_expiry[exp][(8_300_000, OptionType.CE)]
+    pe = master._contracts_by_expiry[exp][(8_200_000, OptionType.PE)]
+    ist = parse_ist_time_sec("09:25:00")
+    t1 = 1_000_000_000
+    ce_q = Tick("C3", 4_900, 4_880, 4_900, t1, ist)
+    pe_q = Tick("P4", 4_900, 4_880, 4_900, t1, ist)
+    spot_q = Tick("99919000", 8_250_000, 8_250_000, 8_250_000, t1, ist)
+    runner._quotes = {"99919000": spot_q, "C3": ce_q, "P4": pe_q}
+    runner._feed_broker_option_tick(ce_q)
+    runner._feed_broker_option_tick(pe_q)
+    runner._start_roll_pair_entry(ce, pe, 1, ce_q, pe_q, 4_165, 4_165, spot_q)
+    assert runner._roll_state is not None
+    ce_oid = runner._roll_state.ce_watch.active_order_id
+    pe_oid = runner._roll_state.pe_watch.active_order_id
+    assert ce_oid and pe_oid
+    runner._handle_roll_pair_update(
+        OrderUpdate(ce_oid, "C3", OrderStatus.COMPLETE, 20, 4_165, t1 + 100)
+    )
+    assert runner._state.ce_leg is not None and runner._state.ce_leg.status is LegStatus.OPEN
+    assert runner._state.ce_leg.sl_order_id is not None
+    prev_legs = runner._snapshot_open_legs()
+    runner._state, exit_ints = runner._engine.force_squareoff(
+        runner._state, ExitReason.SL_REJECTED_EXIT, now_ns=t1 + 200
+    )
+    assert exit_ints
+    runner._cancel_unfilled_siblings_if_exiting(prev_legs, t1 + 200)
+    assert runner._roll_state is not None
+    assert runner._roll_state.status is RollPairStatus.UNWINDING_ORPHAN
+    assert runner._roll_state.pe_watch.cancel_intent is RollCancelIntent.ABORT_CANCEL
+    runner._handle_roll_pair_update(
+        OrderUpdate(pe_oid, "P4", OrderStatus.COMPLETE, 20, 4_165, t1 + 300)
+    )
+    assert runner._state.pe_leg is not None
+    assert runner._state.pe_leg.status is not LegStatus.ENTRY_PENDING
+
+
+def test_baseline_high_ws_resub_reanchor_cap_sync_closed_and_chase_anchor(tmp_path: Path) -> None:
+    master = _chain()
+    costs = CostConfig.for_trade_date(date(2026, 12, 28))
+    cfg = TargetPremiumRollConfig(
+        target_premium_paise=4_900,
+        target_min_paise=4_400,
+        entry_limit_cap_paise=5_200,
+        roll_trigger_paise=6_000,
+        roll_max_buy_limit_paise=5_800,
+        limit_mode="pct_discount",
+        passive_discount_bps=1_500,
+        reanchor_down_bps=500,
+        max_reanchor_attempts=1,
+        pair_fill_timeout_sec=1_200,
+        chase_after_sec=900,
+        max_combined_per_share_paise=8_000,
+        modify_cooldown_ns=0,
+    )
+    sub_calls: list[list[str]] = []
+
+    class _FakeMdBroker(PaperBroker):
+        def set_subscriptions(self, bfo_tokens, bse_cm_spot_token=None):
+            sub_calls.append(list(bfo_tokens))
+
+    s_cfg = StrategyConfig(
+        entry_start_ist="09:20:00",
+        entry_end_ist="10:00:00",
+        entry_order_type="LIMIT",
+        exit_order_type="LIMIT",
+        allow_raw_market_orders=False,
+        entry_mode="target_premium_roll",
+        premium_roll=cfg,
+    )
+    runner = TradingSessionRunner(
+        SessionConfig(date(2026, 12, 28), s_cfg, costs, RiskConfig()),
+        master,
+        _FakeMdBroker(costs),
+        JsonStateStore(tmp_path / "ws.json"),
+    )
+    runner._subscribe_ws_token_if_supported("C4")
+    assert sub_calls == [["C4"]]
+
+    coord, pair = _resting_pair(master, cfg, ce_ref=4_900, ce_limit=4_165)
+    q_drop = Tick("C3", 4_500, 4_480, 4_500, 1_000_000_100, 33_605)
+    p_re, _ = coord.on_option_tick(
+        pair, q_drop, _ctx(master, {"C3": q_drop}, now_ist_sec=33_605, now_ns=1_000_000_100)
+    )
+    p_roll, _, _, _ = coord.on_order_update(
+        p_re,
+        OrderUpdate("CE_1", "C3", OrderStatus.CANCELLED, 0, 0, 1_000_000_200),
+        33_605,
+        1_000_000_200,
+    )
+    assert p_roll.ce_watch.reanchor_attempts == 1
+    q_bounce = Tick("C3", 5_750, 5_730, 5_750, 1_000_000_300, 33_605)
+    _, p_ints = coord.plan_rolling_places(
+        p_roll, _ctx(master, {"C3": q_bounce}, now_ist_sec=33_605, now_ns=1_000_000_300)
+    )
+    assert len(p_ints) == 1 and p_ints[0].price_paise == 4_165
+    p_rest = coord.attach_order_id(
+        p_roll, OptionType.CE, "CE_2", now_ist_sec=33_605, now_ns=1_000_000_300
+    )
+    q_drop2 = Tick("C3", 4_200, 4_180, 4_200, 1_000_000_400, 33_606)
+    _, ints_capped = coord.on_option_tick(
+        p_rest, q_drop2, _ctx(master, {"C3": q_drop2}, now_ist_sec=33_606, now_ns=1_000_000_400)
+    )
+    assert ints_capped == ()
+
+    amb_pair = replace(
+        pair,
+        pe_watch=replace(
+            pair.pe_watch,
+            status=RollWatchStatus.WATCHING,
+            active_order_id=None,
+            ambiguous_place=True,
+        ),
+    )
+    exp = date(2026, 12, 31)
+    ce_closed = LegPosition(
+        master._contracts_by_expiry[exp][(8_300_000, OptionType.CE)], 20, status=LegStatus.CLOSED
+    )
+    after_amb, _ = runner._sync_closed_roll_watch(
+        amb_pair, OptionType.CE, amb_pair.ce_watch, ce_closed
+    )
+    assert after_amb.pe_watch.status is RollWatchStatus.WATCHING
+    assert after_amb.pe_watch.ambiguous_place is True
+    cp_pair = replace(
+        pair,
+        pe_watch=replace(
+            pair.pe_watch,
+            status=RollWatchStatus.CANCEL_PENDING,
+            cancel_intent=RollCancelIntent.ROLL_NEXT,
+        ),
+    )
+    after_cp, chg = runner._sync_closed_roll_watch(
+        cp_pair, OptionType.CE, cp_pair.ce_watch, ce_closed
+    )
+    assert chg and after_cp.pe_watch.cancel_intent is RollCancelIntent.ABORT_CANCEL
+
+    b_nxt, _, _, _ = coord.on_order_update(
+        pair,
+        OrderUpdate("CE_1", "C3", OrderStatus.COMPLETE, 20, 8_500, 1_000_000_100),
+        33_605,
+        1_000_000_100,
+    )
+    assert b_nxt.status is RollPairStatus.UNWINDING_ORPHAN
+    ch_pair = replace(
+        pair,
+        status=RollPairStatus.ONE_FILLED_WAITING,
+        first_fill_ist_sec=33_600,
+        first_fill_ts_ns=1_000_000_000,
+        ce_watch=replace(
+            pair.ce_watch, status=RollWatchStatus.FILLED, filled_qty=20, avg_fill_paise=4_165
+        ),
+        pe_watch=replace(
+            pair.pe_watch, phase_entered_ist_sec=34_000, phase_entered_ts_ns=401_000_000_000
+        ),
+    )
+    assert coord._chase_due(ch_pair, ch_pair.pe_watch, 34_500, 901_000_000_000) is True
+
+
+def test_final_audit_fixes_sl_reject_sync_cancel_ws_delta_reanchor_and_cli(
+    tmp_path: Path,
+) -> None:
+    from algotrader.broker import SmartAPIBroker
+    from algotrader.cli import _build_session_configs, build_parser
+    from algotrader.models import OrderIntent, OrderType, OrderVariety, Side
+    from algotrader.premium_roll import _eligible_roll_ref_px
+
+    master = _chain()
+    costs = CostConfig.for_trade_date(date(2026, 12, 28))
+    cfg = TargetPremiumRollConfig(
+        target_premium_paise=4_900,
+        target_min_paise=4_400,
+        entry_limit_cap_paise=5_200,
+        roll_trigger_paise=6_000,
+        roll_max_buy_limit_paise=5_800,
+        roll_trigger_mode="pct",
+        roll_spike_pct_bps=2_000,
+        limit_mode="pct_discount",
+        passive_discount_bps=1_500,
+        reanchor_down_bps=500,
+        max_reanchor_attempts=2,
+        modify_cooldown_ns=0,
+    )
+    # 1. REANCHOR_DOWN bounce clamp preserves initial_ref_paise & roll_trigger_paise!
+    coord, pair = _resting_pair(master, cfg, ce_ref=4_900, ce_limit=4_165)
+    orig_trig = pair.ce_watch.roll_trigger_paise
+    q_drop = Tick("C3", 4_500, 4_480, 4_500, 1_000_000_100, 33_605)
+    p_re, _ = coord.on_option_tick(
+        pair, q_drop, _ctx(master, {"C3": q_drop}, now_ist_sec=33_605, now_ns=1_000_000_100)
+    )
+    p_roll, _, _, _ = coord.on_order_update(
+        p_re,
+        OrderUpdate("CE_1", "C3", OrderStatus.CANCELLED, 0, 0, 1_000_000_200),
+        33_605,
+        1_000_000_200,
+    )
+    q_bounce = Tick("C3", 5_750, 5_730, 5_750, 1_000_000_300, 33_605)
+    p_next, p_ints = coord.plan_rolling_places(
+        p_roll, _ctx(master, {"C3": q_bounce}, now_ist_sec=33_605, now_ns=1_000_000_300)
+    )
+    assert len(p_ints) == 1 and p_ints[0].price_paise == 4_165
+    assert p_next.ce_watch.initial_ref_paise == 4_900
+    assert p_next.ce_watch.roll_trigger_paise == orig_trig
+
+    # 2. One-sided book rejected when max_spread_bps > 0 (LOW-10 mixed quote basis).
+    assert (
+        _eligible_roll_ref_px(
+            Tick("C3", 4_900, 0, 4_900, 100, 33_605), 200, 10_000, 500, 1_000, 6_000
+        )
+        == 0
+    )
+
+    # 3. SmartAPIBroker.set_subscriptions sends DELTA only (never duplicates already-subscribed)!
+    sent_deltas: list[list[dict[str, object]]] = []
+
+    class _FakeWS:
+        def subscribe(
+            self, correlation_id: str, mode: int, token_list: list[dict[str, object]]
+        ) -> None:
+            sent_deltas.append(token_list)
+
+    sb = SmartAPIBroker.__new__(SmartAPIBroker)
+    import threading
+
+    sb._ws_lock = threading.Lock()
+    sb._ws_token_list = [
+        {"exchangeType": 4, "tokens": ["C3"]},
+        {"exchangeType": 3, "tokens": ["99919000"]},
+    ]
+    sb._ws_client = _FakeWS()  # type: ignore[assignment]
+    sb._ws_connected = True
+    sb.set_subscriptions(["C3"])
+    assert sent_deltas == []
+    sb.set_subscriptions(["C3", "C4"])
+    assert sent_deltas == [[{"exchangeType": 4, "tokens": ["C4"]}]]
+    assert sb._ws_token_list == [
+        {"exchangeType": 4, "tokens": ["C3", "C4"]},
+        {"exchangeType": 3, "tokens": ["99919000"]},
+    ]
+
+    # 4. SL_REJECTED_EXIT cancels resting roll sibling via _roll_coord & syncs CLOSED sibling!
+    s_cfg = StrategyConfig(
+        entry_start_ist="09:20:00",
+        entry_end_ist="10:00:00",
+        entry_order_type="LIMIT",
+        exit_order_type="LIMIT",
+        allow_raw_market_orders=False,
+        entry_mode="target_premium_roll",
+        premium_roll=cfg,
+        stagnation_check_sec=1_800,
+    )
+    runner = TradingSessionRunner(
+        SessionConfig(date(2026, 12, 28), s_cfg, costs, RiskConfig()),
+        master,
+        PaperBroker(costs, sim_config=PaperSimConfig(cancel_latency_ns=1_000_000_000)),
+        JsonStateStore(tmp_path / "sl_rej.json"),
+    )
+    exp = date(2026, 12, 31)
+    ce = master._contracts_by_expiry[exp][(8_300_000, OptionType.CE)]
+    pe = master._contracts_by_expiry[exp][(8_200_000, OptionType.PE)]
+    ist = parse_ist_time_sec("09:25:00")
+    t1 = 1_000_000_000
+    ce_q = Tick("C3", 4_900, 4_880, 4_900, t1, ist)
+    pe_q = Tick("P4", 4_900, 4_880, 4_900, t1, ist)
+    spot_q = Tick("99919000", 8_250_000, 8_250_000, 8_250_000, t1, ist)
+    runner._quotes = {"99919000": spot_q, "C3": ce_q, "P4": pe_q}
+    runner._feed_broker_option_tick(ce_q)
+    runner._feed_broker_option_tick(pe_q)
+    runner._start_roll_pair_entry(ce, pe, 1, ce_q, pe_q, 4_165, 4_165, spot_q)
+    assert runner._roll_state is not None
+    ce_oid = runner._roll_state.ce_watch.active_order_id
+    pe_oid = runner._roll_state.pe_watch.active_order_id
+    assert ce_oid and pe_oid
+    runner._handle_roll_pair_update(
+        OrderUpdate(ce_oid, "C3", OrderStatus.COMPLETE, 20, 4_165, t1 + 100)
+    )
+    runner._handle_rejected_order(
+        OrderIntent(
+            intent_type=IntentType.PLACE_SL,
+            leg_side=OptionType.CE,
+            contract=ce,
+            transaction_type=Side.SELL,
+            variety=OrderVariety.STOPLOSS,
+            order_type=OrderType.STOPLOSS_LIMIT,
+            qty=20,
+            price_paise=1_900,
+            trigger_paise=2_000,
+        ),
+        t1 + 500,
+    )
+    assert runner._roll_state is not None
+    assert runner._roll_state.status is RollPairStatus.UNWINDING_ORPHAN
+    assert runner._roll_state.pe_watch.cancel_intent is RollCancelIntent.ABORT_CANCEL
+
+    # External close of CE while PE is ORDER_RESTING emits cancel intent via sync helper.
+    ext_runner = TradingSessionRunner(
+        SessionConfig(date(2026, 12, 28), s_cfg, costs, RiskConfig()),
+        master,
+        PaperBroker(costs, sim_config=PaperSimConfig(cancel_latency_ns=0)),
+        JsonStateStore(tmp_path / "ext_close.json"),
+    )
+    ext_runner._quotes = {"99919000": spot_q, "C3": ce_q, "P4": pe_q}
+    ext_runner._feed_broker_option_tick(ce_q)
+    ext_runner._feed_broker_option_tick(pe_q)
+    ext_runner._start_roll_pair_entry(ce, pe, 1, ce_q, pe_q, 4_165, 4_165, spot_q)
+    assert ext_runner._roll_state is not None
+    ce_closed = LegPosition(ce, 20, status=LegStatus.CLOSED)
+    nxt_ext, chg_ext, _, ext_cancels, _ = ext_runner._sync_roll_watch_with_leg(
+        ext_runner._roll_state, OptionType.CE, ce_closed, {}, t1 + 900, allow_repairs=True
+    )
+    assert chg_ext and len(ext_cancels) >= 1
+    assert nxt_ext.pe_watch.cancel_intent is RollCancelIntent.ABORT_CANCEL
+
+    # 5. Stagnation entry_ts_ns refreshes on transition into ACTIVE_BOTH!
+    stag_runner = TradingSessionRunner(
+        SessionConfig(date(2026, 12, 28), s_cfg, costs, RiskConfig()),
+        master,
+        PaperBroker(costs, sim_config=PaperSimConfig(cancel_latency_ns=0)),
+        JsonStateStore(tmp_path / "stag.json"),
+    )
+    stag_runner._quotes = {"99919000": spot_q, "C3": ce_q, "P4": pe_q}
+    stag_runner._feed_broker_option_tick(ce_q)
+    stag_runner._feed_broker_option_tick(pe_q)
+    stag_runner._start_roll_pair_entry(ce, pe, 1, ce_q, pe_q, 4_165, 4_165, spot_q)
+    assert stag_runner._roll_state is not None
+    s_ce_oid = stag_runner._roll_state.ce_watch.active_order_id
+    s_pe_oid = stag_runner._roll_state.pe_watch.active_order_id
+    assert s_ce_oid and s_pe_oid
+    stag_runner._handle_roll_pair_update(
+        OrderUpdate(s_ce_oid, "C3", OrderStatus.COMPLETE, 20, 4_165, t1 + 100)
+    )
+    t_second = t1 + 900_000_000_000
+    stag_runner._handle_roll_pair_update(
+        OrderUpdate(s_pe_oid, "P4", OrderStatus.COMPLETE, 20, 4_165, t_second)
+    )
+    assert stag_runner._state.phase is StranglePhase.ACTIVE_BOTH
+    assert stag_runner._state.entry_ts_ns == t_second
+
+    # 6. CLI exposes new retry/attempt flags and rejects negative --roll-modify-cooldown-ms!
+    parser = build_parser()
+    bad_args = parser.parse_args(
+        ["paper-live", "--entry-mode", "target_premium_roll", "--roll-modify-cooldown-ms", "-10"]
+    )
+    try:
+        _build_session_configs(bad_args, is_live=False, static_v4=None, static_v6=None)
+    except ValueError as exc:
+        assert "roll-modify-cooldown-ms" in str(exc)
+    else:
+        raise AssertionError("Expected ValueError for negative --roll-modify-cooldown-ms")
+    ok_args = parser.parse_args(
+        [
+            "paper-live",
+            "--entry-mode",
+            "target_premium_roll",
+            "--roll-max-reanchor-attempts",
+            "4",
+            "--roll-max-match-attempts",
+            "3",
+            "--roll-max-chase-steps",
+            "2",
+            "--roll-max-transient-retries",
+            "5",
+        ]
+    )
+    s_ok, _, _, _ = _build_session_configs(ok_args, is_live=False, static_v4=None, static_v6=None)
+    assert s_ok.premium_roll is not None
+    assert s_ok.premium_roll.max_reanchor_attempts == 4
+    assert s_ok.premium_roll.max_match_attempts == 3
+    assert s_ok.premium_roll.max_chase_steps == 2
+    assert s_ok.premium_roll.max_transient_retries == 5

@@ -49,6 +49,7 @@ class TargetPremiumRollConfig:
     match_direction: Literal["cheaper_or_equal", "symmetric_legacy"] = "cheaper_or_equal"
     match_in_capped_mode: bool = False
     max_match_attempts: int = 2
+    max_reanchor_attempts: int = 2
     max_chase_steps: int = 3
     max_chase_over_fill_paise: int = 0  # 0 = cap only by roll_max/rem_budget
     max_rolling_wait_sec: int = 15  # 0 disables; bounds silent ROLLING no-candidate stalls
@@ -94,6 +95,7 @@ class TargetPremiumRollConfig:
             or self.dip_deadline_reserve_sec < 0
             or not (0 <= self.reanchor_down_bps < 10_000)
             or self.max_match_attempts < 0
+            or self.max_reanchor_attempts < 0
             or self.max_chase_steps < 1
             or self.max_chase_over_fill_paise < 0
             or self.max_rolling_wait_sec < 0
@@ -419,6 +421,8 @@ def _eligible_roll_ref_px(
             q.bid_paise + q.ask_paise
         ):
             return 0
+    elif max_spread_bps > 0 and (q.bid_paise > 0 or q.ask_paise > 0):
+        return 0
     return ref_px
 
 

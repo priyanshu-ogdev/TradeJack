@@ -325,6 +325,7 @@ class PremiumRollPairCoordinator:
             pair.status is not RollPairStatus.WATCHING
             or watch.status is not RollWatchStatus.ORDER_RESTING
             or watch.filled_qty > 0
+            or watch.reanchor_attempts >= self._cfg.max_reanchor_attempts
             or not _cooled(watch, ctx.now_ns, self._cfg.modify_cooldown_ns)
         ):
             return pair, ()
@@ -370,6 +371,7 @@ class PremiumRollPairCoordinator:
                 expired=True,
                 now_ns=ctx.now_ns,
                 now_ist_sec=ctx.now_ist_sec,
+                orphan_on_pending=True,
             )
         if tick.is_rest_fallback or tick.ltp_paise <= 0:
             return pair, ()
@@ -501,10 +503,24 @@ class PremiumRollPairCoordinator:
             )
         next_c, next_q = cand
         ref_px = next_q.ask_paise if next_q.ask_paise > 0 else next_q.ltp_paise
-        is_rolled = (w.roll_attempts > 0) if is_retry else True
+        keep_entry_cap = is_retry or w.cancel_intent in (
+            RollCancelIntent.REANCHOR_DOWN,
+            RollCancelIntent.REPRICE_MATCH,
+        )
+        is_rolled = (w.roll_attempts > 0) if keep_entry_cap else True
         limit_px = compute_roll_order_limit(
             pair, w, next_c, ref_px, ctx, self._cfg, is_rolled=is_rolled
         )
+        preserve_reanchor_ref = (
+            w.cancel_intent is RollCancelIntent.REANCHOR_DOWN
+            and pair.matched_ref_paise <= 0
+            and next_c.token == w.contract.token
+            and w.passive_limit_paise > 0
+            and limit_px is not None
+            and limit_px >= w.passive_limit_paise
+        )
+        if preserve_reanchor_ref:
+            limit_px = w.passive_limit_paise
         if limit_px is None:
             return (
                 pair,
@@ -529,9 +545,13 @@ class PremiumRollPairCoordinator:
             w,
             contract=next_c,
             qty=eff_qty,
-            initial_ref_paise=ref_px,
+            initial_ref_paise=w.initial_ref_paise if preserve_reanchor_ref else ref_px,
             passive_limit_paise=limit_px,
-            roll_trigger_paise=compute_roll_trigger_paise(ref_px, self._cfg),
+            roll_trigger_paise=(
+                w.roll_trigger_paise
+                if preserve_reanchor_ref
+                else compute_roll_trigger_paise(ref_px, self._cfg)
+            ),
             needs_retry=False,
             rolling_since_ist_sec=-1,
             rolling_since_ts_ns=-1,
@@ -578,6 +598,7 @@ class PremiumRollPairCoordinator:
                 expired=True,
                 now_ns=ctx.now_ns,
                 now_ist_sec=ctx.now_ist_sec,
+                orphan_on_pending=True,
             )
         cur = pair
         intents: list[OrderIntent] = []
@@ -612,25 +633,39 @@ class PremiumRollPairCoordinator:
         )
         return ist_hit or ns_hit
 
-    def _chase_due(self, watch: RollLegWatch, now_ist_sec: int, now_ns: int) -> bool:
+    def _chase_due(
+        self, pair: RollPairState, watch: RollLegWatch, now_ist_sec: int, now_ns: int
+    ) -> bool:
         c_sec = self._cfg.chase_after_sec
         if (
             c_sec <= 0
             or watch.status not in (RollWatchStatus.ORDER_RESTING, RollWatchStatus.PARTIAL_FILL)
-            or watch.target_phase is not RollTargetPhase.PASSIVE_LIMIT
             or watch.filled_qty >= watch.qty
         ):
             return False
-        ist_hit = (
-            watch.phase_entered_ist_sec >= 0
-            and now_ist_sec >= watch.phase_entered_ist_sec
-            and (now_ist_sec - watch.phase_entered_ist_sec) >= c_sec
-        )
-        ns_hit = (
-            watch.phase_entered_ts_ns >= 0
-            and now_ns >= watch.phase_entered_ts_ns
-            and (now_ns - watch.phase_entered_ts_ns) >= c_sec * _ONE_SEC_NS
-        )
+        if watch.target_phase is RollTargetPhase.PASSIVE_LIMIT:
+            base_ist = (
+                pair.first_fill_ist_sec
+                if pair.first_fill_ist_sec >= 0
+                else watch.phase_entered_ist_sec
+            )
+            base_ns = (
+                pair.first_fill_ts_ns if pair.first_fill_ts_ns >= 0 else watch.phase_entered_ts_ns
+            )
+            wait_sec = c_sec
+        else:
+            if watch.chase_steps >= self._cfg.max_chase_steps:
+                return False
+            base_ist = watch.phase_entered_ist_sec
+            base_ns = watch.phase_entered_ts_ns
+            rem_window = (
+                max(0, self._cfg.pair_fill_timeout_sec - c_sec)
+                if self._cfg.pair_fill_timeout_sec > c_sec
+                else 90
+            )
+            wait_sec = max(30, rem_window // self._cfg.max_chase_steps)
+        ist_hit = base_ist >= 0 and now_ist_sec >= base_ist and (now_ist_sec - base_ist) >= wait_sec
+        ns_hit = base_ns >= 0 and now_ns >= base_ns and (now_ns - base_ns) >= wait_sec * _ONE_SEC_NS
         return ist_hit or ns_hit
 
     def _cancel_retry_due(self, watch: RollLegWatch, now_ist_sec: int, now_ns: int) -> bool:
@@ -696,7 +731,12 @@ class PremiumRollPairCoordinator:
             return pair, ()
         if now_ist_sec >= entry_end_sec:
             return self._cancel_both(
-                pair, "ENTRY_WINDOW_EXPIRED", expired=True, now_ns=now_ns, now_ist_sec=now_ist_sec
+                pair,
+                "ENTRY_WINDOW_EXPIRED",
+                expired=True,
+                now_ns=now_ns,
+                now_ist_sec=now_ist_sec,
+                orphan_on_pending=True,
             )
         if self._timed_out(pair, now_ist_sec, now_ns):
             return self._cancel_both(
@@ -713,7 +753,7 @@ class PremiumRollPairCoordinator:
         if pair.status is RollPairStatus.ONE_FILLED_WAITING and self._cfg.chase_after_sec > 0:
             for side in (OptionType.CE, OptionType.PE):
                 w = _watch_for(pair, side)
-                if self._chase_due(w, now_ist_sec, now_ns) and _cooled(
+                if self._chase_due(pair, w, now_ist_sec, now_ns) and _cooled(
                     w, now_ns, self._cfg.modify_cooldown_ns
                 ):
                     kind = (
@@ -984,7 +1024,10 @@ class PremiumRollPairCoordinator:
                 intent is RollCancelIntent.REPRICE_MATCH
                 and watch.match_attempts < self._cfg.max_match_attempts
             )
-            or intent is RollCancelIntent.REANCHOR_DOWN
+            or (
+                intent is RollCancelIntent.REANCHOR_DOWN
+                and watch.reanchor_attempts < self._cfg.max_reanchor_attempts
+            )
             or (
                 intent is RollCancelIntent.CHASE_MARKETABLE
                 and watch.chase_steps < self._cfg.max_chase_steps
@@ -1002,6 +1045,8 @@ class PremiumRollPairCoordinator:
                 + (1 if intent is RollCancelIntent.ROLL_NEXT else 0),
                 match_attempts=watch.match_attempts
                 + (1 if intent is RollCancelIntent.REPRICE_MATCH else 0),
+                reanchor_attempts=watch.reanchor_attempts
+                + (1 if intent is RollCancelIntent.REANCHOR_DOWN else 0),
                 chase_steps=watch.chase_steps + (1 if is_chase else 0),
                 target_phase=RollTargetPhase.CHASE_MARKETABLE if is_chase else watch.target_phase,
                 cancel_sent_ist_sec=-1,
@@ -1242,5 +1287,6 @@ class PremiumRollPairCoordinator:
                 locked_qty=locked_qty,
             ),
             reason,
+            orphan_on_pending=(reason == "BUDGET_EXHAUSTED"),
         )
         return out, intents, newly, ""

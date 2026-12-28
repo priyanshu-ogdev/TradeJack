@@ -2165,16 +2165,27 @@ class SmartAPIBroker:
                     existing_bfo = [str(t) for t in raw]
                 elif entry.get("exchangeType") == 3:
                     existing_spot = [str(t) for t in raw]
-            merged = list(dict.fromkeys([*existing_bfo, *bfo_tokens]))
+            added_bfo = [t for t in dict.fromkeys(bfo_tokens) if t and t not in existing_bfo]
+            merged = [*existing_bfo, *added_bfo]
             new_list: list[dict[str, object]] = [{"exchangeType": 4, "tokens": merged}]
+            added_spot = (
+                [bse_cm_spot_token]
+                if (bse_cm_spot_token and bse_cm_spot_token not in existing_spot)
+                else []
+            )
             spot_toks = [bse_cm_spot_token] if bse_cm_spot_token else existing_spot
             if spot_toks:
                 new_list.append({"exchangeType": 3, "tokens": spot_toks})
+            delta_list: list[dict[str, object]] = []
+            if added_bfo:
+                delta_list.append({"exchangeType": 4, "tokens": added_bfo})
+            if added_spot:
+                delta_list.append({"exchangeType": 3, "tokens": added_spot})
             self._ws_token_list = new_list
-            ws = self._ws_client if self._ws_connected else None
+            ws = self._ws_client if (self._ws_connected and delta_list) else None
         if ws is not None:
             try:
-                ws.subscribe(correlation_id="tjstrangle", mode=3, token_list=new_list)
+                ws.subscribe(correlation_id="tjstrangle", mode=3, token_list=delta_list)
             except Exception as exc:  # noqa: BLE001 — reconnect loop re-subscribes
                 logger.warning("Dynamic WS subscribe failed: %s", exc)
 

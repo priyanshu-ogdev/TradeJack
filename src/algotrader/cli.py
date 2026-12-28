@@ -282,6 +282,10 @@ def _add_roll_args(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument("--roll-joint-confirm-ticks", type=int, default=2)
     cmd.add_argument("--roll-dip-deadline-reserve-sec", type=int, default=60)
     cmd.add_argument("--roll-reanchor-down-bps", type=int, default=0)
+    cmd.add_argument("--roll-max-reanchor-attempts", type=int, default=2)
+    cmd.add_argument("--roll-max-match-attempts", type=int, default=2)
+    cmd.add_argument("--roll-max-chase-steps", type=int, default=3)
+    cmd.add_argument("--roll-max-transient-retries", type=int, default=3)
     cmd.add_argument(
         "--roll-match-direction",
         choices=("cheaper_or_equal", "symmetric_legacy"),
@@ -698,6 +702,10 @@ def _build_session_configs(
     )
     if mg_csv is None and has_mg_override:
         raise ValueError("--move-gate-* flags require --move-gate-csv to be set")
+    if args.roll_modify_cooldown_ms < 0:
+        raise ValueError(
+            f"--roll-modify-cooldown-ms must be >= 0, got {args.roll_modify_cooldown_ms}"
+        )
     prem_roll = (
         TargetPremiumRollConfig(
             target_premium_paise=round(args.target_premium_inr * 100),
@@ -717,7 +725,7 @@ def _build_session_configs(
             pair_fill_timeout_sec=args.roll_pair_fill_timeout_sec,
             chase_after_sec=args.roll_chase_after_sec,
             cancel_confirm_timeout_sec=args.roll_cancel_timeout_sec,
-            modify_cooldown_ns=max(0, args.roll_modify_cooldown_ms) * 1_000_000,
+            modify_cooldown_ns=args.roll_modify_cooldown_ms * 1_000_000,
             max_combined_per_share_paise=round(args.roll_max_combined_inr * 100),
             max_spot_drift_bps=args.roll_max_spot_drift_bps,
             max_leg_price_ratio_bps=args.roll_max_leg_ratio_bps,
@@ -726,6 +734,10 @@ def _build_session_configs(
             joint_min_confirm_ticks=args.roll_joint_confirm_ticks,
             dip_deadline_reserve_sec=args.roll_dip_deadline_reserve_sec,
             reanchor_down_bps=args.roll_reanchor_down_bps,
+            max_reanchor_attempts=args.roll_max_reanchor_attempts,
+            max_match_attempts=args.roll_max_match_attempts,
+            max_chase_steps=args.roll_max_chase_steps,
+            max_transient_retries=args.roll_max_transient_retries,
             match_direction=args.roll_match_direction,
             match_in_capped_mode=args.roll_match_in_capped,
             max_rolling_wait_sec=args.roll_max_rolling_wait_sec,
@@ -872,9 +884,12 @@ def _handle_startup_kill_switch(
         runner.health.record_alert("STARTUP_KILL_SWITCH_RECONCILE_NEEDED")
         logger.error("Startup reconcile incomplete; refusing blind squareoff while ambiguous")
         return True
-    sq_state, sq_int = runner._engine.force_squareoff(runner.state, ExitReason.KILL_SWITCH)
+    now_ns = time.monotonic_ns()
+    sq_state, sq_int = runner._engine.force_squareoff(
+        runner.state, ExitReason.KILL_SWITCH, now_ns=now_ns
+    )
     if sq_int:
-        runner._dispatch_resilient(sq_state, sq_int, time.monotonic_ns())
+        runner._dispatch_resilient(sq_state, sq_int, now_ns)
     _drain_exit_pending_grace(runner, stop_event)
     return True
 

@@ -169,6 +169,73 @@ def _pick_chase_candidate(
     )
 
 
+def _pick_reanchor_candidate(
+    pair: RollPairState,
+    side: OptionType,
+    watch: RollLegWatch,
+    other_w: RollLegWatch,
+    ctx: RollMarketCtx,
+    cfg: TargetPremiumRollConfig,
+    ask_cap_int: int,
+) -> tuple[OptionContract, Tick] | None:
+    if pair.matched_ref_paise > 0:
+        eff_trig = max(watch.roll_trigger_paise, pair.matched_ref_paise + cfg.max_match_skew_paise)
+        eff_trig = min(eff_trig, ask_cap_int + 1) if ask_cap_int > 0 else eff_trig
+        return select_closest_match_contract(
+            ctx.master,
+            ctx.expiry,
+            side,
+            pair.matched_ref_paise,
+            other_w.contract.strike_paise,
+            ctx.spot_paise,
+            ctx.quotes_by_token,
+            now_ns=ctx.now_ns,
+            max_age_ns=ctx.max_age_ns,
+            min_option_premium_paise=ctx.min_option_premium_paise,
+            max_spread_bps=ctx.max_spread_bps,
+            cfg=cfg,
+            require_bid_ask_quotes=ctx.require_bid_ask_quotes,
+            roll_trigger_paise=eff_trig,
+            match_on_order_limit=(cfg.limit_mode != "capped"),
+            max_ask_paise=ask_cap_int,
+        )
+    q = ctx.quotes_by_token.get(watch.contract.token)
+    ref = (
+        _eligible_roll_ref_px(
+            q,
+            ctx.now_ns,
+            ctx.max_age_ns,
+            ctx.min_option_premium_paise,
+            ctx.max_spread_bps,
+            watch.roll_trigger_paise,
+            require_bid_ask_quotes=ctx.require_bid_ask_quotes,
+        )
+        if q is not None
+        else 0
+    )
+    if q is not None and ref > 0 and (ask_cap_int <= 0 or ref <= ask_cap_int):
+        return watch.contract, q
+    if watch.roll_attempts >= cfg.max_rolls_per_leg:
+        return None
+    return select_next_roll_contract(
+        ctx.master,
+        ctx.expiry,
+        watch.contract,
+        ctx.spot_paise,
+        ctx.quotes_by_token,
+        now_ns=ctx.now_ns,
+        max_age_ns=ctx.max_age_ns,
+        min_option_premium_paise=ctx.min_option_premium_paise,
+        max_spread_bps=ctx.max_spread_bps,
+        cfg=cfg,
+        require_bid_ask_quotes=ctx.require_bid_ask_quotes,
+        roll_trigger_paise=watch.roll_trigger_paise,
+        sibling_strike_paise=other_w.contract.strike_paise,
+        target_premium_paise=cfg.target_premium_paise,
+        max_ask_paise=ask_cap_int,
+    )
+
+
 def pick_roll_or_match_contract(
     pair: RollPairState,
     side: OptionType,
@@ -185,25 +252,7 @@ def pick_roll_or_match_contract(
         return None
     ask_cap_int = ask_cap if ask_cap is not None else 0
     if watch.cancel_intent is RollCancelIntent.REANCHOR_DOWN:
-        q = ctx.quotes_by_token.get(watch.contract.token)
-        ref = (
-            _eligible_roll_ref_px(
-                q,
-                ctx.now_ns,
-                ctx.max_age_ns,
-                ctx.min_option_premium_paise,
-                ctx.max_spread_bps,
-                watch.roll_trigger_paise,
-                require_bid_ask_quotes=ctx.require_bid_ask_quotes,
-            )
-            if q is not None
-            else 0
-        )
-        return (
-            (watch.contract, q)
-            if (q is not None and ref > 0 and (ask_cap_int <= 0 or ref <= ask_cap_int))
-            else None
-        )
+        return _pick_reanchor_candidate(pair, side, watch, other_w, ctx, cfg, ask_cap_int)
     if watch.cancel_intent is RollCancelIntent.CHASE_MARKETABLE:
         return _pick_chase_candidate(pair, watch, other_w, ctx, cfg, ask_cap_int)
     wants_match = pair.matched_ref_paise > 0 and watch.cancel_intent in (
@@ -272,8 +321,9 @@ def _compute_chase_limit(
     cfg: TargetPremiumRollConfig,
 ) -> int | None:
     if ctx.limit_ladder is not None:
+        step_idx = max(0, watch.chase_steps - 1)
         _, base_px = select_ladder_price_paise(
-            Side.BUY, ref_px, watch.chase_steps, tick, ctx.limit_ladder, is_entry=True
+            Side.BUY, ref_px, step_idx, tick, ctx.limit_ladder, is_entry=True
         )
         raw_px: int | None = base_px
     else:
