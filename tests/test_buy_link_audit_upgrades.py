@@ -1407,3 +1407,382 @@ def test_consolidated_buy_audit_kill_both_filled_math_broker_and_customizations(
         check=True,
     )
     assert "lot_size=25" in r.stdout or "qty=25" in r.stdout
+
+
+def test_deep_audit_remaining_bugs_and_lot_size_rules(tmp_path: Path) -> None:
+    import queue
+    import threading
+    import time
+    from datetime import UTC, datetime
+
+    import pytest
+
+    from algotrader import cli
+    from algotrader.broker import SmartAPIBroker, SmartAPIDeps, dispatch_intents_safe
+    from algotrader.broker_errors import BrokerAmbiguousOrderError, BrokerTransientError
+    from algotrader.config import BrokerConfig
+    from algotrader.dynamic_entry import DynamicEntryConfig, LegEntryWatch, WatchStatus
+    from algotrader.dynamic_pair import DynamicPairConfig, DynamicPairState, PairStatus
+    from algotrader.models import OrderIntent, OrderType, OrderVariety, Side
+    from algotrader.move_gate import Bar5m, PreparedMoveGate
+    from algotrader.risk_guard import TokenBucketRateLimiter
+    from algotrader.runner import MoveGateConfig
+    from algotrader.strategy import StrangleEngine, StrangleState
+
+    master = _chain()
+    costs = CostConfig.for_trade_date(date(2026, 12, 28))
+    exp = date(2026, 12, 31)
+    ce = master._contracts_by_expiry[exp][(8_300_000, OptionType.CE)]
+    pe = master._contracts_by_expiry[exp][(8_200_000, OptionType.PE)]
+    ist = parse_ist_time_sec("09:25:00")
+    t1 = 1_000_000_000
+    spot_q = Tick("99919000", 8_250_000, 8_250_000, 8_250_000, t1, ist)
+    ce_q = Tick("C3", 4_900, 4_880, 4_900, t1, ist)
+    pe_q = Tick("P4", 4_900, 4_880, 4_900, t1, ist)
+
+    # 1. CRITICAL: pair_complete_only + ambiguous_place sibling (active_order_id=None)
+    #    must hand off & unwind filled CE instead of stranding it naked!
+    pc_cfg = TargetPremiumRollConfig(
+        target_premium_paise=4_900,
+        target_min_paise=4_400,
+        entry_limit_cap_paise=5_200,
+        roll_trigger_paise=6_000,
+        roll_max_buy_limit_paise=5_800,
+        pair_handoff_policy="pair_complete_only",
+        modify_cooldown_ns=0,
+    )
+    pc_s_cfg = StrategyConfig(
+        entry_start_ist="09:20:00",
+        entry_end_ist="10:00:00",
+        entry_order_type="LIMIT",
+        exit_order_type="LIMIT",
+        allow_raw_market_orders=False,
+        entry_mode="target_premium_roll",
+        premium_roll=pc_cfg,
+    )
+    pc_runner = TradingSessionRunner(
+        SessionConfig(date(2026, 12, 28), pc_s_cfg, costs, RiskConfig()),
+        master,
+        PaperBroker(costs, sim_config=PaperSimConfig(cancel_latency_ns=0)),
+        JsonStateStore(tmp_path / "pc_ambig.json"),
+    )
+    pc_runner._quotes = {"99919000": spot_q, "C3": ce_q, "P4": pe_q}
+    pc_runner._feed_broker_option_tick(ce_q)
+    pc_runner._feed_broker_option_tick(pe_q)
+    pc_runner._start_roll_pair_entry(ce, pe, 1, ce_q, pe_q, 4_165, 4_165, spot_q)
+    assert pc_runner._roll_state is not None
+    pc_runner._roll_state = replace(
+        pc_runner._roll_state,
+        status=RollPairStatus.UNWINDING_ORPHAN,
+        ce_watch=replace(
+            pc_runner._roll_state.ce_watch,
+            status=RollWatchStatus.FILLED,
+            filled_qty=20,
+            avg_fill_paise=4_165,
+            filled_value_paise=83_300,
+        ),
+        pe_watch=replace(
+            pc_runner._roll_state.pe_watch,
+            status=RollWatchStatus.CANCEL_PENDING,
+            active_order_id=None,
+            ambiguous_place=True,
+            cancel_intent=RollCancelIntent.ABORT_CANCEL,
+        ),
+    )
+    pc_runner._maybe_unwind_roll_orphan(t1 + 500)
+    assert pc_runner._state.ce_leg is not None
+    assert pc_runner._state.ce_leg.status in (LegStatus.EXIT_PENDING, LegStatus.CLOSED)
+    assert pc_runner._roll_state is not None and pc_runner._roll_state.ce_handed_off is True
+
+    # 2. HIGH: is_entry_roll_cancel forwarded through dispatch_intents_safe & retry queue,
+    #    and non-abort roll cancel transient error does not trigger _reconcile_needed storm.
+    seen_roll_flags: list[bool] = []
+
+    class _RollFlagBroker:
+        last_order_id: str | None = None
+
+        def submit_intent(
+            self,
+            intent: OrderIntent,
+            ts_ns: int,
+            *,
+            is_entry_roll_cancel: bool = False,
+        ) -> list[OrderUpdate]:
+            del intent, ts_ns
+            seen_roll_flags.append(is_entry_roll_cancel)
+            raise BrokerTransientError("async cancel lag")
+
+        def on_tick(self, tick: Tick) -> list[OrderUpdate]:
+            del tick
+            return []
+
+        def poll_order_updates(self, order_ids: list[str]) -> list[OrderUpdate]:
+            del order_ids
+            return []
+
+        def fetch_order_book(self) -> list[dict[str, object]]:
+            return []
+
+    rf_broker = _RollFlagBroker()
+    cancel_int = OrderIntent(
+        IntentType.CANCEL_ORDER,
+        OptionType.CE,
+        ce,
+        Side.BUY,
+        OrderVariety.NORMAL,
+        OrderType.LIMIT,
+        qty=20,
+        order_id="CE_1",
+    )
+    dispatch_intents_safe(
+        StrangleEngine(pc_s_cfg, costs),
+        rf_broker,
+        StrangleState(phase=StranglePhase.ENTERING, trade_date="2026-12-28"),
+        (cancel_int,),
+        ts_ns=t1,
+        is_entry_roll_cancel=True,
+    )
+    assert seen_roll_flags == [True]
+    rc_runner = TradingSessionRunner(
+        SessionConfig(date(2026, 12, 28), pc_s_cfg, costs, RiskConfig()),
+        master,
+        rf_broker,
+        JsonStateStore(tmp_path / "rc_flag.json"),
+    )
+    _, r_pair = _resting_pair(master, pc_cfg)
+    rc_runner._roll_state = replace(
+        r_pair,
+        ce_watch=replace(
+            r_pair.ce_watch,
+            status=RollWatchStatus.CANCEL_PENDING,
+            cancel_intent=RollCancelIntent.ROLL_NEXT,
+        ),
+    )
+    assert rc_runner._dispatch_single_roll_cancel(cancel_int, t1) is False
+    assert rc_runner._reconcile_needed is True
+    assert seen_roll_flags[-1] is True
+    assert len(rc_runner._pending) == 1
+
+    # 3. HIGH: _ws_last_option_tick_ns tracks BFO independently & watchdog recycles silent BFO.
+    class _StubWs:
+        closed = False
+
+        def close_connection(self) -> None:
+            self.closed = True
+
+    b_cfg = BrokerConfig(
+        api_key="K",
+        client_code="C1",
+        pin="1234",
+        totp_secret="SECRET",
+        ws_stale_timeout_sec=5.0,
+    )
+    sb = SmartAPIBroker(
+        b_cfg, RiskConfig(require_static_ip_for_live=False), TokenBucketRateLimiter(8)
+    )
+    stub_ws = _StubWs()
+    sb._ws_client = stub_ws  # type: ignore[assignment]
+    q_ticks: queue.SimpleQueue[Tick] = queue.SimpleQueue()
+    sb._handle_ws_message(
+        {"exchange_type": 4, "token": "C3", "last_traded_price": 4900},
+        q_ticks,
+        lambda: ist,
+        None,
+    )
+    assert sb.ws_last_option_tick_ns > 0
+    old_opt_ns = sb.ws_last_option_tick_ns - 10_000_000_000
+    sb._ws_last_option_tick_ns = old_opt_ns
+    sb._ws_last_spot_tick_ns = time.monotonic_ns()
+    sb._ws_last_tick_ns = sb._ws_last_spot_tick_ns
+    assert sb.check_ws_watchdog(ist, time.monotonic_ns(), require_option_ticks=False) is False
+    assert sb.check_ws_watchdog(ist, time.monotonic_ns(), require_option_ticks=True) is True
+    assert stub_ws.closed is True
+
+    # 4. HIGH: Truncated late-start OR5 is NOT scored or persisted!
+    mg_runner = TradingSessionRunner(
+        SessionConfig(
+            date(2026, 12, 28),
+            StrategyConfig(entry_start_ist="09:20:00", entry_end_ist="10:00:00"),
+            costs,
+            RiskConfig(),
+            move_gate=MoveGateConfig(history_csv=str(tmp_path / "h.csv")),
+        ),
+        master,
+        PaperBroker(costs),
+        JsonStateStore(tmp_path / "late_or5.json"),
+    )
+    mg_runner._gate_history = [
+        Bar5m(
+            datetime(2026, 12, 24, 9, 15, tzinfo=UTC),
+            100.0,
+            101.0,
+            99.0,
+            100.0,
+        )
+    ]
+    mg_runner._prepared_gate = PreparedMoveGate(
+        date(2026, 12, 28),
+        50,
+        0.6,
+        (),
+        300,
+        (0.0,) * 13,
+        (1.0,) * 13,
+        0.0,
+        (0.0,) * 13,
+        0.0,
+        (0.0,) * 13,
+        (),
+    )
+    mg_runner.process_tick(Tick("99919000", 8_000_000, 0, 0, 1_000, parse_ist_time_sec("09:16:00")))
+    mg_runner.process_tick(Tick("99919000", 8_005_000, 0, 0, 2_000, parse_ist_time_sec("09:19:50")))
+    mg_runner.process_tick(Tick("99919000", 8_006_000, 0, 0, 3_000, parse_ist_time_sec("09:20:01")))
+    assert mg_runner.gate_decision is not None
+    assert mg_runner.gate_decision.reason == "DEGRADED_OR5_DATA"
+    assert not (tmp_path / "late_or5_gate.json").exists()
+
+    # 5. HIGH: Post-restart Leg 1 fill in _sync_roll_pair_with_state reacts on resting sibling!
+    sync_cfg = TargetPremiumRollConfig(
+        target_premium_paise=4_900,
+        target_min_paise=4_400,
+        entry_limit_cap_paise=5_200,
+        roll_trigger_paise=6_000,
+        roll_max_buy_limit_paise=5_800,
+        max_combined_per_share_paise=6_000,
+        modify_cooldown_ns=0,
+    )
+    sync_s_cfg = replace(pc_s_cfg, premium_roll=sync_cfg)
+    sync_runner = TradingSessionRunner(
+        SessionConfig(date(2026, 12, 28), sync_s_cfg, costs, RiskConfig()),
+        master,
+        PaperBroker(costs, sim_config=PaperSimConfig(cancel_latency_ns=0)),
+        JsonStateStore(tmp_path / "sync_react.json"),
+    )
+    _, s_pair = _resting_pair(master, sync_cfg, ce_limit=4_500, pe_limit=4_500)
+    sync_runner._roll_state = s_pair
+    sync_runner._state = StrangleState(
+        phase=StranglePhase.ENTERING,
+        trade_date="2026-12-28",
+        ce_leg=LegPosition(
+            contract=ce,
+            qty=20,
+            status=LegStatus.OPEN,
+            entry_price_paise=4_500,
+            entry_filled_qty=20,
+            entry_order_id="CE_1",
+        ),
+        pe_leg=LegPosition(
+            contract=pe,
+            qty=20,
+            status=LegStatus.ENTRY_PENDING,
+            entry_order_id="PE_1",
+        ),
+    )
+    sync_runner._sync_roll_pair_with_state((), allow_repairs=True)
+    assert sync_runner._roll_state is not None
+    assert sync_runner._roll_state.rem_budget_paise == 1_500
+    assert sync_runner._roll_state.pe_watch.cancel_intent is RollCancelIntent.REPRICE_MATCH
+
+    # 6. HIGH: dynamic_buy_stop retired OIDs polled, late fill halts, freeze guard, entry_ts_ns.
+    dp_cfg = DynamicPairConfig(
+        entry=DynamicEntryConfig(
+            rebound_bps=500, buy_limit_buffer_bps=200, min_entry_price_paise=500
+        ),
+        cancel_confirm_timeout_sec=7,
+    )
+    dp_s_cfg = StrategyConfig(
+        entry_mode="dynamic_buy_stop",
+        dynamic_pair=dp_cfg,
+        entry_order_type="LIMIT",
+        exit_order_type="LIMIT",
+        allow_raw_market_orders=False,
+        max_order_qty=20,
+    )
+    dp_runner = TradingSessionRunner(
+        SessionConfig(date(2026, 12, 28), dp_s_cfg, costs, RiskConfig()),
+        master,
+        PaperBroker(costs),
+        JsonStateStore(tmp_path / "dp_audit.json"),
+    )
+    dp_runner._start_dynamic_pair_entry(ce, pe, 2, ce_q, pe_q, spot_q)
+    assert dp_runner._pair_state is None
+    assert any("DYNAMIC_ENTRY_QTY_EXCEEDS_FREEZE" in a for a in dp_runner.health.alerts)
+    dp_runner._pair_state = DynamicPairState(
+        status=PairStatus.WATCHING,
+        ce_watch=LegEntryWatch(
+            contract=ce,
+            qty=20,
+            status=WatchStatus.ORDER_RESTING,
+            order_id="DCE_2",
+            retired_order_ids=("DCE_1",),
+        ),
+        pe_watch=LegEntryWatch(
+            contract=pe,
+            qty=20,
+            status=WatchStatus.ORDER_RESTING,
+            order_id="DPE_1",
+        ),
+    )
+    tracked = dp_runner._collect_tracked_order_ids()
+    assert "DCE_2" in tracked and "DCE_1" in tracked and "DPE_1" in tracked
+    dp_runner._handle_pair_update(
+        OrderUpdate("DCE_1", "C3", OrderStatus.COMPLETE, 20, 4_165, t1 + 100)
+    )
+    assert dp_runner._state.phase is StranglePhase.HALTED
+    assert dp_runner._state.halt_reason == "STALE_RETIRED_ORDER_FILL"
+
+    # 7. HIGH: non-mapping cancelOrder reply raises classified BrokerAmbiguousOrderError.
+    class _CorruptCancelClient:
+        def cancelOrder(self, order_id: str, variety: str) -> object:
+            del order_id, variety
+            return "corrupt-html-502"
+
+    sb_cancel = SmartAPIBroker(
+        b_cfg,
+        RiskConfig(require_static_ip_for_live=False),
+        TokenBucketRateLimiter(8),
+        SmartAPIDeps(_CorruptCancelClient(), lambda _s: "123456", lambda: "203.0.113.1"),
+    )
+    with pytest.raises(BrokerAmbiguousOrderError):
+        sb_cancel._cancel_and_verify(cancel_int)
+
+    # 8. HIGH: _handle_startup_kill_switch halts IDLE state even with no open intents.
+    kill_path = tmp_path / "KILL_SWITCH"
+    kill_path.write_text("STOP", encoding="utf-8")
+    ks_runner = TradingSessionRunner(
+        SessionConfig(
+            date(2026, 12, 28),
+            pc_s_cfg,
+            costs,
+            RiskConfig(kill_switch_file=str(kill_path)),
+        ),
+        master,
+        PaperBroker(costs),
+        JsonStateStore(tmp_path / "ks_idle.json"),
+    )
+    assert cli._handle_startup_kill_switch(ks_runner, threading.Event()) is True
+    assert ks_runner.state.phase is StranglePhase.HALTED
+    assert ks_runner.state.halt_reason == ExitReason.KILL_SWITCH
+
+    # 9. Quick-win validations: sl_pct >= 1.0, auto_exit_ist <= squareoff, max_order_qty < lot_size.
+    with pytest.raises(ValueError, match="sl_pct"):
+        StrategyConfig(sl_pct=1.0)
+    with pytest.raises(ValueError, match="max_order_qty"):
+        cli._run_plan_allocation(
+            cli.build_parser().parse_args(
+                [
+                    "plan-allocation",
+                    "--capital-inr",
+                    "10000",
+                    "--ce-price",
+                    "49",
+                    "--pe-price",
+                    "49",
+                    "--max-order-qty",
+                    "10",
+                ]
+            )
+        )
+    bad_auto = cli.build_parser().parse_args(["paper-live", "--auto-exit-ist", "15:00:00"])
+    with pytest.raises(ValueError, match="auto-exit-ist"):
+        cli._build_session_configs(bad_auto, is_live=False, static_v4=None, static_v6=None)

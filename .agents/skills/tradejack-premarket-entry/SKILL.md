@@ -34,7 +34,7 @@ Never guess option math mentally. Use TradeJack's deterministic pure-stdlib scri
    *(With `--merge` and no `--start`, defaults to `latest CSV bar - 2d` so daily sync is 1 fast chunk.)* Treat `move-gate` as a **volatility-regime filter**, never a standalone profit predictor. Record `expected_excursion_bps` and `nested_oos_cutoff`.
 
 3. **Contract rollover & expiry check:**
-   - Lot size: **`20`** through `31DEC2026`, **`25`** from **`07JAN2027`** onward (`calc_strangle_card.py` and `plan-allocation` auto-select by `--trade-date`).
+   - Lot size: **`20`** through `31DEC2026`, **`25`** from **`07JAN2027`** onward (`calc_strangle_card.py` and `plan-allocation` auto-select by `--expiry-date`, or `--trade-date` when `--expiry-date` is omitted).
    - Holiday-shifted weekly expiries (`BSE_TRADING_HOLIDAYS_2026_2027`): `2026-03-25`, `2026-05-27`, `2027-04-13`. *(H2 2027 has no full-day weekday holidays; 2023–2025 training dates are not bundled.)*
    - Hard exit: **`12:00:00 IST`** on expiry/0-DTE; **`15:10:00 IST`** on non-expiry days.
 

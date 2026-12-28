@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -1029,7 +1030,14 @@ class PaperBroker:
             return []
         return self._apply_cancel(order_id, intent.variety, ts_ns)
 
-    def submit_intent(self, intent: OrderIntent, ts_ns: int) -> list[OrderUpdate]:
+    def submit_intent(
+        self,
+        intent: OrderIntent,
+        ts_ns: int,
+        *,
+        is_entry_roll_cancel: bool = False,
+    ) -> list[OrderUpdate]:
+        del is_entry_roll_cancel
         self._last_order_id = None
         if (
             self._sim.reject_market_orders
@@ -1513,6 +1521,8 @@ class SmartAPIBroker:
         self._ws_last_msg_ns = 0
         self._ws_last_tick_ns = 0
         self._ws_last_spot_tick_ns = 0
+        self._ws_last_option_tick_ns = 0
+        self._ws_last_option_activity_ns = 0
         self._ws_reconnects = 0
         self._ws_reconnected_event = threading.Event()
         self._ws_auth_error_event = threading.Event()
@@ -1536,6 +1546,11 @@ class SmartAPIBroker:
     def ws_last_spot_tick_ns(self) -> int:
         with self._ws_lock:
             return self._ws_last_spot_tick_ns
+
+    @property
+    def ws_last_option_tick_ns(self) -> int:
+        with self._ws_lock:
+            return self._ws_last_option_tick_ns
 
     @property
     def ws_connected(self) -> bool:
@@ -2022,6 +2037,20 @@ class SmartAPIBroker:
             error=None,
         )
 
+    @staticmethod
+    def _validate_cancel_response(resp: object, order_id: str) -> None:
+        if not isinstance(resp, Mapping):
+            raise classify_smartapi_response(resp, f"cancelOrder({order_id})", is_write=True)
+        if resp.get("status") is False:
+            classified = classify_smartapi_response(resp, f"cancelOrder({order_id})")
+            if isinstance(classified, (BrokerAuthError, BrokerRateLimitError)):
+                raise classified
+            logger.warning(
+                "SmartAPI cancelOrder %s returned status=False: %s",
+                order_id,
+                resp.get("message", "unknown"),
+            )
+
     def _cancel_and_verify(self, intent: OrderIntent) -> list[OrderUpdate]:
         if not intent.order_id or self._client is None:
             return []
@@ -2031,15 +2060,7 @@ class SmartAPIBroker:
             raise classify_broker_exception(
                 exc, f"cancelOrder({intent.order_id})", is_write=True
             ) from exc
-        if isinstance(resp, Mapping) and resp.get("status") is False:
-            classified = classify_smartapi_response(resp, f"cancelOrder({intent.order_id})")
-            if isinstance(classified, (BrokerAuthError, BrokerRateLimitError)):
-                raise classified
-            logger.warning(
-                "SmartAPI cancelOrder %s returned status=False: %s",
-                intent.order_id,
-                resp.get("message", "unknown"),
-            )
+        self._validate_cancel_response(resp, intent.order_id)
         self._last_order_id = intent.order_id
         # Single orderBook() fetch per attempt; return terminal state immediately if present.
         for attempt in range(_CANCEL_VERIFY_ATTEMPTS):
@@ -2177,6 +2198,8 @@ class SmartAPIBroker:
             self._ws_last_msg_ns = 0
             self._ws_last_tick_ns = 0
             self._ws_last_spot_tick_ns = 0
+            self._ws_last_option_tick_ns = 0
+            self._ws_last_option_activity_ns = time.monotonic_ns()
             thread = threading.Thread(
                 target=self._run_ws_loop,
                 args=(ws_cls, token_list, tick_queue, ist_sec_provider, depth_callback),
@@ -2227,24 +2250,45 @@ class SmartAPIBroker:
             except Exception as exc:  # noqa: BLE001 — reconnect loop re-subscribes
                 logger.warning("Dynamic WS subscribe failed: %s", exc)
 
-    def check_ws_watchdog(self, now_ist_sec: int, now_ns: int) -> bool:
+    def check_ws_watchdog(
+        self,
+        now_ist_sec: int,
+        now_ns: int,
+        *,
+        require_option_ticks: bool = False,
+    ) -> bool:
         """Force recycle of a silent half-open WebSocket during market hours."""
         if not is_market_hours_ist(now_ist_sec) or self._ws_stop.is_set():
             return False
         with self._ws_lock:
             last_tick = self._ws_last_tick_ns
             last_msg = self._ws_last_msg_ns
+            last_opt = self._ws_last_option_tick_ns
+            last_opt_act = self._ws_last_option_activity_ns
             ws = self._ws_client
         # Track tick staleness independently from pong keepalives during market hours.
         last_activity = last_tick if last_tick > 0 else last_msg
         stale_ns = round(self._cfg.ws_stale_timeout_sec * 1_000_000_000)
-        if last_activity <= 0 or (now_ns >= last_activity and (now_ns - last_activity) < stale_ns):
+        general_stale = last_activity > 0 and (
+            now_ns >= last_activity and (now_ns - last_activity) >= stale_ns
+        )
+        opt_ref = last_opt if last_opt > 0 else last_opt_act
+        option_stale = (
+            require_option_ticks
+            and opt_ref > 0
+            and now_ns >= opt_ref
+            and (now_ns - opt_ref) >= stale_ns
+        )
+        if not general_stale and not option_stale:
             return False
         if ws is None:
             return False
+        silent_ref = opt_ref if (option_stale and not general_stale) else last_activity
+        stream_label = "BFO option stream" if (option_stale and not general_stale) else "feed"
         logger.warning(
-            "SmartWebSocketV2 silent for %.1fs during market hours; forcing reconnect",
-            max(0, now_ns - last_activity) / 1_000_000_000,
+            "SmartWebSocketV2 %s silent for %.1fs during market hours; forcing reconnect",
+            stream_label,
+            max(0, now_ns - silent_ref) / 1_000_000_000,
         )
         try:
             ws.close_connection()
@@ -2362,6 +2406,9 @@ class SmartAPIBroker:
                     self._ws_last_tick_ns = now_ns
                     if str(msg.get("exchange_type") or "") == "3" or tick.token == "99919000":  # noqa: S105
                         self._ws_last_spot_tick_ns = now_ns
+                    else:
+                        self._ws_last_option_tick_ns = now_ns
+                        self._ws_last_option_activity_ns = now_ns
                 tick_queue.put(tick)
         except (AttributeError, TypeError, ValueError, OverflowError) as exc:
             logger.warning("Malformed WS tick dropped: %s", exc)
@@ -2702,6 +2749,23 @@ def _record_dispatch_exception(
     return state, abort_entries
 
 
+def _submit_intent_with_roll_flag(
+    broker: BrokerAdapter,
+    intent: OrderIntent,
+    ts_ns: int,
+    *,
+    is_entry_roll_cancel: bool,
+) -> list[OrderUpdate]:
+    if is_entry_roll_cancel and intent.intent_type is IntentType.CANCEL_ORDER:
+        submit_fn: Any = broker.submit_intent
+        if "is_entry_roll_cancel" in inspect.signature(submit_fn).parameters:
+            return cast(
+                list[OrderUpdate],
+                submit_fn(intent, ts_ns, is_entry_roll_cancel=True),
+            )
+    return broker.submit_intent(intent, ts_ns)
+
+
 def dispatch_intents_safe(
     engine: StrangleEngine,
     broker: BrokerAdapter,
@@ -2713,6 +2777,7 @@ def dispatch_intents_safe(
     tag_intent: Callable[[StrangleState, OrderIntent], tuple[StrangleState, OrderIntent]]
     | None = None,
     on_cancel_update: Callable[[OrderUpdate], bool] | None = None,
+    is_entry_roll_cancel: bool = False,
 ) -> tuple[StrangleState, list[tuple[OrderIntent, Exception]]]:
     """Execute intents safely: isolate per-leg failures & never blind-exit unconfirmed cancels."""
     failures: list[tuple[OrderIntent, Exception]] = []
@@ -2732,7 +2797,12 @@ def dispatch_intents_safe(
         if exec_intent is None:
             continue
         try:
-            upds = broker.submit_intent(exec_intent, ts_ns)
+            upds = _submit_intent_with_roll_flag(
+                broker,
+                exec_intent,
+                ts_ns,
+                is_entry_roll_cancel=is_entry_roll_cancel,
+            )
         except Exception as exc:  # noqa: BLE001 — isolate per-leg failure (no sibling abort)
             state, stop_entries = _record_dispatch_exception(
                 state, exec_intent, exc, ts_ns, on_state_step, unconfirmed_cancel_legs, failures

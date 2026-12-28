@@ -177,6 +177,10 @@ class DynamicPairCoordinator:
             pe_w.status,
             pair.abort_reason or reason,
             orphan_on_pending=orphan_on_pending,
+            ce_filled_qty=ce_w.filled_qty,
+            pe_filled_qty=pe_w.filled_qty,
+            ce_target_qty=ce_w.qty,
+            pe_target_qty=pe_w.qty,
         )
         return replace(pair, status=st, ce_watch=ce_w, pe_watch=pe_w, abort_reason=r), ce_i + pe_i
 
@@ -235,7 +239,14 @@ class DynamicPairCoordinator:
             )
         updated = _with_watch(_with_watch(pair, side, next_w), other_side, other_w)
         st, r = _derive_status(
-            pair.status, updated.ce_watch.status, updated.pe_watch.status, reason
+            pair.status,
+            updated.ce_watch.status,
+            updated.pe_watch.status,
+            reason,
+            ce_filled_qty=updated.ce_watch.filled_qty,
+            pe_filled_qty=updated.pe_watch.filled_qty,
+            ce_target_qty=updated.ce_watch.qty,
+            pe_target_qty=updated.pe_watch.qty,
         )
         return replace(updated, status=st, abort_reason=r), leg_ints + sib_ints
 

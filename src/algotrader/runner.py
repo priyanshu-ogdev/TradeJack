@@ -971,7 +971,12 @@ class TradingSessionRunner:
             return
         if ce_chg or pe_chg:
             self._finalize_synced_roll_pair(cur, now_ns, allow_repairs=allow_repairs)
-            pending_ints = ce_ints + pe_ints
+            react_ints = (
+                self._maybe_react_sibling_after_sync(pair, now_ns)
+                if (allow_repairs or kill_active)
+                else ()
+            )
+            pending_ints = ce_ints + pe_ints + react_ints
             if (allow_repairs or kill_active) and pending_ints:
                 self._dispatch_roll_intents(pending_ints, now_ns)
         elif (
@@ -992,6 +997,58 @@ class TradingSessionRunner:
             self._handoff_filled_roll_legs(self._roll_state, (), now_ns)
             self._finalize_terminal_roll_pair()
             self._save_roll_pair_state()
+
+    def _maybe_react_sibling_after_sync(
+        self,
+        prev_pair: RollPairState,
+        now_ns: int,
+    ) -> tuple[OrderIntent, ...]:
+        coord = self._roll_coord
+        cur = self._roll_state
+        if coord is None or cur is None:
+            return ()
+        extra: list[OrderIntent] = []
+        changed = False
+        for side, other_side in (
+            (OptionType.CE, OptionType.PE),
+            (OptionType.PE, OptionType.CE),
+        ):
+            prev_w = prev_pair.ce_watch if side is OptionType.CE else prev_pair.pe_watch
+            cur_w = cur.ce_watch if side is OptionType.CE else cur.pe_watch
+            other_w = cur.ce_watch if other_side is OptionType.CE else cur.pe_watch
+            if (
+                prev_w.status is RollWatchStatus.FILLED
+                or cur_w.status is not RollWatchStatus.FILLED
+                or other_w.status
+                not in (RollWatchStatus.ORDER_RESTING, RollWatchStatus.PARTIAL_FILL)
+            ):
+                continue
+            upd_other, r_ints, r_reason = coord._react_sibling_after_update(  # noqa: SLF001
+                cur,
+                cur_w,
+                other_w,
+                cur.matched_ref_paise,
+                cur.rem_budget_paise,
+                self._last_ist_sec,
+                now_ns,
+                min_option_premium_paise=self._cfg.min_option_premium_paise,
+                entry_end_sec=self._cfg.entry_end_sec,
+            )
+            if upd_other != other_w or r_reason != cur.abort_reason:
+                cur = (
+                    replace(cur, ce_watch=upd_other, abort_reason=r_reason)
+                    if other_side is OptionType.CE
+                    else replace(cur, pe_watch=upd_other, abort_reason=r_reason)
+                )
+                changed = True
+            extra.extend(r_ints)
+        if changed:
+            st, reason = _derive_pair_status(
+                cur.status, cur.ce_watch, cur.pe_watch, cur.abort_reason
+            )
+            self._roll_state = replace(cur, status=st, abort_reason=reason)
+            self._save_roll_pair_state()
+        return tuple(extra)
 
     def _clear_leg_entry_for_roll(self, side: OptionType) -> None:
         leg = self._state.ce_leg if side is OptionType.CE else self._state.pe_leg
@@ -1288,6 +1345,7 @@ class TradingSessionRunner:
                 return True
             return False
 
+        is_roll_cancel = self._is_non_abort_roll_cancel(raw)
         prev_phase = self._state.phase
         self._telemetry.record_write(ts_ns)
         next_state, failures = dispatch_intents_safe(
@@ -1299,6 +1357,7 @@ class TradingSessionRunner:
             on_state_step=self._save_state,
             tag_intent=self._tag_intent_and_state,
             on_cancel_update=_capture_cancel,
+            is_entry_roll_cancel=is_roll_cancel,
         )
         self._state = next_state
         self._stamp_closed_ist_sec(prev_phase)
@@ -1311,7 +1370,12 @@ class TradingSessionRunner:
             elif isinstance(exc, (BrokerTransientError, BrokerRateLimitError, BrokerAuthError)):
                 if isinstance(exc, BrokerAuthError):
                     self._try_refresh_auth()
-                self._enqueue_if_retryable(failed_intent, ts_ns, attempt=retry_attempt)
+                self._enqueue_if_retryable(
+                    failed_intent,
+                    ts_ns,
+                    attempt=retry_attempt,
+                    is_entry_roll_cancel=is_roll_cancel,
+                )
             self._reconcile_needed = True
         for upd in sync_updates:
             self._handle_roll_pair_update(upd, allow_plan_roll=False)
@@ -1602,6 +1666,68 @@ class TradingSessionRunner:
                     else replace(self._state, pe_leg=closed_leg)
                 )
 
+    def _handoff_confirmed_roll_legs_for_unwind(self, ts_ns: int) -> tuple[OptionType, ...]:
+        coord = self._roll_coord
+        pair = self._roll_state
+        if coord is None or pair is None:
+            return ()
+        handed_sides: list[OptionType] = []
+        for leg_side, w, handed in (
+            (OptionType.CE, pair.ce_watch, pair.ce_handed_off),
+            (OptionType.PE, pair.pe_watch, pair.pe_handed_off),
+        ):
+            if w.status is not RollWatchStatus.FILLED or handed:
+                continue
+            self._sync_state_leg_before_handoff(leg_side, w)
+            self._state, _ = self._engine.hand_off_filled_entry(
+                self._state,
+                leg_side,
+                w.filled_qty,
+                w.avg_fill_paise,
+                w.active_order_id,
+                ts_ns=ts_ns,
+            )
+            post_leg = self._state.ce_leg if leg_side is OptionType.CE else self._state.pe_leg
+            if (
+                post_leg is not None
+                and post_leg.status is not LegStatus.ENTRY_PENDING
+                and self._roll_state is not None
+            ):
+                self._roll_state = coord.mark_handed_off(self._roll_state, leg_side)
+                handed_sides.append(leg_side)
+        return tuple(handed_sides)
+
+    def _unwind_ambiguous_orphan_filled_legs(self, pair: RollPairState, ts_ns: int) -> None:
+        has_ambiguous_sibling = any(
+            w.status is RollWatchStatus.CANCEL_PENDING and w.active_order_id is None
+            for w in (pair.ce_watch, pair.pe_watch)
+        )
+        if not has_ambiguous_sibling:
+            return
+        handed = self._handoff_confirmed_roll_legs_for_unwind(ts_ns)
+        if not handed:
+            return
+        sq_ce = self._state.ce_leg if OptionType.CE in handed else None
+        sq_pe = self._state.pe_leg if OptionType.PE in handed else None
+        sq_next, sq_ints = self._engine.force_squareoff(
+            replace(self._state, ce_leg=sq_ce, pe_leg=sq_pe),
+            ExitReason.ORPHAN_UNWIND,
+            now_ns=ts_ns,
+        )
+        merged_ce = sq_next.ce_leg if sq_ce is not None else self._state.ce_leg
+        merged_pe = sq_next.pe_leg if sq_pe is not None else self._state.pe_leg
+        self._state = replace(
+            self._state,
+            phase=_compute_phase(self._state.phase, merged_ce, merged_pe),
+            last_exit_reason=sq_next.last_exit_reason,
+            ce_leg=merged_ce,
+            pe_leg=merged_pe,
+        )
+        self._save_state(self._state)
+        self._save_roll_pair_state()
+        if sq_ints:
+            self._dispatch_resilient(self._state, sq_ints, ts_ns)
+
     def _maybe_unwind_roll_orphan(self, ts_ns: int) -> None:
         pair = self._roll_state
         if (
@@ -1615,21 +1741,9 @@ class TradingSessionRunner:
             for w in (pair.ce_watch, pair.pe_watch)
         )
         if not settled:
+            self._unwind_ambiguous_orphan_filled_legs(pair, ts_ns)
             return
-        for leg_side, w, handed in (
-            (OptionType.CE, pair.ce_watch, pair.ce_handed_off),
-            (OptionType.PE, pair.pe_watch, pair.pe_handed_off),
-        ):
-            if w.status is RollWatchStatus.FILLED and not handed:
-                self._sync_state_leg_before_handoff(leg_side, w)
-                self._state, _ = self._engine.hand_off_filled_entry(
-                    self._state,
-                    leg_side,
-                    w.filled_qty,
-                    w.avg_fill_paise,
-                    w.active_order_id,
-                    ts_ns=ts_ns,
-                )
+        self._handoff_confirmed_roll_legs_for_unwind(ts_ns)
         self._close_unfilled_roll_legs(pair)
         self._state, sq_ints = self._engine.force_squareoff(
             self._state, ExitReason.ORPHAN_UNWIND, now_ns=ts_ns
@@ -1814,6 +1928,10 @@ class TradingSessionRunner:
         self._cancel_roll_pair_on_kill(ts_ns, reason=reason.value)
         if self._reconcile_needed or self._has_queued_exit(self._state):
             return
+        if reason is ExitReason.KILL_SWITCH and self._roll_state is not None:
+            handed = self._handoff_confirmed_roll_legs_for_unwind(ts_ns)
+            if handed:
+                self._save_roll_pair_state()
         if self._pair_state is None and self._roll_state is None:
             self._state, intents = self._engine.force_squareoff(self._state, reason, now_ns=ts_ns)
         else:
@@ -2041,17 +2159,50 @@ class TradingSessionRunner:
                 self._enqueue_if_retryable(intent, ts_ns)
             self._reconcile_needed = True
 
+    def _maybe_flag_pair_partial_cancel_reconcile(
+        self, pair: DynamicPairState, update: OrderUpdate
+    ) -> None:
+        if update.status not in (OrderStatus.CANCELLED, OrderStatus.REJECTED):
+            return
+        if update.filled_qty != 0:
+            return
+        prev_w = (
+            pair.ce_watch
+            if pair.ce_watch.order_id == update.order_id
+            else (pair.pe_watch if pair.pe_watch.order_id == update.order_id else None)
+        )
+        if prev_w is not None and prev_w.filled_qty > 0:
+            self._health.record_alert(
+                f"PARTIAL_CANCEL_ZERO_FILL_RECONCILE: {prev_w.contract.symbol} {update.order_id}"
+            )
+            self._reconcile_needed = True
+
     def _handle_pair_update(self, update: OrderUpdate) -> None:
         coord = self._pair_coord
         pair = self._pair_state
         if coord is None or pair is None:
             return
+        if update.filled_qty > 0 and self._is_retired_oid(
+            (pair.ce_watch, pair.pe_watch), update.order_id
+        ):
+            self._health.record_alert("HALTED: STALE_RETIRED_ORDER_FILL")
+            self._state = replace(
+                self._state,
+                phase=StranglePhase.HALTED,
+                halt_reason="STALE_RETIRED_ORDER_FILL",
+            )
+            self._save_state(self._state)
+            return
         next_pair, intents, newly_filled = coord.on_order_update(
             pair, update, self._last_ist_sec, update.ts_ns
         )
+        if next_pair == pair:
+            self._maybe_flag_pair_partial_cancel_reconcile(pair, update)
+            return
         self._pair_state = next_pair
         skip_sl = next_pair.status is PairStatus.UNWINDING_ORPHAN
         for leg_side in newly_filled:
+            prev_phase = self._state.phase
             w = next_pair.ce_watch if leg_side is OptionType.CE else next_pair.pe_watch
             self._state, sl_ints = self._engine.hand_off_filled_entry(
                 self._state,
@@ -2061,6 +2212,15 @@ class TradingSessionRunner:
                 w.order_id,
                 ts_ns=update.ts_ns,
             )
+            if (
+                prev_phase is not StranglePhase.ACTIVE_BOTH
+                and self._state.phase is StranglePhase.ACTIVE_BOTH
+            ):
+                self._state = replace(
+                    self._state,
+                    entry_ts_ns=update.ts_ns,
+                    entry_epoch_ms=time.time_ns() // 1_000_000,
+                )
             post_leg = self._state.ce_leg if leg_side is OptionType.CE else self._state.pe_leg
             if post_leg is not None and post_leg.status is not LegStatus.ENTRY_PENDING:
                 self._pair_state = coord.mark_handed_off(self._pair_state, leg_side)
@@ -2185,6 +2345,11 @@ class TradingSessionRunner:
             return
         ce_qty = lots * ce.lot_size
         pe_qty = lots * pe.lot_size
+        if ce_qty > min(self._cfg.max_order_qty, ce.freeze_qty) or pe_qty > min(
+            self._cfg.max_order_qty, pe.freeze_qty
+        ):
+            self._health.record_alert(f"DYNAMIC_ENTRY_QTY_EXCEEDS_FREEZE: {ce_qty}/{pe_qty}")
+            return
         if not self._has_pair_ops_headroom():
             return
         prev_state = self._state
@@ -2673,9 +2838,23 @@ class TradingSessionRunner:
         for failed_intent, exc in failures:
             self._handle_dispatch_failure(failed_intent, exc, ts_ns, prev_legs)
 
-    def _enqueue_if_retryable(self, intent: OrderIntent, ts_ns: int, *, attempt: int = 1) -> None:
-        if self._pending.enqueue(intent, ts_ns, attempt=attempt):
+    def _enqueue_if_retryable(
+        self,
+        intent: OrderIntent,
+        ts_ns: int,
+        *,
+        attempt: int = 1,
+        is_entry_roll_cancel: bool = False,
+    ) -> bool:
+        enqueued = self._pending.enqueue(
+            intent,
+            ts_ns,
+            attempt=attempt,
+            is_entry_roll_cancel=is_entry_roll_cancel,
+        )
+        if enqueued:
             self._health.pending_retries_enqueued += 1
+        return enqueued
 
     def _force_sl_rejected_exit(self, ts_ns: int) -> None:
         if self._roll_state is not None or self._pair_state is not None:
@@ -3022,6 +3201,9 @@ class TradingSessionRunner:
                     for oid in (w.active_order_id, w.roll_pending_oid, *w.retired_order_ids)
                     if oid
                 )
+        if self._pair_state is not None:
+            for w in (self._pair_state.ce_watch, self._pair_state.pe_watch):
+                tracked.extend(oid for oid in (w.order_id, *w.retired_order_ids) if oid)
         return list(dict.fromkeys(tracked))
 
     def poll_open_orders(self, now_ns: int | None = None) -> None:
@@ -3099,6 +3281,21 @@ class TradingSessionRunner:
             reason=leg.exit_reason or ExitReason.MANUAL,
         )
 
+    def _cancel_alert_timeout_ns(self, leg: LegPosition) -> int:
+        if (
+            self._roll_state is not None
+            and leg.status is LegStatus.ENTRY_PENDING
+            and self._cfg.premium_roll is not None
+        ):
+            return self._cfg.premium_roll.cancel_confirm_timeout_sec * _ONE_SEC_NS
+        if (
+            self._pair_state is not None
+            and leg.status is LegStatus.ENTRY_PENDING
+            and self._cfg.dynamic_pair is not None
+        ):
+            return self._cfg.dynamic_pair.cancel_confirm_timeout_sec * _ONE_SEC_NS
+        return _CANCEL_ALERT_NS
+
     def _repair_missing_exchange_orders(self, now_ns: int) -> None:
         if self._reconcile_needed or self._state.phase is StranglePhase.HALTED:
             return
@@ -3108,15 +3305,7 @@ class TradingSessionRunner:
         ):
             if leg is None or leg.status is LegStatus.CLOSED or leg.qty <= 0:
                 continue
-            cancel_alert_ns = (
-                self._cfg.premium_roll.cancel_confirm_timeout_sec * _ONE_SEC_NS
-                if (
-                    self._roll_state is not None
-                    and leg.status is LegStatus.ENTRY_PENDING
-                    and self._cfg.premium_roll is not None
-                )
-                else _CANCEL_ALERT_NS
-            )
+            cancel_alert_ns = self._cancel_alert_timeout_ns(leg)
             if (
                 leg.pending_cancel_order_id is not None
                 and leg.pending_cancel_sent_ns >= 0
@@ -3178,23 +3367,41 @@ class TradingSessionRunner:
         if callable(consume_rc) and consume_rc():
             self._reconcile_needed = True
 
+        has_active_opts = (
+            self._has_open_exposure(self._state)
+            or self._roll_state is not None
+            or self._pair_state is not None
+        )
         watchdog = getattr(md, "check_ws_watchdog", None)
         if callable(watchdog):
-            watchdog(now_ist_sec, now_ns)
+            wd_code = getattr(watchdog, "__code__", None)
+            if (
+                has_active_opts
+                and wd_code is not None
+                and "require_option_ticks" in wd_code.co_varnames
+            ):
+                watchdog(now_ist_sec, now_ns, require_option_ticks=True)
+            else:
+                watchdog(now_ist_sec, now_ns)
 
         if not is_market_hours_ist(now_ist_sec):
             return
         last_ws_ns = getattr(md, "ws_last_tick_ns", -1)
         last_spot_ws_ns = getattr(md, "ws_last_spot_tick_ns", last_ws_ns)
+        last_opt_ws_ns = getattr(md, "ws_last_option_tick_ns", last_ws_ns)
         fetch_ltp = getattr(md, "fetch_ltp_paise", None)
         if last_ws_ns < 0 or not callable(fetch_ltp):
             return
         last_spot_seen = max(last_spot_ws_ns, self._last_spot_tick_ns)
+        opt_silent = has_active_opts and (
+            last_opt_ws_ns == 0 or (now_ns - last_opt_ws_ns) >= self._rest_fallback_after_ns
+        )
         silent = (
             last_ws_ns == 0
             or (now_ns - last_ws_ns) >= self._rest_fallback_after_ns
             or last_spot_seen == 0
             or (now_ns - last_spot_seen) >= self._rest_fallback_after_ns
+            or opt_silent
         )
         if not silent or (now_ns - self._last_rest_poll_ns) < self._rest_fallback_interval_ns:
             return
@@ -3629,12 +3836,15 @@ class TradingSessionRunner:
         prices = [item[2] for item in ordered]
         first_sec = ordered[0][0]
         if self._or5_ws_count == 0 or first_sec > _OR5_LATE_START_SEC:
+            self._health.record_alert("MOVE_GATE_DEGRADED_OR5_DATA")
             logger.warning(
-                "OR5 quality degraded: ws=%d rest=%d first_sec=%d",
+                "OR5 quality degraded (ws=%d rest=%d first_sec=%d); refusing to score/persist",
                 self._or5_ws_count,
                 self._or5_rest_count,
                 first_sec,
             )
+            self._gate_decision = self._missing_gate_decision("DEGRADED_OR5_DATA")
+            return
         bar = Bar5m(
             ts_ist=datetime(
                 self._trade_date.year,

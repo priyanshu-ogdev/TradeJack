@@ -95,8 +95,8 @@ class StrategyConfig:
         object.__setattr__(self, "squareoff_sec", sq_sec)
         object.__setattr__(self, "expiry_day_squareoff_sec", exp_sq_sec)
         sl_bps = round(self.sl_pct * 10_000)
-        if sl_bps < 1:
-            raise ValueError(f"sl_pct too small ({self.sl_pct}); rounds below 1 bps")
+        if not (1 <= sl_bps < 10_000):
+            raise ValueError(f"sl_pct must be strictly between 0 and 1; got {self.sl_pct}")
         trail_dist_bps = round(self.trail_distance_pct * 10_000)
         if trail_dist_bps < 1:
             raise ValueError(

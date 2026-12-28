@@ -884,7 +884,18 @@ def _build_session_configs(
         if mg_csv is not None
         else None
     )
+    _validate_auto_exit_ist(args, s_cfg)
     return s_cfg, risk_cfg, sizing_cfg, mg_cfg
+
+
+def _validate_auto_exit_ist(args: argparse.Namespace, s_cfg: StrategyConfig) -> None:
+    auto_exit_raw = getattr(args, "auto_exit_ist", None)
+    if not auto_exit_raw:
+        return
+    if parse_ist_time_sec(auto_exit_raw) <= s_cfg.squareoff_sec:
+        raise ValueError(
+            f"--auto-exit-ist ({auto_exit_raw}) must be after squareoff ({s_cfg.squareoff_ist})"
+        )
 
 
 def _has_exit_pending(runner: TradingSessionRunner) -> bool:
@@ -945,11 +956,7 @@ def _handle_startup_kill_switch(
         logger.error("Startup reconcile incomplete; refusing blind squareoff while ambiguous")
         return True
     now_ns = time.monotonic_ns()
-    sq_state, sq_int = runner._engine.force_squareoff(
-        runner.state, ExitReason.KILL_SWITCH, now_ns=now_ns
-    )
-    if sq_int:
-        runner._dispatch_resilient(sq_state, sq_int, now_ns)
+    runner._squareoff_preserving_roll_entries(ExitReason.KILL_SWITCH, now_ns)
     _drain_exit_pending_grace(runner, stop_event)
     return True
 
@@ -1243,6 +1250,11 @@ def _run_plan_allocation(args: argparse.Namespace) -> int:
         lot_size=lot_size,
         freeze_qty=args.freeze_qty,
     )
+    if args.max_order_qty < lot_size or args.freeze_qty < lot_size:
+        raise ValueError(
+            f"max_order_qty ({args.max_order_qty}) and freeze_qty ({args.freeze_qty}) "
+            f"must each be >= lot_size ({lot_size})"
+        )
     max_lots_cap = min(args.max_order_qty, args.freeze_qty) // lot_size
     eff_target_lots = (
         min(args.target_lots, max_lots_cap)

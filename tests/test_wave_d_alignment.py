@@ -320,7 +320,7 @@ def test_runner_drain_static_ip_and_move_gate_score_failed(
         make_test_master(),
         PaperBroker(CostConfig()),
     )
-    r2.process_tick(Tick("99919000", 8_000_000, 0, 0, 1_000, parse_ist_time_sec("09:15:30")))
+    r2.process_tick(Tick("99919000", 8_000_000, 0, 0, 1_000, parse_ist_time_sec("09:15:02")))
     r2.process_tick(Tick("99919000", 8_003_000, 0, 0, 1_500, parse_ist_time_sec("09:16:30")))
     r2.process_tick(Tick("99919000", 8_005_000, 0, 0, 2_000, parse_ist_time_sec("09:20:05")))
     assert r2.gate_decision is not None
