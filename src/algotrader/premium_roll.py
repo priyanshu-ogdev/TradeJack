@@ -161,6 +161,28 @@ def compute_passive_buy_limit_paise(
     return px if px >= min_option_premium_paise else None
 
 
+def compute_match_buy_limit_paise(
+    filled_ref_paise: int,
+    tick_size_paise: int,
+    cfg: TargetPremiumRollConfig,
+    *,
+    is_rolled: bool = False,
+    min_option_premium_paise: int = 500,
+) -> int | None:
+    """Match an already-filled sibling price (keeps cap in capped mode; no double-discount)."""
+    if filled_ref_paise <= 0 or tick_size_paise <= 0:
+        raise ValueError("filled_ref_paise and tick_size_paise must be positive")
+    if cfg.limit_mode == "capped":
+        px = compute_capped_buy_limit_paise(
+            filled_ref_paise, tick_size_paise, cfg, is_rolled=is_rolled
+        )
+        return px if px >= min_option_premium_paise else None
+    cap_paise = cfg.roll_max_buy_limit_paise if is_rolled else cfg.entry_limit_cap_paise
+    cap_down = round_to_tick(cap_paise, tick_size_paise, mode="down")
+    px = min(cap_down, round_to_tick(filled_ref_paise, tick_size_paise, mode="down"))
+    return px if px >= min_option_premium_paise else None
+
+
 def is_confirmed_spike_tick(
     tick: Tick,
     trigger_paise: int,

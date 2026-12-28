@@ -21,6 +21,7 @@ from algotrader.models import (
 from algotrader.premium_roll import (
     TargetPremiumRollConfig,
     _eligible_roll_ref_px,
+    compute_match_buy_limit_paise,
     compute_passive_buy_limit_paise,
     compute_roll_trigger_paise,
     is_confirmed_spike_tick,
@@ -524,6 +525,38 @@ class PremiumRollPairCoordinator:
             return pair, ()
         return self._handle_spike_watch(pair, side, watch, ctx)
 
+    def _compute_roll_place_limit(
+        self,
+        pair: RollPairState,
+        watch: RollLegWatch,
+        contract: OptionContract,
+        ref_px: int,
+        *,
+        is_rolled: bool,
+        min_option_premium_paise: int,
+    ) -> int | None:
+        is_chase = watch.target_phase is RollTargetPhase.CHASE_MARKETABLE
+        if (
+            watch.cancel_intent is RollCancelIntent.REPRICE_MATCH
+            and not is_chase
+            and pair.matched_ref_paise > 0
+        ):
+            return compute_match_buy_limit_paise(
+                pair.matched_ref_paise,
+                contract.tick_size_paise,
+                self._cfg,
+                is_rolled=is_rolled,
+                min_option_premium_paise=min_option_premium_paise,
+            )
+        return compute_passive_buy_limit_paise(
+            ref_px,
+            contract.tick_size_paise,
+            self._cfg,
+            is_rolled=is_rolled,
+            chase_marketable=is_chase,
+            min_option_premium_paise=min_option_premium_paise,
+        )
+
     def plan_rolling_places(
         self,
         pair: RollPairState,
@@ -562,17 +595,17 @@ class PremiumRollPairCoordinator:
                 continue
             next_c, next_q = cand
             ref_px = next_q.ask_paise if next_q.ask_paise > 0 else next_q.ltp_paise
-            is_chase = w.target_phase is RollTargetPhase.CHASE_MARKETABLE
-            limit_px = compute_passive_buy_limit_paise(
+            limit_px = self._compute_roll_place_limit(
+                cur,
+                w,
+                next_c,
                 ref_px,
-                next_c.tick_size_paise,
-                self._cfg,
                 is_rolled=is_rolled,
-                chase_marketable=is_chase,
                 min_option_premium_paise=ctx.min_option_premium_paise,
             )
             if limit_px is None:
                 continue
+            is_chase = w.target_phase is RollTargetPhase.CHASE_MARKETABLE
             updated_w = replace(
                 w,
                 contract=next_c,
@@ -980,13 +1013,23 @@ class PremiumRollPairCoordinator:
         )
         if not can_match:
             return other_w, (), reason
-        want_px = compute_passive_buy_limit_paise(
-            matched_ref,
-            other_w.contract.tick_size_paise,
-            self._cfg,
-            is_rolled=(other_w.roll_attempts > 0),
-            chase_marketable=(other_w.target_phase is RollTargetPhase.CHASE_MARKETABLE),
-            min_option_premium_paise=min_option_premium_paise,
+        want_px = (
+            compute_passive_buy_limit_paise(
+                matched_ref,
+                other_w.contract.tick_size_paise,
+                self._cfg,
+                is_rolled=(other_w.roll_attempts > 0),
+                chase_marketable=True,
+                min_option_premium_paise=min_option_premium_paise,
+            )
+            if other_w.target_phase is RollTargetPhase.CHASE_MARKETABLE
+            else compute_match_buy_limit_paise(
+                matched_ref,
+                other_w.contract.tick_size_paise,
+                self._cfg,
+                is_rolled=(other_w.roll_attempts > 0),
+                min_option_premium_paise=min_option_premium_paise,
+            )
         )
         if (
             want_px is not None

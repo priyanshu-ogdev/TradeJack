@@ -482,3 +482,61 @@ def test_roll_pair_json_roundtrip_and_strict_validation() -> None:
     )
     _, chase_ints = coord.plan_rolling_places(chase_pair, stale_ctx)
     assert chase_ints == ()
+
+
+def test_pct_discount_15pct_does_not_double_discount_matched_sibling() -> None:
+    """When Leg 1 fills at Rs 41.65 (-15% of 49), sibling at 41.65 must not reprice to 35.40."""
+    master = _make_chain_master()
+    cfg = TargetPremiumRollConfig(
+        target_premium_paise=4_900,
+        target_min_paise=4_400,
+        entry_limit_cap_paise=5_200,
+        roll_trigger_paise=6_000,
+        roll_max_buy_limit_paise=5_800,
+        limit_mode="pct_discount",
+        passive_discount_bps=1_500,
+        max_match_skew_paise=500,
+        pair_fill_timeout_sec=1_200,
+        chase_after_sec=900,
+        modify_cooldown_ns=0,
+    )
+    assert compute_passive_buy_limit_paise(4_900, 5, cfg) == 4_165
+    ist = parse_ist_time_sec("09:20:00")
+    t1 = 1_000_000_000
+    coord, pair = _make_resting_pair(
+        master, cfg, ce_limit=4_165, pe_limit=4_165, now_ist_sec=ist, now_ns=t1
+    )
+    nxt, ints, newly, halt = coord.on_order_update(
+        pair,
+        OrderUpdate("CE_1", "C3", OrderStatus.COMPLETE, 20, 4_165, t1 + 100),
+        ist + 10,
+        t1 + 100,
+    )
+    assert halt == "" and newly == (OptionType.CE,)
+    # Previously computed 4165*0.85=3540 (diff 625 > 500) and falsely cancelled PE_1!
+    assert ints == ()
+    assert nxt.pe_watch.status is RollWatchStatus.ORDER_RESTING
+    assert nxt.pe_watch.passive_limit_paise == 4_165
+
+    # If PE rested higher (Rs 49.00) and reprices, target matches Rs 41.65 (not 35.40).
+    _, pair_hi = _make_resting_pair(
+        master, cfg, ce_limit=4_165, pe_limit=4_900, now_ist_sec=ist, now_ns=t1
+    )
+    nxt_hi, hi_ints, _, _ = coord.on_order_update(
+        pair_hi,
+        OrderUpdate("CE_1", "C3", OrderStatus.COMPLETE, 20, 4_165, t1 + 100),
+        ist + 10,
+        t1 + 100,
+    )
+    assert len(hi_ints) == 1 and nxt_hi.pe_watch.cancel_intent is RollCancelIntent.REPRICE_MATCH
+    rolled_hi, _, _, _ = coord.on_order_update(
+        nxt_hi,
+        OrderUpdate("PE_1", "P3", OrderStatus.CANCELLED, 0, 0, t1 + 200),
+        ist + 11,
+        t1 + 200,
+    )
+    quotes = {"P3": Tick("P3", 4_400, 4_380, 4_420, t1 + 300, ist + 11)}
+    _, place_ints = coord.plan_rolling_places(
+        rolled_hi, _ctx(master, quotes, now_ist_sec=ist + 11, now_ns=t1 + 300)
+    )
+    assert len(place_ints) == 1 and place_ints[0].price_paise == 4_165

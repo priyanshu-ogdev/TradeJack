@@ -59,7 +59,10 @@ from algotrader.move_gate import (
     prepare_live_move_gate,
     score_prepared_gate,
 )
-from algotrader.premium_roll import compute_passive_buy_limit_paise
+from algotrader.premium_roll import (
+    compute_match_buy_limit_paise,
+    compute_passive_buy_limit_paise,
+)
 from algotrader.premium_roll_pair import (
     PremiumRollPairCoordinator,
     RollLegWatch,
@@ -1105,7 +1108,7 @@ class TradingSessionRunner:
                 place_intent = raw
                 if self._roll_state.matched_ref_paise > 0 and self._cfg.premium_roll is not None:
                     ref_px = self._roll_state.matched_ref_paise
-                    want = compute_passive_buy_limit_paise(
+                    want = compute_match_buy_limit_paise(
                         ref_px,
                         raw.contract.tick_size_paise,
                         self._cfg.premium_roll,
