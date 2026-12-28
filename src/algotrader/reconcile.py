@@ -532,6 +532,7 @@ def reconcile_full_broker_snapshot(
     cost_config: CostConfig | None = None,
     product_type: str = "INTRADAY",
     reset_monotonic_timers: bool = True,
+    skip_cancel_orphan_sides: frozenset[OptionType] = frozenset(),
 ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
     """Triple-source reconciliation: orderBook + tradeBook + position cross-check."""
     cfg = strategy_config or StrategyConfig()
@@ -571,6 +572,7 @@ def reconcile_full_broker_snapshot(
         cfg,
         costs,
         reset_monotonic_timers=reset_monotonic_timers,
+        skip_cancel_orphan_sides=skip_cancel_orphan_sides,
     )
     if reconciled.phase is StranglePhase.HALTED:
         return reconciled, ()

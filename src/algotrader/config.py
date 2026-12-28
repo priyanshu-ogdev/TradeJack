@@ -10,6 +10,7 @@ from typing import Literal
 
 from algotrader.dynamic_pair import DynamicPairConfig
 from algotrader.limit_ladder import LimitLadderConfig
+from algotrader.premium_roll import TargetPremiumRollConfig
 
 
 def parse_ist_time_sec(hhmmss: str) -> int:
@@ -63,8 +64,9 @@ class StrategyConfig:
     max_exit_retries: int = 3
     allow_raw_market_orders: bool = True
     limit_ladder: LimitLadderConfig = field(default_factory=LimitLadderConfig)
-    entry_mode: Literal["immediate", "dynamic_buy_stop"] = "immediate"
+    entry_mode: Literal["immediate", "dynamic_buy_stop", "target_premium_roll"] = "immediate"
     dynamic_pair: DynamicPairConfig | None = None
+    premium_roll: TargetPremiumRollConfig | None = None
     ltp_max_age_ns: int = 10_000_000_000
 
     # Precomputed integer hot-path thresholds (derived in __post_init__).
@@ -151,10 +153,14 @@ class StrategyConfig:
             raise ValueError(f"Invalid entry_order_type: {self.entry_order_type}")
         if not (0 <= self.entry_limit_slippage_bps < 10_000):
             raise ValueError("entry_limit_slippage_bps must be in [0, 10000)")
-        if self.entry_mode not in ("immediate", "dynamic_buy_stop"):
+        if self.entry_mode not in ("immediate", "dynamic_buy_stop", "target_premium_roll"):
             raise ValueError(f"Invalid entry_mode: {self.entry_mode}")
         if self.entry_mode == "dynamic_buy_stop" and self.dynamic_pair is None:
             raise ValueError("dynamic_pair config is required when entry_mode='dynamic_buy_stop'")
+        if self.entry_mode == "target_premium_roll" and self.premium_roll is None:
+            raise ValueError(
+                "premium_roll config is required when entry_mode='target_premium_roll'"
+            )
         if not self.allow_raw_market_orders and (
             self.entry_order_type == "MARKET" or self.exit_order_type == "MARKET"
         ):

@@ -31,6 +31,7 @@ from algotrader.models import (
     StrangleState,
 )
 from algotrader.move_gate import LiveGateDecision
+from algotrader.premium_roll_pair import RollPairState, roll_pair_from_dict, roll_pair_to_dict
 
 
 class OrderBookRow(TypedDict, total=False):
@@ -295,21 +296,7 @@ class JsonStateStore:
         body = asdict(state)
         body["schema_version"] = 1
         payload = json.dumps(body, separators=(",", ":"), allow_nan=False)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=self._path.parent,
-            prefix=f".{self._path.name}.{os.getpid()}.{threading.get_ident()}.",
-            suffix=".tmp",
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            _atomic_replace(tmp_path, self._path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        _atomic_write_json(self._path, payload)
 
     def _pair_path(self) -> Path:
         return self._path.with_name(f"{self._path.stem}_pair.json")
@@ -319,23 +306,8 @@ class JsonStateStore:
         if pair is None:
             target.unlink(missing_ok=True)
             return
-        target.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(pair_to_dict(pair), separators=(",", ":"))
-        fd, tmp_name = tempfile.mkstemp(
-            dir=target.parent,
-            prefix=f".{target.name}.{os.getpid()}.{threading.get_ident()}.",
-            suffix=".tmp",
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            _atomic_replace(tmp_path, target)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        payload = json.dumps(pair_to_dict(pair), separators=(",", ":"), allow_nan=False)
+        _atomic_write_json(target, payload)
 
     def load_dynamic_pair(self) -> DynamicPairState | None:
         target = self._pair_path()
@@ -347,6 +319,28 @@ class JsonStateStore:
         if not isinstance(raw, Mapping):
             raise ValueError("Persisted dynamic pair root must be a JSON object")
         return pair_from_dict(raw)
+
+    def _roll_pair_path(self) -> Path:
+        return self._path.with_name(f"{self._path.stem}_roll_pair.json")
+
+    def save_roll_pair(self, pair: RollPairState | None) -> None:
+        target = self._roll_pair_path()
+        if pair is None:
+            target.unlink(missing_ok=True)
+            return
+        payload = json.dumps(roll_pair_to_dict(pair), separators=(",", ":"), allow_nan=False)
+        _atomic_write_json(target, payload)
+
+    def load_roll_pair(self) -> RollPairState | None:
+        target = self._roll_pair_path()
+        if not target.exists():
+            return None
+        if target.stat().st_size > _MAX_STATE_FILE_BYTES:
+            raise ValueError(f"Roll pair file {target} exceeds max size {_MAX_STATE_FILE_BYTES}")
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise ValueError("Persisted roll pair root must be a JSON object")
+        return roll_pair_from_dict(raw)
 
     def _gate_path(self) -> Path:
         return self._path.with_name(f"{self._path.stem}_gate.json")
@@ -443,6 +437,35 @@ class JsonStateStore:
         )
 
 
+def _atomic_write_json(target: Path, payload: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=target.parent,
+        prefix=f".{target.name}.{os.getpid()}.{threading.get_ident()}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _atomic_replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _reconcile_missing_entry_oid(
+    leg: LegPosition,
+    leg_side: OptionType,
+    skip_cancel_orphan_sides: frozenset[OptionType],
+) -> tuple[LegPosition, list[OrderIntent], int, str]:
+    if leg_side in skip_cancel_orphan_sides:
+        return leg, [], 0, ""
+    return leg, [], 0, "ENTRY_ORDER_ID_MISSING"
+
+
 def _reconcile_pending_entry(
     leg: LegPosition,
     leg_side: OptionType,
@@ -450,10 +473,12 @@ def _reconcile_pending_entry(
     strategy_config: StrategyConfig,
     cost_config: CostConfig,
     state_phase: StranglePhase,
+    *,
+    skip_cancel_orphan_sides: frozenset[OptionType] = frozenset(),
 ) -> tuple[LegPosition, list[OrderIntent], int, str]:
     oid = leg.entry_order_id
     if not oid:
-        return leg, [], 0, "ENTRY_ORDER_ID_MISSING"
+        return _reconcile_missing_entry_oid(leg, leg_side, skip_cancel_orphan_sides)
     if oid not in orders_by_id:
         return leg, [], 0, ""
 
@@ -505,6 +530,9 @@ def _reconcile_pending_entry(
                 entry_filled_qty=effective_qty,
                 entry_filled_value_paise=new_val,
                 buy_order_count=buy_ord_cnt,
+                pending_cancel_order_id=None,
+                pending_cancel_sent_ns=-1,
+                pending_cancel_reason=None,
             )
             pricing = _safe_exit_pricing(base_unwound, strategy_config)
             if pricing is None:
@@ -545,6 +573,9 @@ def _reconcile_pending_entry(
             entry_filled_qty=effective_qty,
             entry_filled_value_paise=new_val,
             buy_order_count=buy_ord_cnt,
+            pending_cancel_order_id=None,
+            pending_cancel_sent_ns=-1,
+            pending_cancel_reason=None,
         )
         intent = OrderIntent(
             intent_type=IntentType.PLACE_SL,
@@ -561,6 +592,8 @@ def _reconcile_pending_entry(
         return open_leg, [intent], charges, ""
 
     if status_str in ("cancelled", "rejected"):
+        if leg_side in skip_cancel_orphan_sides:
+            return leg, [], 0, ""
         closed = replace(leg, qty=0, status=LegStatus.CLOSED, exit_reason=ExitReason.ORPHAN_UNWIND)
         return closed, [], 0, ""
     return leg, [], 0, ""
@@ -960,12 +993,19 @@ def _reconcile_leg(
     state_phase: StranglePhase,
     *,
     reset_monotonic_timers: bool = True,
+    skip_cancel_orphan_sides: frozenset[OptionType] = frozenset(),
 ) -> tuple[LegPosition | None, list[OrderIntent], int, int, str]:
     if leg is None or leg.status is LegStatus.CLOSED:
         return leg, [], 0, 0, ""
     if leg.status is LegStatus.ENTRY_PENDING:
         rec_leg, intents, charges, halt_reason = _reconcile_pending_entry(
-            leg, leg_side, orders_by_id, strategy_config, cost_config, state_phase
+            leg,
+            leg_side,
+            orders_by_id,
+            strategy_config,
+            cost_config,
+            state_phase,
+            skip_cancel_orphan_sides=skip_cancel_orphan_sides,
         )
         return rec_leg, intents, 0, charges, halt_reason
 
@@ -1076,15 +1116,27 @@ def _handle_orphan_legs(
     pe_intents: list[OrderIntent],
     strategy_config: StrategyConfig,
     orders_by_id: Mapping[str, Mapping[str, object]],
+    *,
+    skip_cancel_orphan_sides: frozenset[OptionType] = frozenset(),
 ) -> tuple[LegPosition | None, LegPosition | None, list[OrderIntent], list[OrderIntent]]:
     if ce_leg is None or pe_leg is None:
         return ce_leg, pe_leg, ce_intents, pe_intents
-    if ce_leg.status is LegStatus.OPEN and pe_leg.status is LegStatus.CLOSED and pe_leg.qty == 0:
+    if (
+        ce_leg.status is LegStatus.OPEN
+        and pe_leg.status is LegStatus.CLOSED
+        and pe_leg.qty == 0
+        and OptionType.PE not in skip_cancel_orphan_sides
+    ):
         ce_leg, unwind = _unwind_orphan_intents(
             ce_leg, OptionType.CE, strategy_config, orders_by_id
         )
         return ce_leg, pe_leg, unwind, pe_intents
-    if pe_leg.status is LegStatus.OPEN and ce_leg.status is LegStatus.CLOSED and ce_leg.qty == 0:
+    if (
+        pe_leg.status is LegStatus.OPEN
+        and ce_leg.status is LegStatus.CLOSED
+        and ce_leg.qty == 0
+        and OptionType.CE not in skip_cancel_orphan_sides
+    ):
         pe_leg, unwind = _unwind_orphan_intents(
             pe_leg, OptionType.PE, strategy_config, orders_by_id
         )
@@ -1092,7 +1144,7 @@ def _handle_orphan_legs(
     if (
         ce_leg.status is LegStatus.ENTRY_PENDING
         and pe_leg.status is LegStatus.CLOSED
-        and pe_leg.qty == 0
+        and OptionType.CE not in skip_cancel_orphan_sides
     ):
         ce_leg = replace(ce_leg, exit_reason=ExitReason.ORPHAN_UNWIND)
         cancel = _build_orphan_entry_cancel(ce_leg, OptionType.CE, strategy_config, orders_by_id)
@@ -1100,7 +1152,7 @@ def _handle_orphan_legs(
     if (
         pe_leg.status is LegStatus.ENTRY_PENDING
         and ce_leg.status is LegStatus.CLOSED
-        and ce_leg.qty == 0
+        and OptionType.PE not in skip_cancel_orphan_sides
     ):
         pe_leg = replace(pe_leg, exit_reason=ExitReason.ORPHAN_UNWIND)
         cancel = _build_orphan_entry_cancel(pe_leg, OptionType.PE, strategy_config, orders_by_id)
@@ -1175,6 +1227,7 @@ def reconcile_with_broker_snapshot(
     cost_config: CostConfig | None = None,
     *,
     reset_monotonic_timers: bool = True,
+    skip_cancel_orphan_sides: frozenset[OptionType] = frozenset(),
 ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
     """Reconcile persisted state against Angel One orderBook after restart/disconnect."""
     cfg = strategy_config or StrategyConfig()
@@ -1191,6 +1244,7 @@ def reconcile_with_broker_snapshot(
         costs,
         state.phase,
         reset_monotonic_timers=reset_monotonic_timers,
+        skip_cancel_orphan_sides=skip_cancel_orphan_sides,
     )
     pe_leg, pe_intents, pe_pnl, pe_chg, pe_halt = _reconcile_leg(
         state.pe_leg,
@@ -1200,9 +1254,16 @@ def reconcile_with_broker_snapshot(
         costs,
         state.phase,
         reset_monotonic_timers=reset_monotonic_timers,
+        skip_cancel_orphan_sides=skip_cancel_orphan_sides,
     )
     ce_leg, pe_leg, ce_intents, pe_intents = _handle_orphan_legs(
-        ce_leg, pe_leg, ce_intents, pe_intents, cfg, orders_by_id
+        ce_leg,
+        pe_leg,
+        ce_intents,
+        pe_intents,
+        cfg,
+        orders_by_id,
+        skip_cancel_orphan_sides=skip_cancel_orphan_sides,
     )
     last_reason = state.last_exit_reason
     for prev_l, cur_l in ((state.ce_leg, ce_leg), (state.pe_leg, pe_leg)):

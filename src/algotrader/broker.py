@@ -68,7 +68,7 @@ from algotrader.risk_guard import (
     verify_static_ip,
     verify_static_ipv6,
 )
-from algotrader.runtime import is_market_hours_ist
+from algotrader.runtime import intent_priority, is_market_hours_ist
 from algotrader.sizing import slice_intent
 from algotrader.state_store import OrderBookRow
 
@@ -169,8 +169,8 @@ _PROXY_ENV_KEYS_LOWER = frozenset({"http_proxy", "https_proxy", "all_proxy"})
 _CUSTOM_CA_ENV_KEYS_LOWER = frozenset(
     {"requests_ca_bundle", "ssl_cert_file", "ssl_cert_dir", "curl_ca_bundle"}
 )
-_CANCEL_VERIFY_ATTEMPTS = 3
-_CANCEL_VERIFY_SLEEP_SEC = 0.25
+_CANCEL_VERIFY_ATTEMPTS = 1
+_CANCEL_VERIFY_SLEEP_SEC = 0.15
 _WS_STABLE_OPEN_NS = 15_000_000_000
 _MIN_RELOGIN_INTERVAL_NS = 15_000_000_000
 _RNG = random.SystemRandom()
@@ -1066,7 +1066,19 @@ class PaperBroker:
             self._open_stops[stop.order_id] = stop
             return []
         if it is IntentType.MODIFY_ENTRY and intent.order_id:
-            self._modify_stop_order(self._open_buy_stops, intent.order_id, intent, ts_ns)
+            if intent.order_id in self._open_buy_stops:
+                self._modify_stop_order(self._open_buy_stops, intent.order_id, intent, ts_ns)
+            elif intent.order_id in self._open_limits:
+                existing_lim = self._open_limits[intent.order_id]
+                new_qty = intent.qty if intent.qty > 0 else existing_lim.remaining_qty
+                self._open_limits[intent.order_id] = _PaperLimitOrder(
+                    order_id=existing_lim.order_id,
+                    intent=replace(existing_lim.intent, price_paise=intent.price_paise),
+                    remaining_qty=min(existing_lim.remaining_qty, new_qty),
+                    submit_ts_ns=ts_ns,
+                    activate_ts_ns=ts_ns + self._sim.order_latency_ns,
+                )
+                self._last_order_id = intent.order_id
             return []
         if it is IntentType.MODIFY_SL and intent.order_id:
             self._modify_stop_order(self._open_stops, intent.order_id, intent, ts_ns)
@@ -1705,8 +1717,12 @@ class SmartAPIBroker:
                 self._feed_token = ""
                 self._ws_connected = False
 
+    def limiter_snapshot(self) -> tuple[int, int, int, int]:
+        """Return (used_1s, max_ops, waited_total, rejected_total) from the order limiter."""
+        return self._limiter.snapshot()
+
     def _acquire_read(self, *, allow_reserved: bool = False) -> None:
-        headroom = 0 if allow_reserved else min(2, max(0, self._limiter.max_ops - 1))
+        headroom = 0 if allow_reserved else min(3, max(0, self._limiter.max_ops - 2))
         if not allow_reserved:
             self._read_limiter.acquire_or_raise(max_wait_sec=0.5)
         self._limiter.acquire_or_raise(max_wait_sec=0.5, reserve_headroom=headroom)
@@ -1880,18 +1896,12 @@ class SmartAPIBroker:
         if self._client is None:
             raise RuntimeError("SmartAPIBroker is not connected")
 
-        is_emergency = intent.intent_type in (
-            IntentType.CANCEL_ORDER,
-            IntentType.EXIT_MARKET,
-            IntentType.EMERGENCY_UNWIND,
-            IntentType.PLACE_SL,
-            IntentType.MODIFY_SL,
-        )
+        prio = intent_priority(intent)
+        is_emergency = prio <= 3
         if not is_emergency:
             self._ensure_static_ip()
-        wait_sec = 0.5 if is_emergency else 0.0
         try:
-            self._limiter.acquire_or_raise(max_wait_sec=wait_sec)
+            self._limiter.acquire_with_priority(int(prio))
         except Exception as exc:
             raise classify_broker_exception(exc, "submit_intent") from exc
 
@@ -2569,6 +2579,7 @@ def _handle_cancel_updates(
     tag_intent: Callable[[StrangleState, OrderIntent], tuple[StrangleState, OrderIntent]]
     | None = None,
     outer_exit_legs: frozenset[OptionType] = frozenset(),
+    on_cancel_update: Callable[[OrderUpdate], bool] | None = None,
 ) -> StrangleState:
     # A terminal/partial fill lacking avg_price_paise cannot shrink leg.qty safely:
     # treat as unconfirmed so outer EXIT_MARKET never sells already-filled shares.
@@ -2585,6 +2596,8 @@ def _handle_cancel_updates(
         if on_state_step is not None:
             on_state_step(state)
     for upd in upds:
+        if on_cancel_update is not None and on_cancel_update(upd):
+            continue
         # Apply CANCELLED (even 0-filled) immediately before any EXIT_MARKET runs.
         state = _apply_immediate_update(
             engine,
@@ -2613,6 +2626,33 @@ def _prepare_dispatch_intent(
     return _live_leg_for_exit(state, raw_intent)
 
 
+def _record_dispatch_exception(
+    state: StrangleState,
+    exec_intent: OrderIntent,
+    exc: Exception,
+    ts_ns: int,
+    on_state_step: Callable[[StrangleState], object] | None,
+    unconfirmed_cancel_legs: set[OptionType],
+    failures: list[tuple[OrderIntent, Exception]],
+) -> tuple[StrangleState, bool]:
+    abort_entries = False
+    if exec_intent.intent_type is IntentType.CANCEL_ORDER:
+        unconfirmed_cancel_legs.add(exec_intent.leg_side)
+        state = _mark_pending_cancel(
+            state, exec_intent.leg_side, exec_intent.order_id, ts_ns, exec_intent.reason
+        )
+        if on_state_step is not None:
+            on_state_step(state)
+    elif exec_intent.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND):
+        unconfirmed_cancel_legs.add(exec_intent.leg_side)
+    elif exec_intent.intent_type is IntentType.PLACE_ENTRY and isinstance(
+        exc, (BrokerAmbiguousOrderError, BrokerStaticIpError)
+    ):
+        abort_entries = True
+    failures.append((exec_intent, exc))
+    return state, abort_entries
+
+
 def dispatch_intents_safe(
     engine: StrangleEngine,
     broker: BrokerAdapter,
@@ -2623,6 +2663,7 @@ def dispatch_intents_safe(
     *,
     tag_intent: Callable[[StrangleState, OrderIntent], tuple[StrangleState, OrderIntent]]
     | None = None,
+    on_cancel_update: Callable[[OrderUpdate], bool] | None = None,
 ) -> tuple[StrangleState, list[tuple[OrderIntent, Exception]]]:
     """Execute intents safely: isolate per-leg failures & never blind-exit unconfirmed cancels."""
     failures: list[tuple[OrderIntent, Exception]] = []
@@ -2634,23 +2675,20 @@ def dispatch_intents_safe(
         if i.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND)
     )
 
+    abort_remaining_entries = False
     for raw_intent in intents:
+        if abort_remaining_entries and raw_intent.intent_type is IntentType.PLACE_ENTRY:
+            continue
         exec_intent = _prepare_dispatch_intent(state, raw_intent, unconfirmed_cancel_legs)
         if exec_intent is None:
             continue
         try:
             upds = broker.submit_intent(exec_intent, ts_ns)
         except Exception as exc:  # noqa: BLE001 — isolate per-leg failure (no sibling abort)
-            if exec_intent.intent_type is IntentType.CANCEL_ORDER:
-                unconfirmed_cancel_legs.add(exec_intent.leg_side)
-                state = _mark_pending_cancel(
-                    state, exec_intent.leg_side, exec_intent.order_id, ts_ns, exec_intent.reason
-                )
-                if on_state_step is not None:
-                    on_state_step(state)
-            elif exec_intent.intent_type in (IntentType.EXIT_MARKET, IntentType.EMERGENCY_UNWIND):
-                unconfirmed_cancel_legs.add(exec_intent.leg_side)
-            failures.append((exec_intent, exc))
+            state, stop_entries = _record_dispatch_exception(
+                state, exec_intent, exc, ts_ns, on_state_step, unconfirmed_cancel_legs, failures
+            )
+            abort_remaining_entries = abort_remaining_entries or stop_entries
             continue
 
         state = _attach_submitted_id(engine, state, exec_intent, broker.last_order_id, ts_ns)
@@ -2669,6 +2707,7 @@ def dispatch_intents_safe(
                 failures,
                 tag_intent=tag_intent,
                 outer_exit_legs=outer_exit_legs,
+                on_cancel_update=on_cancel_update,
             )
             continue
         deferred.extend(upds)

@@ -33,6 +33,7 @@ from algotrader.config import (
     load_static_ips_from_env,
     parse_ist_time_sec,
 )
+from algotrader.decision_math import default_sensex_lot_size
 from algotrader.dynamic_entry import DynamicEntryConfig
 from algotrader.dynamic_pair import DynamicPairConfig
 from algotrader.ledger import LedgerMode, TradeLedger, indian_financial_year
@@ -55,6 +56,7 @@ from algotrader.move_gate import (
     load_5m_bars_csv,
 )
 from algotrader.paper_sim import PaperSimConfig
+from algotrader.premium_roll import TargetPremiumRollConfig
 from algotrader.risk_guard import (
     TokenBucketRateLimiter,
     fetch_public_ipv4,
@@ -228,9 +230,9 @@ def _add_session_args(cmd: argparse.ArgumentParser, *, include_mode: bool) -> No
     )
     cmd.add_argument(
         "--entry-mode",
-        choices=("immediate", "dynamic_buy_stop"),
+        choices=("immediate", "dynamic_buy_stop", "target_premium_roll"),
         default="immediate",
-        help="Entry execution mode (default immediate; dynamic_buy_stop uses dip-trailing pair)",
+        help="Entry execution mode (immediate, dynamic_buy_stop, or target_premium_roll)",
     )
     cmd.add_argument("--dyn-rebound-bps", type=int, default=500)
     cmd.add_argument("--dyn-buy-limit-buffer-bps", type=int, default=200)
@@ -238,6 +240,36 @@ def _add_session_args(cmd: argparse.ArgumentParser, *, include_mode: bool) -> No
     cmd.add_argument("--dyn-min-entry-price-inr", type=float, default=5.0)
     cmd.add_argument("--dyn-step-ticks", type=int, default=2)
     cmd.add_argument("--dyn-pair-fill-timeout-sec", type=int, default=120)
+    _add_roll_args(cmd)
+
+
+def _add_roll_args(cmd: argparse.ArgumentParser) -> None:
+    cmd.add_argument("--target-premium-inr", type=float, default=40.0)
+    cmd.add_argument("--target-min-inr", type=float, default=35.0)
+    cmd.add_argument("--entry-limit-cap-inr", type=float, default=50.0)
+    cmd.add_argument("--roll-trigger-inr", type=float, default=60.0)
+    cmd.add_argument("--roll-max-limit-inr", type=float, default=58.0)
+    cmd.add_argument("--roll-buffer-bps", type=int, default=200)
+    cmd.add_argument("--roll-max-attempts", type=int, default=3)
+    cmd.add_argument("--roll-max-skew-pts", type=int, default=300)
+    cmd.add_argument(
+        "--roll-limit-mode",
+        choices=("capped", "step_down", "pct_discount"),
+        default="capped",
+    )
+    cmd.add_argument("--roll-passive-step-inr", type=float, default=5.0)
+    cmd.add_argument("--roll-passive-discount-bps", type=int, default=1000)
+    cmd.add_argument(
+        "--roll-trigger-mode",
+        choices=("abs", "pct", "either"),
+        default="abs",
+    )
+    cmd.add_argument("--roll-spike-pct-bps", type=int, default=2000)
+    cmd.add_argument("--roll-max-match-skew-inr", type=float, default=5.0)
+    cmd.add_argument("--roll-pair-fill-timeout-sec", type=int, default=120)
+    cmd.add_argument("--roll-chase-after-sec", type=int, default=0)
+    cmd.add_argument("--roll-cancel-timeout-sec", type=int, default=5)
+    cmd.add_argument("--roll-modify-cooldown-ms", type=int, default=500)
     cmd.add_argument(
         "--latency-ms",
         type=int,
@@ -342,6 +374,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional YYYY-MM-DD trade date for fee schedule (default: today IST)",
     )
+    pa.add_argument(
+        "--expiry-date",
+        default=None,
+        help="Optional YYYY-MM-DD option expiry date (20->25 lot flip on 2027-01-07)",
+    )
 
     mg = sub.add_parser(
         "move-gate",
@@ -381,6 +418,8 @@ def _add_strategy_args(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument("--tp-multiplier", type=float, default=None)
     cmd.add_argument("--trail-activate-pct", type=float, default=None)
     cmd.add_argument("--trail-distance-pct", type=float, default=None)
+    cmd.add_argument("--entry-start", default="09:20:00")
+    cmd.add_argument("--entry-end", default="09:30:00")
     cmd.add_argument("--expiry-squareoff", default="12:00:00")
     cmd.add_argument("--squareoff", default="15:10:00")
     cmd.add_argument("--stagnation-sec", type=int, default=None)
@@ -450,6 +489,12 @@ def _connect_with_retry(
     raise RuntimeError(f"Broker connect failed after {max_attempts} attempts: {last_exc}")
 
 
+def _append_unique_tokens(tokens: list[str], candidates: list[str]) -> None:
+    for tok in candidates:
+        if tok and tok not in tokens:
+            tokens.append(tok)
+
+
 def _build_ws_token_list(
     master: SensexScripMaster,
     expiry: date,
@@ -466,17 +511,22 @@ def _build_ws_token_list(
         args.offset_value,
         ltp_by_token={},
     )
-    for tok in (ce.token, pe.token):
-        if tok not in tokens:
-            tokens.append(tok)
+    extra = [ce.token, pe.token]
     # Always re-subscribe any restored open/pending legs even if spot drifted outside ws_band_pts.
-    for leg in (runner.state.ce_leg, runner.state.pe_leg):
-        if (
-            leg is not None
-            and leg.status is not LegStatus.CLOSED
-            and leg.contract.token not in tokens
-        ):
-            tokens.append(leg.contract.token)
+    extra.extend(
+        leg.contract.token
+        for leg in (runner.state.ce_leg, runner.state.pe_leg)
+        if leg is not None and leg.status is not LegStatus.CLOSED
+    )
+    if runner._roll_state is not None:
+        extra.extend(
+            w.contract.token for w in (runner._roll_state.ce_watch, runner._roll_state.pe_watch)
+        )
+    if runner._pair_state is not None:
+        extra.extend(
+            w.contract.token for w in (runner._pair_state.ce_watch, runner._pair_state.pe_watch)
+        )
+    _append_unique_tokens(tokens, extra)
     return tokens
 
 
@@ -573,6 +623,13 @@ def _validate_session_numeric_args(args: argparse.Namespace) -> None:
         ("--max-combined-premium-inr", args.max_combined_premium_inr),
         ("--dyn-max-entry-price-inr", args.dyn_max_entry_price_inr),
         ("--dyn-min-entry-price-inr", args.dyn_min_entry_price_inr),
+        ("--target-premium-inr", args.target_premium_inr),
+        ("--target-min-inr", args.target_min_inr),
+        ("--entry-limit-cap-inr", args.entry_limit_cap_inr),
+        ("--roll-trigger-inr", args.roll_trigger_inr),
+        ("--roll-max-limit-inr", args.roll_max_limit_inr),
+        ("--roll-passive-step-inr", args.roll_passive_step_inr),
+        ("--roll-max-match-skew-inr", args.roll_max_match_skew_inr),
     ):
         if not math.isfinite(val):
             raise ValueError(f"{label} must be finite, got {val}")
@@ -613,7 +670,35 @@ def _build_session_configs(
     )
     if mg_csv is None and has_mg_override:
         raise ValueError("--move-gate-* flags require --move-gate-csv to be set")
-    entry_type = "LIMIT" if args.bfo_safe_limits else args.entry_order_type
+    prem_roll = (
+        TargetPremiumRollConfig(
+            target_premium_paise=round(args.target_premium_inr * 100),
+            target_min_paise=round(args.target_min_inr * 100),
+            entry_limit_cap_paise=round(args.entry_limit_cap_inr * 100),
+            roll_trigger_paise=round(args.roll_trigger_inr * 100),
+            roll_max_buy_limit_paise=round(args.roll_max_limit_inr * 100),
+            roll_buffer_bps=args.roll_buffer_bps,
+            max_rolls_per_leg=args.roll_max_attempts,
+            max_distance_skew_paise=args.roll_max_skew_pts * 100,
+            limit_mode=args.roll_limit_mode,
+            passive_step_paise=round(args.roll_passive_step_inr * 100),
+            passive_discount_bps=args.roll_passive_discount_bps,
+            roll_trigger_mode=args.roll_trigger_mode,
+            roll_spike_pct_bps=args.roll_spike_pct_bps,
+            max_match_skew_paise=round(args.roll_max_match_skew_inr * 100),
+            pair_fill_timeout_sec=args.roll_pair_fill_timeout_sec,
+            chase_after_sec=args.roll_chase_after_sec,
+            cancel_confirm_timeout_sec=args.roll_cancel_timeout_sec,
+            modify_cooldown_ns=max(0, args.roll_modify_cooldown_ms) * 1_000_000,
+        )
+        if args.entry_mode == "target_premium_roll"
+        else None
+    )
+    entry_type = (
+        "LIMIT"
+        if (args.bfo_safe_limits or args.entry_mode == "target_premium_roll")
+        else args.entry_order_type
+    )
     exit_type = "LIMIT" if args.bfo_safe_limits else args.exit_order_type
     dyn_pair = (
         DynamicPairConfig(
@@ -625,6 +710,7 @@ def _build_session_configs(
                 step_ticks=args.dyn_step_ticks,
             ),
             pair_fill_timeout_sec=args.dyn_pair_fill_timeout_sec,
+            require_bid_ask_quotes=True if is_live else args.require_bid_ask,
         )
         if args.entry_mode == "dynamic_buy_stop"
         else None
@@ -640,6 +726,8 @@ def _build_session_configs(
         tp_multiplier=args.tp_multiplier,
         trail_activate_pct=args.trail_activate_pct,
         trail_distance_pct=(0.25 if args.trail_distance_pct is None else args.trail_distance_pct),
+        entry_start_ist=args.entry_start,
+        entry_end_ist=args.entry_end,
         expiry_day_squareoff_ist=args.expiry_squareoff,
         squareoff_ist=args.squareoff,
         stagnation_check_sec=args.stagnation_sec,
@@ -652,6 +740,7 @@ def _build_session_configs(
         allow_raw_market_orders=not args.bfo_safe_limits,
         entry_mode=args.entry_mode,
         dynamic_pair=dyn_pair,
+        premium_roll=prem_roll,
         require_bid_ask_quotes=True if is_live else args.require_bid_ask,
     )
     risk_cfg = RiskConfig(
@@ -797,10 +886,8 @@ def _run_session_loop(
         and not runner._reconcile_needed
         and not runner._risk.is_kill_switch_active(force=True)
     ):
-        sq_state, sq_int = runner._engine.force_squareoff(runner.state, ExitReason.MANUAL)
-        if sq_int:
-            runner._dispatch_resilient(sq_state, sq_int, time.monotonic_ns())
-            _drain_exit_pending_grace(runner, stop_event)
+        runner._squareoff_preserving_roll_entries(ExitReason.MANUAL, time.monotonic_ns())
+        _drain_exit_pending_grace(runner, stop_event)
     if is_live:
         runner.run_reconcile()
 
@@ -814,8 +901,12 @@ def _print_session_summary(
     h = runner.health
     print(
         f"mode={ledger_mode} phase={runner.state.phase} net_inr={net_inr:.2f} "
-        f"ticks={h.ticks_processed} ws_reconnects={h.ws_reconnects} "
-        f"rest_polls={h.rest_fallback_polls} reconciles={h.reconciles} "
+        f"ticks={h.ticks_processed} ws={h.ws_ticks} rest={h.rest_ticks} "
+        f"stale_drop={h.stale_ticks_dropped} q_hwm={h.queue_high_watermark} "
+        f"max_lag_ms={h.max_tick_lag_ms:.1f} peak_ops_1s={h.peak_ops_1s} "
+        f"rl_waits={h.rate_limit_waits} rl_rej={h.rate_limit_rejects} "
+        f"ws_reconnects={h.ws_reconnects} rest_polls={h.rest_fallback_polls} "
+        f"reconciles={h.reconciles} "
         f"retries={h.pending_retries_enqueued}/{h.pending_retries_succeeded} "
         f"errors={h.broker_errors} gap_esc={h.gap_escalations}"
     )
@@ -1011,8 +1102,11 @@ def _run_status(args: argparse.Namespace) -> int:
 
 def _run_plan_allocation(args: argparse.Namespace) -> int:
     trade_d = date.fromisoformat(args.trade_date) if args.trade_date else now_ist_datetime().date()
+    expiry_d = date.fromisoformat(args.expiry_date) if args.expiry_date else None
     lot_size = (
-        args.lot_size if args.lot_size is not None else (25 if trade_d >= date(2027, 1, 1) else 20)
+        args.lot_size
+        if args.lot_size is not None
+        else default_sensex_lot_size(trade_d, expiry_date=expiry_d)
     )
     ce = OptionContract(
         symbol="SENSEX_CE",
@@ -1204,6 +1298,8 @@ def _run_backtest_cmd(args: argparse.Namespace) -> int:
         tp_multiplier=args.tp_multiplier,
         trail_activate_pct=args.trail_activate_pct,
         trail_distance_pct=(0.25 if args.trail_distance_pct is None else args.trail_distance_pct),
+        entry_start_ist=args.entry_start,
+        entry_end_ist=args.entry_end,
         expiry_day_squareoff_ist=args.expiry_squareoff,
         squareoff_ist=args.squareoff,
         stagnation_check_sec=args.stagnation_sec,

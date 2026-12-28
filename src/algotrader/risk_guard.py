@@ -57,7 +57,14 @@ class RateLimitExceeded(RuntimeError):
 class TokenBucketRateLimiter:
     """Thread-safe strict 1-second sliding-window limiter enforcing OPS < 10 cap."""
 
-    __slots__ = ("_clock_ns", "_lock", "_max_ops", "_timestamps")
+    __slots__ = (
+        "_clock_ns",
+        "_lock",
+        "_max_ops",
+        "_rejected_total",
+        "_timestamps",
+        "_waited_total",
+    )
 
     def __init__(
         self,
@@ -70,6 +77,8 @@ class TokenBucketRateLimiter:
         self._clock_ns = clock_ns or time.monotonic_ns
         self._timestamps: deque[int] = deque()
         self._lock = threading.Lock()
+        self._waited_total = 0
+        self._rejected_total = 0
 
     @property
     def max_ops(self) -> int:
@@ -79,6 +88,21 @@ class TokenBucketRateLimiter:
         cutoff = now_ns - _ONE_SEC_NS
         while self._timestamps and self._timestamps[0] <= cutoff:
             self._timestamps.popleft()
+
+    def free_slots(self, now_ns: int | None = None, *, reserve_headroom: int = 0) -> int:
+        """Return currently available OPS tokens after reserving emergency headroom."""
+        cap = max(0, self._max_ops - max(0, reserve_headroom))
+        with self._lock:
+            ts = self._clock_ns() if now_ns is None else now_ns
+            self._evict_expired_locked(ts)
+            return max(0, cap - len(self._timestamps))
+
+    def snapshot(self, now_ns: int | None = None) -> tuple[int, int, int, int]:
+        """Return (used_1s, max_ops, waited_total, rejected_total) for telemetry."""
+        with self._lock:
+            ts = self._clock_ns() if now_ns is None else now_ns
+            self._evict_expired_locked(ts)
+            return (len(self._timestamps), self._max_ops, self._waited_total, self._rejected_total)
 
     def try_acquire(self, tokens: int = 1, *, reserve_headroom: int = 0) -> bool:
         if tokens <= 0:
@@ -104,10 +128,36 @@ class TokenBucketRateLimiter:
         reserve_headroom: int = 0,
     ) -> None:
         deadline_ns = self._clock_ns() + round(max_wait_sec * _ONE_SEC_NS)
+        waited = False
         while not self.try_acquire(tokens, reserve_headroom=reserve_headroom):
             if max_wait_sec <= 0.0 or self._clock_ns() >= deadline_ns:
+                with self._lock:
+                    self._rejected_total += 1
                 raise RateLimitExceeded(f"Order rate limit exceeded (max_ops={self._max_ops}/sec)")
+            if not waited:
+                waited = True
+                with self._lock:
+                    self._waited_total += 1
             time.sleep(0.025)
+
+    def acquire_with_priority(
+        self,
+        priority: int,
+        *,
+        max_wait_sec: float | None = None,
+    ) -> None:
+        """Reserve emergency OPS headroom so entry bursts never starve exits/cancels/SL."""
+        if priority <= 2:
+            headroom = 0
+            default_wait = 1.1
+        elif priority <= 4:
+            headroom = min(1, max(0, self._max_ops - 2))
+            default_wait = 0.25
+        else:
+            headroom = min(3, max(0, self._max_ops - 2))
+            default_wait = 0.0
+        eff_wait = default_wait if max_wait_sec is None else max_wait_sec
+        self.acquire_or_raise(max_wait_sec=eff_wait, reserve_headroom=headroom)
 
 
 _NON_PUBLIC_V4 = tuple(

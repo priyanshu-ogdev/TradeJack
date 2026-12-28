@@ -82,6 +82,9 @@ class LegEntryWatch:
     pending_cancel_reason: str = ""
     filled_value_paise: int = 0
     cancel_is_expiry: bool = False
+    ambiguous_place: bool = False
+    pending_place_tag: str = ""
+    retired_order_ids: tuple[str, ...] = ()
 
 
 def compute_buy_stop_prices(
@@ -144,11 +147,25 @@ class DynamicBuyWatchEngine:
         )
 
     def attach_order_id(self, watch: LegEntryWatch, order_id: str) -> LegEntryWatch:
-        if not order_id or watch.status in _TERMINAL_WATCH_STATUSES:
+        if (
+            not order_id
+            or watch.status in _TERMINAL_WATCH_STATUSES
+            or order_id in watch.retired_order_ids
+        ):
             return watch
         if watch.status is WatchStatus.CANCEL_PENDING:
-            return replace(watch, order_id=order_id) if watch.order_id is None else watch
-        return replace(watch, order_id=order_id, status=WatchStatus.ORDER_RESTING)
+            return (
+                replace(watch, order_id=order_id, pending_place_tag="", ambiguous_place=False)
+                if watch.order_id is None
+                else watch
+            )
+        return replace(
+            watch,
+            order_id=order_id,
+            status=WatchStatus.ORDER_RESTING,
+            pending_place_tag="",
+            ambiguous_place=False,
+        )
 
     def rollback_place(
         self,
@@ -169,6 +186,8 @@ class DynamicBuyWatchEngine:
             limit_paise=0,
             order_id=None,
             order_triggered=False,
+            pending_place_tag="",
+            ambiguous_place=False,
             last_modify_ts_ns=max(watch.last_modify_ts_ns, failed_ts_ns),
         )
 
@@ -398,6 +417,8 @@ class DynamicBuyWatchEngine:
     def on_order_update(self, watch: LegEntryWatch, update: OrderUpdate) -> LegEntryWatch:
         if watch.order_id is None or update.order_id != watch.order_id:
             return watch
+        if update.token and update.token != watch.contract.token:
+            return watch
         if watch.status is WatchStatus.FILLED:
             return watch
         if update.status is OrderStatus.OPEN:
@@ -447,12 +468,18 @@ class DynamicBuyWatchEngine:
         if update.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED):
             if watch.filled_qty > 0:
                 return watch
+            retired = (
+                watch.retired_order_ids
+                if update.order_id in watch.retired_order_ids
+                else (*watch.retired_order_ids, update.order_id)
+            )
             terminal = WatchStatus.EXPIRED if watch.cancel_is_expiry else WatchStatus.CANCELLED
             return replace(
                 watch,
                 status=terminal,
                 order_id=None,
                 pending_cancel_reason="",
+                retired_order_ids=retired,
             )
         return watch
 
@@ -507,26 +534,31 @@ def watch_to_dict(watch: LegEntryWatch) -> dict[str, object]:
     data = asdict(watch)
     data["status"] = watch.status.value
     data["contract"]["option_type"] = watch.contract.option_type.value
+    data["retired_order_ids"] = list(watch.retired_order_ids)
     return data
 
 
-def watch_from_dict(raw: Mapping[str, object]) -> LegEntryWatch:
-    """Deserialize and validate a persisted LegEntryWatch payload."""
-    contract_raw = raw["contract"]
-    if not isinstance(contract_raw, Mapping):
-        raise ValueError("Invalid persisted watch contract payload")
-    contract = _contract_from_dict(contract_raw)
-    qty = _parse_strict_int(raw["qty"], "qty")
-    status = WatchStatus(str(raw["status"]))
-    lowest_ltp_paise = _parse_strict_int(raw.get("lowest_ltp_paise", 0), "lowest_ltp_paise")
-    trigger_paise = _parse_strict_int(raw.get("trigger_paise", 0), "trigger_paise")
-    limit_paise = _parse_strict_int(raw.get("limit_paise", 0), "limit_paise")
-    last_modify_ts_ns = _parse_strict_int(raw.get("last_modify_ts_ns", -1), "last_modify_ts_ns")
-    filled_qty = _parse_strict_int(raw.get("filled_qty", 0), "filled_qty")
-    avg_fill_paise = _parse_strict_int(raw.get("avg_fill_paise", 0), "avg_fill_paise")
-    filled_value_paise = _parse_strict_int(raw.get("filled_value_paise", 0), "filled_value_paise")
-    order_triggered = _parse_strict_bool(raw.get("order_triggered", False), "order_triggered")
-    cancel_is_expiry = _parse_strict_bool(raw.get("cancel_is_expiry", False), "cancel_is_expiry")
+def _parse_retired_oids(raw: Mapping[str, object], order_id: str | None) -> tuple[str, ...]:
+    retired_raw = raw.get("retired_order_ids", [])
+    if not isinstance(retired_raw, list) or not all(isinstance(x, str) and x for x in retired_raw):
+        raise ValueError("Invalid retired_order_ids field")
+    if order_id is not None and order_id in retired_raw:
+        raise ValueError("Persisted order_id cannot appear in retired_order_ids")
+    return tuple(retired_raw)
+
+
+def _validate_watch_fields(
+    qty: int,
+    contract: OptionContract,
+    status: WatchStatus,
+    lowest_ltp_paise: int,
+    trigger_paise: int,
+    limit_paise: int,
+    last_modify_ts_ns: int,
+    filled_qty: int,
+    avg_fill_paise: int,
+    filled_value_paise: int,
+) -> None:
     if qty <= 0 or qty % contract.lot_size != 0 or qty > contract.freeze_qty:
         raise ValueError("Invalid persisted watch qty invariants")
     if (
@@ -546,11 +578,47 @@ def watch_from_dict(raw: Mapping[str, object]) -> LegEntryWatch:
         raise ValueError("Persisted cancelled/expired watch cannot hold filled_qty > 0")
     if status is WatchStatus.FILLED and (filled_qty <= 0 or avg_fill_paise <= 0):
         raise ValueError("Persisted FILLED watch requires positive filled_qty and avg_fill_paise")
+
+
+def watch_from_dict(raw: Mapping[str, object]) -> LegEntryWatch:
+    """Deserialize and validate a persisted LegEntryWatch payload."""
+    contract_raw = raw["contract"]
+    if not isinstance(contract_raw, Mapping):
+        raise ValueError("Invalid persisted watch contract payload")
+    contract = _contract_from_dict(contract_raw)
+    qty = _parse_strict_int(raw["qty"], "qty")
+    status = WatchStatus(str(raw["status"]))
+    lowest_ltp_paise = _parse_strict_int(raw.get("lowest_ltp_paise", 0), "lowest_ltp_paise")
+    trigger_paise = _parse_strict_int(raw.get("trigger_paise", 0), "trigger_paise")
+    limit_paise = _parse_strict_int(raw.get("limit_paise", 0), "limit_paise")
+    last_modify_ts_ns = _parse_strict_int(raw.get("last_modify_ts_ns", -1), "last_modify_ts_ns")
+    filled_qty = _parse_strict_int(raw.get("filled_qty", 0), "filled_qty")
+    avg_fill_paise = _parse_strict_int(raw.get("avg_fill_paise", 0), "avg_fill_paise")
+    filled_value_paise = _parse_strict_int(raw.get("filled_value_paise", 0), "filled_value_paise")
+    order_triggered = _parse_strict_bool(raw.get("order_triggered", False), "order_triggered")
+    cancel_is_expiry = _parse_strict_bool(raw.get("cancel_is_expiry", False), "cancel_is_expiry")
+    _validate_watch_fields(
+        qty,
+        contract,
+        status,
+        lowest_ltp_paise,
+        trigger_paise,
+        limit_paise,
+        last_modify_ts_ns,
+        filled_qty,
+        avg_fill_paise,
+        filled_value_paise,
+    )
     order_id_raw = raw.get("order_id")
     order_id = str(order_id_raw) if isinstance(order_id_raw, str) and order_id_raw else None
     pending_reason_raw = raw.get("pending_cancel_reason", "")
     if not isinstance(pending_reason_raw, str):
         raise ValueError("Invalid pending_cancel_reason field")
+    ambiguous_place = _parse_strict_bool(raw.get("ambiguous_place", False), "ambiguous_place")
+    pending_place_tag_raw = raw.get("pending_place_tag", "")
+    if not isinstance(pending_place_tag_raw, str):
+        raise ValueError("Invalid pending_place_tag field")
+    retired_oids = _parse_retired_oids(raw, order_id)
     return LegEntryWatch(
         contract=contract,
         qty=qty,
@@ -566,4 +634,7 @@ def watch_from_dict(raw: Mapping[str, object]) -> LegEntryWatch:
         pending_cancel_reason=pending_reason_raw,
         filled_value_paise=filled_value_paise,
         cancel_is_expiry=cancel_is_expiry,
+        ambiguous_place=ambiguous_place,
+        pending_place_tag=pending_place_tag_raw,
+        retired_order_ids=retired_oids,
     )

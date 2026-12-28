@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from datetime import date
 from enum import StrEnum
 
 from algotrader.dynamic_entry import (
@@ -36,6 +37,7 @@ class DynamicPairConfig:
     pair_fill_timeout_sec: int = 120
     cancel_confirm_timeout_sec: int = 5
     max_bid_ask_spread_bps: int = 500
+    require_bid_ask_quotes: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -58,6 +60,8 @@ class DynamicPairState:
     abort_reason: str = ""
     ce_handed_off: bool = False
     pe_handed_off: bool = False
+    trade_date: str = ""
+    schema_version: int = 1
 
 
 def _check_pair_contracts(ce: OptionContract, pe: OptionContract) -> None:
@@ -74,7 +78,11 @@ def _with_watch(pair: DynamicPairState, s: OptionType, w: LegEntryWatch) -> Dyna
     return replace(pair, ce_watch=w) if s is OptionType.CE else replace(pair, pe_watch=w)
 
 
-def _spread_too_wide(tick: Tick, max_spread_bps: int) -> bool:
+def _spread_too_wide(
+    tick: Tick, max_spread_bps: int, *, require_bid_ask_quotes: bool = False
+) -> bool:
+    if require_bid_ask_quotes and (tick.bid_paise <= 0 or tick.ask_paise < tick.bid_paise):
+        return True
     if max_spread_bps <= 0 or tick.bid_paise <= 0 or tick.ask_paise <= 0:
         return False
     return tick.ask_paise < tick.bid_paise or (
@@ -105,8 +113,14 @@ def _derive_status(
         return PairStatus.BOTH_FILLED, ""
     if ce_s in _CANCELLED_WATCH and pe_s in _CANCELLED_WATCH:
         return PairStatus.ABORTED, reason or "BOTH_CANCELLED"
-    if ce_s is WatchStatus.FILLED or pe_s is WatchStatus.FILLED:
-        other = pe_s if ce_s is WatchStatus.FILLED else ce_s
+    has_fill = (
+        ce_s is WatchStatus.FILLED
+        or pe_s is WatchStatus.FILLED
+        or ce_filled_qty > 0
+        or pe_filled_qty > 0
+    )
+    if has_fill:
+        other = pe_s if (ce_s is WatchStatus.FILLED or ce_filled_qty > 0) else ce_s
         if other in _CANCELLED_WATCH:
             return PairStatus.UNWINDING_ORPHAN, reason or "ORPHAN_SIBLING_CANCELLED"
         if (orphan_on_pending and other is WatchStatus.CANCEL_PENDING) or (
@@ -133,12 +147,14 @@ class DynamicPairCoordinator:
         *,
         ce_ltp_paise: int = 0,
         pe_ltp_paise: int = 0,
+        trade_date: str = "",
     ) -> DynamicPairState:
         _check_pair_contracts(ce_contract, pe_contract)
         return DynamicPairState(
             status=PairStatus.WATCHING,
             ce_watch=self._entry.start_watch(ce_contract, ce_qty, ce_ltp_paise),
             pe_watch=self._entry.start_watch(pe_contract, pe_qty, pe_ltp_paise),
+            trade_date=trade_date,
         )
 
     def _cancel_active(
@@ -186,15 +202,19 @@ class DynamicPairCoordinator:
 
         watch = _watch_for(pair, side)
         # Always evaluate window expiry and floor-breach cancels even during wide-spread crashes.
-        if _spread_too_wide(tick, self._cfg.max_bid_ask_spread_bps):
+        if (
+            0 < tick.ltp_paise < self._cfg.entry.min_entry_price_paise
+            and self._cfg.entry.cancel_on_floor_breach
+            and watch.status in _ACTIVE_WATCH
+        ):
+            return self._cancel_both(pair, "BELOW_MIN_PREMIUM_FLOOR", expired=False)
+        if _spread_too_wide(
+            tick,
+            self._cfg.max_bid_ask_spread_bps,
+            require_bid_ask_quotes=self._cfg.require_bid_ask_quotes,
+        ):
             if tick.ist_sec_of_day >= self._cfg.entry.entry_end_sec:
                 return self._cancel_both(pair, "ENTRY_WINDOW_EXPIRED", expired=True)
-            if (
-                0 < tick.ltp_paise < self._cfg.entry.min_entry_price_paise
-                and self._cfg.entry.cancel_on_floor_breach
-                and watch.status is WatchStatus.ORDER_RESTING
-            ):
-                return self._cancel_both(pair, "BELOW_MIN_PREMIUM_FLOOR", expired=False)
             return pair, ()
         next_w, leg_ints = self._entry.on_tick(
             watch, tick.ltp_paise, tick.ts_ns, tick.ist_sec_of_day, confirm_immediately=False
@@ -237,9 +257,63 @@ class DynamicPairCoordinator:
             return pair, ()
         return self._cancel_both(pair, reason, expired=False, orphan_on_pending=True)
 
+    def skip_orphan_sides(self, pair: DynamicPairState) -> frozenset[OptionType]:
+        """Protect unplaced WATCHING or ambiguous-place legs from false ENTRY_ORDER_ID_MISSING."""
+        out: set[OptionType] = set()
+        for side, w in ((OptionType.CE, pair.ce_watch), (OptionType.PE, pair.pe_watch)):
+            if (w.status is WatchStatus.WATCHING and w.order_id is None) or w.ambiguous_place:
+                out.add(side)
+        return frozenset(out)
+
+    def owns_order_id(self, pair: DynamicPairState, order_id: str) -> bool:
+        if not order_id:
+            return False
+        for w in (pair.ce_watch, pair.pe_watch):
+            if order_id == w.order_id or order_id in w.retired_order_ids:
+                return True
+        return False
+
+    def prepare_place(
+        self, pair: DynamicPairState, leg_side: OptionType, pending_tag: str
+    ) -> DynamicPairState:
+        w = _watch_for(pair, leg_side)
+        return _with_watch(
+            pair, leg_side, replace(w, pending_place_tag=pending_tag, ambiguous_place=False)
+        )
+
+    def mark_place_ambiguous(
+        self, pair: DynamicPairState, leg_side: OptionType, ts_ns: int
+    ) -> DynamicPairState:
+        w = _watch_for(pair, leg_side)
+        return _with_watch(
+            pair,
+            leg_side,
+            replace(w, ambiguous_place=True, last_modify_ts_ns=max(w.last_modify_ts_ns, ts_ns)),
+        )
+
+    def abort_pair_side(
+        self, pair: DynamicPairState, leg_side: OptionType, reason: str, *, failed_ts_ns: int = -1
+    ) -> tuple[DynamicPairState, tuple[OrderIntent, ...]]:
+        w = _watch_for(pair, leg_side)
+        if w.status not in (WatchStatus.FILLED,) and w.filled_qty <= 0:
+            upd_w = replace(
+                w,
+                status=WatchStatus.CANCELLED,
+                order_id=None,
+                pending_place_tag="",
+                ambiguous_place=False,
+                pending_cancel_reason=reason,
+                last_modify_ts_ns=max(w.last_modify_ts_ns, failed_ts_ns),
+            )
+            pair = _with_watch(pair, leg_side, upd_w)
+        return self._cancel_both(pair, reason, expired=False, orphan_on_pending=True)
+
     def on_order_update(
         self, pair: DynamicPairState, update: OrderUpdate, now_ist_sec: int, now_ns: int
     ) -> tuple[DynamicPairState, tuple[OrderIntent, ...], tuple[OptionType, ...]]:
+        for w in (pair.ce_watch, pair.pe_watch):
+            if update.order_id in w.retired_order_ids:
+                return pair, (), ()
         if pair.ce_watch.order_id is not None and pair.ce_watch.order_id == update.order_id:
             side, other_side = OptionType.CE, OptionType.PE
         elif pair.pe_watch.order_id is not None and pair.pe_watch.order_id == update.order_id:
@@ -260,16 +334,15 @@ class DynamicPairCoordinator:
             and not handed_off
             else ()
         )
+        got_fill = next_w.filled_qty > 0
         first_ist = (
             now_ist_sec
-            if next_w.status is WatchStatus.FILLED
-            and pair.first_fill_ist_sec < 0
-            and now_ist_sec >= 0
+            if got_fill and pair.first_fill_ist_sec < 0 and now_ist_sec >= 0
             else pair.first_fill_ist_sec
         )
         first_ns = (
             now_ns
-            if next_w.status is WatchStatus.FILLED and pair.first_fill_ts_ns < 0 and now_ns >= 0
+            if got_fill and pair.first_fill_ts_ns < 0 and now_ns >= 0
             else pair.first_fill_ts_ns
         )
         other_w, intents, reason = _watch_for(pair, other_side), (), pair.abort_reason
@@ -368,6 +441,8 @@ class DynamicPairCoordinator:
 def pair_to_dict(pair: DynamicPairState) -> dict[str, object]:
     """Serialize a DynamicPairState into a JSON-compatible dictionary."""
     return {
+        "schema_version": pair.schema_version,
+        "trade_date": pair.trade_date,
         "status": pair.status.value,
         "ce_watch": watch_to_dict(pair.ce_watch),
         "pe_watch": watch_to_dict(pair.pe_watch),
@@ -391,6 +466,14 @@ def _req_ts(raw: Mapping[str, object], key: str) -> int:
 
 def pair_from_dict(raw: Mapping[str, object]) -> DynamicPairState:
     """Deserialize and validate a persisted DynamicPairState payload."""
+    schema_ver = raw.get("schema_version", 1)
+    if isinstance(schema_ver, bool) or schema_ver != 1:
+        raise ValueError(f"Unsupported dynamic pair schema_version: {schema_ver!r}")
+    trade_date_raw = raw.get("trade_date", "")
+    if not isinstance(trade_date_raw, str):
+        raise ValueError("Invalid dynamic pair trade_date field")
+    if trade_date_raw:
+        date.fromisoformat(trade_date_raw)
     ce_raw, pe_raw = raw["ce_watch"], raw["pe_watch"]
     if not isinstance(ce_raw, Mapping) or not isinstance(pe_raw, Mapping):
         raise ValueError("Persisted pair watches must be mappings")
@@ -427,4 +510,6 @@ def pair_from_dict(raw: Mapping[str, object]) -> DynamicPairState:
         abort_reason=r,
         ce_handed_off=ch,
         pe_handed_off=ph,
+        trade_date=trade_date_raw,
+        schema_version=1,
     )

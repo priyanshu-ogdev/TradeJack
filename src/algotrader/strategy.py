@@ -31,6 +31,7 @@ from algotrader.models import (
     StrangleState,
     Tick,
 )
+from algotrader.premium_roll import compute_passive_buy_limit_paise
 
 _BLOCKING_EXIT_REASONS = (
     ExitReason.ORPHAN_UNWIND,
@@ -235,7 +236,19 @@ class StrangleEngine:
         qty: int,
         ref_ask_paise: int,
     ) -> OrderIntent:
-        if not self._cfg.allow_raw_market_orders:
+        if self._cfg.entry_mode == "target_premium_roll" and self._cfg.premium_roll is not None:
+            computed = compute_passive_buy_limit_paise(
+                ref_ask_paise,
+                contract.tick_size_paise,
+                self._cfg.premium_roll,
+                is_rolled=False,
+                min_option_premium_paise=self._cfg.min_option_premium_paise,
+            )
+            if computed is None:
+                raise ValueError("Target-premium buy limit fell below min_option_premium_paise")
+            price = computed
+            order_type = OrderType.LIMIT
+        elif not self._cfg.allow_raw_market_orders:
             order_type, price = select_ladder_price_paise(
                 Side.BUY,
                 ref_ask_paise,
@@ -289,7 +302,7 @@ class StrangleEngine:
             filled_qty=filled_qty,
             avg_price_paise=avg_fill_paise,
             ts_ns=ts_ns,
-            variety=OrderVariety.STOPLOSS,
+            variety=OrderVariety.NORMAL,
         )
         return self._on_entry_complete(state, leg_side, leg, upd)
 
@@ -1105,6 +1118,9 @@ class StrangleEngine:
                 status=LegStatus.OPEN,
                 entry_filled_qty=fill_qty,
                 entry_filled_value_paise=fill_qty * entry_px,
+                pending_cancel_order_id=None,
+                pending_cancel_sent_ns=-1,
+                pending_cancel_reason=None,
                 buy_order_count=max(1, leg.buy_order_count),
             )
             unwound, intents = self._close_leg_market(
@@ -1135,6 +1151,9 @@ class StrangleEngine:
             sl_limit_paise=sl_limit,
             entry_filled_qty=fill_qty,
             entry_filled_value_paise=fill_qty * entry_px,
+            pending_cancel_order_id=None,
+            pending_cancel_sent_ns=-1,
+            pending_cancel_reason=None,
             buy_order_count=max(1, leg.buy_order_count),
         )
         live_ltp = self._fresh_ltp(leg.contract.token, update.ts_ns)
@@ -1175,7 +1194,13 @@ class StrangleEngine:
         now_ns: int = 0,
     ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
         closed_leg = replace(
-            leg, qty=0, status=LegStatus.CLOSED, exit_reason=ExitReason.ORPHAN_UNWIND
+            leg,
+            qty=0,
+            status=LegStatus.CLOSED,
+            exit_reason=ExitReason.ORPHAN_UNWIND,
+            pending_cancel_order_id=None,
+            pending_cancel_sent_ns=-1,
+            pending_cancel_reason=None,
         )
         intents: list[OrderIntent] = []
         updated_sibling = sibling
@@ -1611,14 +1636,41 @@ class StrangleEngine:
         )
 
         intents: tuple[OrderIntent, ...] = ()
+        sib_side = OptionType.PE if leg_side is OptionType.CE else OptionType.CE
         if (
+            self._cfg.entry_mode == "immediate"
+            and sibling is not None
+            and sibling.status is LegStatus.ENTRY_PENDING
+            and sibling.exit_reason is None
+        ):
+            upd_sib = replace(sibling, exit_reason=ExitReason.ORPHAN_UNWIND)
+            next_state = self._with_leg(next_state, sib_side, upd_sib)
+            if sibling.entry_order_id is not None:
+                intents = (
+                    OrderIntent(
+                        intent_type=IntentType.CANCEL_ORDER,
+                        leg_side=sib_side,
+                        contract=sibling.contract,
+                        transaction_type=Side.BUY,
+                        variety=OrderVariety.NORMAL,
+                        order_type=OrderType.LIMIT
+                        if (
+                            not self._cfg.allow_raw_market_orders
+                            or self._cfg.entry_order_type == "LIMIT"
+                        )
+                        else OrderType.MARKET,
+                        qty=sibling.qty,
+                        order_id=sibling.entry_order_id,
+                        reason=ExitReason.ORPHAN_UNWIND,
+                    ),
+                )
+        elif (
             self._cfg.move_winner_sl_to_cost
             and reason in (ExitReason.STOP_LOSS, ExitReason.GAP_ESCALATION)
             and sibling is not None
             and sibling.status is LegStatus.OPEN
             and sibling.sl_order_id is not None
         ):
-            sib_side = OptionType.PE if leg_side is OptionType.CE else OptionType.CE
             updated_sib, intents = self._maybe_move_sibling_sl_to_cost(
                 sibling, sib_side, now_ns=update.ts_ns
             )

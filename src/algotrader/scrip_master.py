@@ -175,10 +175,28 @@ class SensexScripMaster:
         )
 
     @staticmethod
+    def _pick_nearest_strike(
+        strikes: list[int],
+        idx: int,
+        target_paise: int,
+        *,
+        tie_high: bool,
+    ) -> int:
+        if idx == 0:
+            return strikes[0]
+        if idx >= len(strikes):
+            return strikes[-1]
+        before = strikes[idx - 1]
+        after = strikes[idx]
+        if tie_high:
+            return after if (after - target_paise) <= (target_paise - before) else before
+        return before if (target_paise - before) <= (after - target_paise) else after
+
+    @staticmethod
     def _nearest_strike(
         strikes: list[int],
         target_paise: int,
-        direction: Literal["ge", "le", "nearest"],
+        direction: Literal["ge", "le", "nearest", "nearest_out_high"],
     ) -> int:
         if not strikes:
             raise LookupError("No strikes available for expiry")
@@ -193,14 +211,10 @@ class SensexScripMaster:
             if idx == 0:
                 raise LookupError(f"No strike <= {target_paise} on chain")
             return strikes[idx - 1]
-        if direction == "nearest":
-            if idx == 0:
-                return strikes[0]
-            if idx >= len(strikes):
-                return strikes[-1]
-            before = strikes[idx - 1]
-            after = strikes[idx]
-            return before if (target_paise - before) <= (after - target_paise) else after
+        if direction in ("nearest", "nearest_out_high"):
+            return SensexScripMaster._pick_nearest_strike(
+                strikes, idx, target_paise, tie_high=(direction == "nearest_out_high")
+            )
         raise ValueError(f"Invalid strike direction: {direction}")
 
     def select_strangle_contracts(
@@ -227,7 +241,7 @@ class SensexScripMaster:
         pe_strikes = self._pe_strikes_by_expiry.get(expiry, [])
         chain = self._contracts_by_expiry[expiry]
 
-        ce_strike = self._nearest_strike(ce_strikes, spot_paise + offset_paise, "nearest")
+        ce_strike = self._nearest_strike(ce_strikes, spot_paise + offset_paise, "nearest_out_high")
         pe_strike = self._nearest_strike(pe_strikes, spot_paise - offset_paise, "nearest")
 
         # Ensure OTM ordering if offset > 0 and strikes allow it.
@@ -425,8 +439,15 @@ class SensexScripMaster:
         target_min_paise: int,
         target_max_paise: int,
         max_distance_skew_paise: int,
+        *,
+        target_premium_paise: int | None = None,
+        strict_band: bool = False,
     ) -> tuple[OptionContract, OptionContract] | None:
-        mid_target = (target_min_paise + target_max_paise) // 2
+        mid_target = (
+            target_premium_paise
+            if target_premium_paise is not None
+            else (target_min_paise + target_max_paise) // 2
+        )
         best_pair: tuple[OptionContract, OptionContract] | None = None
         best_score: tuple[int, int, int, int] | None = None
         for d_ce, ce, ce_px in ce_cands:
@@ -434,12 +455,16 @@ class SensexScripMaster:
                 dist_skew = abs(d_ce - d_pe)
                 if dist_skew > max_distance_skew_paise:
                     continue
+                penalty = self._band_penalty(
+                    ce_px, target_min_paise, target_max_paise
+                ) + self._band_penalty(pe_px, target_min_paise, target_max_paise)
+                if strict_band and penalty > 0:
+                    continue
                 score = (
-                    self._band_penalty(ce_px, target_min_paise, target_max_paise)
-                    + self._band_penalty(pe_px, target_min_paise, target_max_paise),
+                    penalty,
                     dist_skew,
-                    abs(ce_px - pe_px),
                     abs(ce_px - mid_target) + abs(pe_px - mid_target),
+                    abs(ce_px - pe_px),
                 )
                 if best_score is None or score < best_score:
                     best_score = score
@@ -455,6 +480,8 @@ class SensexScripMaster:
         ltp_by_token: Mapping[str, int],
         *,
         max_distance_skew_paise: int = 30_000,
+        target_premium_paise: int | None = None,
+        strict_band: bool = False,
     ) -> tuple[OptionContract, OptionContract]:
         """Select OTM CE & PE at almost equal distance from spot in [min, max] premium band."""
         if expiry not in self._contracts_by_expiry:
@@ -468,7 +495,13 @@ class SensexScripMaster:
             raise LookupError("Insufficient live CE/PE option quotes for target-premium selection")
 
         best_pair = self._pick_best_symmetric_pair(
-            ce_cands, pe_cands, target_min_paise, target_max_paise, max_distance_skew_paise
+            ce_cands,
+            pe_cands,
+            target_min_paise,
+            target_max_paise,
+            max_distance_skew_paise,
+            target_premium_paise=target_premium_paise,
+            strict_band=strict_band,
         )
         if best_pair is None:
             raise LookupError(
