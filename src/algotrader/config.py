@@ -12,6 +12,18 @@ from algotrader.dynamic_pair import DynamicPairConfig
 from algotrader.limit_ladder import LimitLadderConfig
 from algotrader.premium_roll import TargetPremiumRollConfig
 
+DEFAULT_PROFIT_LADDER_RUNGS: tuple[tuple[int, int], ...] = (
+    (2000, 1000),
+    (7000, 5000),
+    (12000, 10000),
+    (17000, 15000),
+    (22000, 20000),
+    (27000, 25000),
+    (32000, 30000),
+    (37000, 35000),
+    (42000, 40000),
+)
+
 
 def parse_ist_time_sec(hhmmss: str) -> int:
     """Convert an 'HH:MM:SS' IST time string to integer seconds since midnight."""
@@ -46,14 +58,20 @@ class StrategyConfig:
     sl_limit_min_ticks: int = 2
     sl_fill_grace_ns: int = 1_500_000_000
     tp_multiplier: float | None = None
+    tp_anchor: Literal["entry", "post_entry_low"] = "entry"
+    tp_near_bps: int = 0
     tp_confirm_on_bid: bool = False
     close_loser_on_winner_tp: bool = False
+    trail_mode: Literal["continuous", "step_ladder"] = "continuous"
+    profit_ladder_rungs: tuple[tuple[int, int], ...] = DEFAULT_PROFIT_LADDER_RUNGS
     trail_activate_pct: float | None = None
     trail_activation_mode: Literal["pct", "net_breakeven"] = "pct"
     min_net_profit_paise: int = 0
     trail_distance_pct: float = 0.25
     trail_step_ticks: int = 4
     trail_modify_cooldown_ns: int = 500_000_000
+    loser_tighten_on_winner_rung: bool = False
+    loser_tighten_drop_bps: int = 1000
     sl_trigger_basis: Literal["ltp", "bid"] = "ltp"
     move_winner_sl_to_cost: bool = True
     move_to_cost_mode: Literal["leg_entry", "net_breakeven"] = "leg_entry"
@@ -187,7 +205,35 @@ class StrategyConfig:
             raise ValueError(f"tp_multiplier must be finite > 1.0, got {self.tp_multiplier}")
         self._validate_trail_and_exit_bounds()
 
+    def _validate_profit_ladder_rungs(self) -> None:
+        if not self.profit_ladder_rungs:
+            raise ValueError("profit_ladder_rungs must be non-empty")
+        prev_trig = -1
+        prev_lock = -1
+        for trig_bps, lock_bps in self.profit_ladder_rungs:
+            if (
+                isinstance(trig_bps, bool)
+                or isinstance(lock_bps, bool)
+                or not isinstance(trig_bps, int)
+                or not isinstance(lock_bps, int)
+                or lock_bps < 0
+                or trig_bps <= lock_bps
+            ):
+                raise ValueError(f"Invalid ladder rung ({trig_bps!r}, {lock_bps!r})")
+            if trig_bps <= prev_trig or lock_bps < prev_lock:
+                raise ValueError("profit_ladder_rungs must be strictly increasing")
+            prev_trig, prev_lock = trig_bps, lock_bps
+
     def _validate_sell_mode_bounds(self) -> None:
+        if self.tp_anchor not in ("entry", "post_entry_low"):
+            raise ValueError(f"Invalid tp_anchor: {self.tp_anchor}")
+        if not (0 <= self.tp_near_bps < 5_000):
+            raise ValueError("tp_near_bps must be in [0, 5000)")
+        if self.trail_mode not in ("continuous", "step_ladder"):
+            raise ValueError(f"Invalid trail_mode: {self.trail_mode}")
+        self._validate_profit_ladder_rungs()
+        if not (1 <= self.loser_tighten_drop_bps < 10_000):
+            raise ValueError("loser_tighten_drop_bps must be in [1, 10000)")
         if self.trail_activation_mode not in ("pct", "net_breakeven"):
             raise ValueError(f"Invalid trail_activation_mode: {self.trail_activation_mode}")
         if self.min_net_profit_paise < 0:

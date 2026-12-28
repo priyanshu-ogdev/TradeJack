@@ -360,6 +360,8 @@ class StrangleEngine:
             sl_limit_paise=prev_leg.sl_limit_paise,
             trail_active=prev_leg.trail_active,
             sl_breached_ts_ns=prev_leg.sl_breached_ts_ns,
+            loser_tighten_active=prev_leg.loser_tighten_active,
+            loser_ref_paise=prev_leg.loser_ref_paise,
         )
         return self._with_leg(state, leg_side, reverted)
 
@@ -695,6 +697,16 @@ class StrangleEngine:
                 sibling, ExitReason.TARGET_PROFIT, now_ns=tick.ts_ns
             )
             intents = intents + sib_intents
+        elif (
+            self._cfg.loser_tighten_on_winner_rung
+            and new_leg.trail_active
+            and not leg.trail_active
+            and sibling is not None
+            and sibling.status is LegStatus.OPEN
+            and not sibling.loser_tighten_active
+        ):
+            new_sib, sib_intents = self._activate_loser_tighten(sibling, tick.ts_ns)
+            intents = intents + sib_intents
         ce_leg = new_leg if side is OptionType.CE else new_sib
         pe_leg = new_sib if side is OptionType.CE else new_leg
         return replace(
@@ -850,6 +862,118 @@ class StrangleEngine:
             )
         return leg, ()
 
+    def _hard_sl_trigger_paise(self, leg: LegPosition) -> int:
+        return round_to_tick(
+            (leg.entry_price_paise * (10_000 - self._sl_bps)) // 10_000,
+            leg.contract.tick_size_paise,
+            "down",
+        )
+
+    def _activate_loser_tighten(
+        self,
+        sibling: LegPosition,
+        now_ns: int,
+    ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
+        sib_ltp = self._fresh_ltp(sibling.contract.token, now_ns)
+        sib_bid = self._fresh_bid(sibling.contract.token, now_ns)
+        ref_top = self._sl_modify_ref_top(sib_ltp, sib_bid, is_rest_fallback=False)
+        armed_sib = replace(
+            sibling,
+            loser_tighten_active=True,
+            loser_ref_paise=max(sibling.loser_ref_paise, ref_top),
+        )
+        return self._maybe_tighten_loser(armed_sib, ref_top, now_ns, can_clear_breach=False)
+
+    def _maybe_tighten_loser(
+        self,
+        leg: LegPosition,
+        ref_top: int,
+        ts_ns: int,
+        *,
+        can_clear_breach: bool,
+    ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
+        if ref_top <= 0:
+            return leg, ()
+        new_ref = max(leg.loser_ref_paise, ref_top)
+        tick = leg.contract.tick_size_paise
+        raw_tight = (new_ref * (10_000 - self._cfg.loser_tighten_drop_bps)) // 10_000
+        tight_trig = max(self._hard_sl_trigger_paise(leg), round_to_tick(raw_tight, tick, "down"))
+        if (
+            leg.sl_order_id is not None
+            and not leg.sl_triggered
+            and tight_trig > leg.sl_trigger_paise
+            and tight_trig < ref_top
+            and self._is_trail_cooled(leg.contract.token, ts_ns)
+        ):
+            upd_leg = replace(leg, loser_ref_paise=new_ref)
+            return self._emit_modify_sl(
+                upd_leg,
+                tight_trig,
+                leg.highest_ltp_paise,
+                ts_ns,
+                trail_active=leg.trail_active,
+                reason="LOSER_TIGHTEN",
+                can_clear_breach=can_clear_breach,
+            )
+        return replace(leg, loser_ref_paise=new_ref) if new_ref != leg.loser_ref_paise else leg, ()
+
+    def _tp_target_paise(self, leg: LegPosition) -> int:
+        if self._tp_bps <= 0 or leg.entry_price_paise <= 0:
+            return 0
+        if self._cfg.tp_anchor == "post_entry_low":
+            raw_low = leg.lowest_ltp_paise if leg.lowest_ltp_paise > 0 else leg.entry_price_paise
+            base = max(self._hard_sl_trigger_paise(leg), raw_low)
+        else:
+            base = leg.entry_price_paise
+        full_tp = (base * self._tp_bps) // 10_000
+        return (full_tp * (10_000 - self._cfg.tp_near_bps)) // 10_000
+
+    def _update_post_entry_low(
+        self,
+        leg: LegPosition,
+        ltp_paise: int,
+        *,
+        is_rest_fallback: bool,
+    ) -> LegPosition:
+        if is_rest_fallback or ltp_paise <= 0:
+            return leg
+        cur_low = leg.lowest_ltp_paise if leg.lowest_ltp_paise > 0 else leg.entry_price_paise
+        if ltp_paise < cur_low:
+            return replace(leg, lowest_ltp_paise=ltp_paise)
+        return leg
+
+    def _compute_step_ladder_target(
+        self,
+        leg: LegPosition,
+        hwm: int,
+        net_be_trigger: int,
+        ref_top: int,
+    ) -> tuple[bool, int, bool]:
+        if leg.entry_price_paise <= 0:
+            return False, 0, False
+        tick = leg.contract.tick_size_paise
+        matched_lock_bps = -1
+        for trig_bps, lock_bps in self._cfg.profit_ladder_rungs:
+            if hwm >= (leg.entry_price_paise * (10_000 + trig_bps)) // 10_000:
+                matched_lock_bps = lock_bps
+            else:
+                break
+        if matched_lock_bps < 0:
+            return False, 0, False
+        rung_trig = round_to_tick(
+            (leg.entry_price_paise * (10_000 + matched_lock_bps)) // 10_000,
+            tick,
+            mode="down",
+        )
+        lift_to_be = (
+            self._cfg.move_to_cost_mode == "net_breakeven"
+            and net_be_trigger > rung_trig
+            and ref_top > net_be_trigger
+        )
+        if lift_to_be:
+            return True, net_be_trigger, True
+        return True, rung_trig, False
+
     def _evaluate_open_leg(
         self,
         leg: LegPosition,
@@ -860,35 +984,51 @@ class StrangleEngine:
         *,
         is_rest_fallback: bool = False,
     ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
+        tracked = (
+            self._update_post_entry_low(leg, ltp_paise, is_rest_fallback=is_rest_fallback)
+            if self._cfg.tp_anchor == "post_entry_low"
+            else leg
+        )
+        tp_target = self._tp_target_paise(tracked)
         tp_check_px = bid_paise if self._cfg.tp_confirm_on_bid else ltp_paise
-        if self._tp_bps > 0 and tp_check_px >= (leg.entry_price_paise * self._tp_bps) // 10_000:
-            return self._close_leg_market(leg, ExitReason.TARGET_PROFIT, now_ns=ts_ns)
+        if tp_target > 0 and tp_check_px >= tp_target:
+            return self._close_leg_market(tracked, ExitReason.TARGET_PROFIT, now_ns=ts_ns)
 
-        breach_out = self._check_sl_breach(leg, ltp_paise, bid_paise, ts_ns)
+        breach_out = self._check_sl_breach(tracked, ltp_paise, bid_paise, ts_ns)
         if breach_out is not None:
             return breach_out
 
         # Clear any armed gap-breach timer only on a live positive bid & trigger recovery.
         can_clear_breach = (
             not is_rest_fallback
-            and ltp_paise > leg.sl_trigger_paise
-            and bid_paise > leg.sl_limit_paise
+            and ltp_paise > tracked.sl_trigger_paise
+            and bid_paise > tracked.sl_limit_paise
         )
         cleared = (
-            replace(leg, sl_breached_ts_ns=-1)
-            if leg.sl_breached_ts_ns >= 0 and can_clear_breach
-            else leg
+            replace(tracked, sl_breached_ts_ns=-1)
+            if tracked.sl_breached_ts_ns >= 0 and can_clear_breach
+            else tracked
         )
         ref_top = self._sl_modify_ref_top(ltp_paise, bid_paise, is_rest_fallback=is_rest_fallback)
+        if cleared.loser_tighten_active and not cleared.trail_active:
+            cleared, tighten_ints = self._maybe_tighten_loser(
+                cleared, ref_top, ts_ns, can_clear_breach=can_clear_breach
+            )
+            if tighten_ints:
+                return cleared, tighten_ints
         use_net_be = self._cfg.trail_activation_mode == "net_breakeven" or (
             self._cfg.move_winner_sl_to_cost
             and self._cfg.move_to_cost_mode == "net_breakeven"
-            and sibling is not None
-            and sibling.status is LegStatus.CLOSED
+            and (
+                (sibling is not None and sibling.status is LegStatus.CLOSED)
+                or self._cfg.trail_mode == "step_ladder"
+            )
         )
         net_be_trigger = self._leg_net_breakeven_paise(cleared, sibling) if use_net_be else 0
         trail_enabled = (
-            self._trail_activate_bps > 0 or self._cfg.trail_activation_mode == "net_breakeven"
+            self._cfg.trail_mode == "step_ladder"
+            or self._trail_activate_bps > 0
+            or self._cfg.trail_activation_mode == "net_breakeven"
         )
         if trail_enabled:
             trail_px = ref_top if self._cfg.sl_trigger_basis == "bid" else ltp_paise
@@ -928,7 +1068,10 @@ class StrangleEngine:
         leg: LegPosition,
         hwm: int,
         net_be_trigger: int,
+        ref_top: int = 0,
     ) -> tuple[bool, int, bool]:
+        if self._cfg.trail_mode == "step_ladder":
+            return self._compute_step_ladder_target(leg, hwm, net_be_trigger, ref_top)
         tick = leg.contract.tick_size_paise
         if self._cfg.trail_activation_mode == "net_breakeven":
             armed = net_be_trigger > 0 and (leg.trail_active or hwm >= net_be_trigger)
@@ -958,12 +1101,16 @@ class StrangleEngine:
     ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
         tick = leg.contract.tick_size_paise
         hwm = max(leg.highest_ltp_paise, ltp_paise)
-        armed, new_trigger, is_be_floor = self._compute_trail_target(leg, hwm, net_be_trigger)
+        armed, new_trigger, is_be_floor = self._compute_trail_target(
+            leg, hwm, net_be_trigger, ref_top
+        )
         if not armed:
             return replace(leg, highest_ltp_paise=hwm) if hwm != leg.highest_ltp_paise else leg, ()
         step_paise = self._cfg.trail_step_ticks * tick
         min_next = (
-            (leg.sl_trigger_paise + 1) if is_be_floor else (leg.sl_trigger_paise + step_paise)
+            (leg.sl_trigger_paise + 1)
+            if (is_be_floor or self._cfg.trail_mode == "step_ladder")
+            else (leg.sl_trigger_paise + step_paise)
         )
         if (
             leg.sl_order_id is not None
@@ -1315,6 +1462,7 @@ class StrangleEngine:
             qty=fill_qty,
             entry_price_paise=entry_px,
             highest_ltp_paise=entry_px,
+            lowest_ltp_paise=entry_px,
             status=LegStatus.OPEN,
             sl_trigger_paise=sl_trigger,
             sl_limit_paise=sl_limit,

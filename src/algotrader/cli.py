@@ -483,14 +483,19 @@ def _add_strategy_args(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument("--sl-pct", type=float, default=0.50)
     cmd.add_argument("--sl-limit-buffer-bps", type=int, default=500)
     cmd.add_argument("--tp-multiplier", type=float, default=None)
+    cmd.add_argument("--tp-anchor", choices=("entry", "post_entry_low"), default="entry")
+    cmd.add_argument("--tp-near-bps", type=int, default=0)
     cmd.add_argument("--tp-confirm-on-bid", action="store_true")
     cmd.add_argument("--close-loser-on-winner-tp", action="store_true")
+    cmd.add_argument("--trail-mode", choices=("continuous", "step_ladder"), default="continuous")
     cmd.add_argument("--trail-activate-pct", type=float, default=None)
     cmd.add_argument("--trail-activation-mode", choices=("pct", "net_breakeven"), default="pct")
     cmd.add_argument("--min-net-profit-inr", type=float, default=0.0)
     cmd.add_argument("--trail-distance-pct", type=float, default=None)
     cmd.add_argument("--trail-step-ticks", type=int, default=4)
     cmd.add_argument("--trail-modify-cooldown-ms", type=int, default=500)
+    cmd.add_argument("--loser-tighten-on-winner-rung", action="store_true")
+    cmd.add_argument("--loser-tighten-drop-bps", type=int, default=1000)
     cmd.add_argument("--sl-trigger-basis", choices=("ltp", "bid"), default="ltp")
     cmd.add_argument(
         "--move-to-cost-mode", choices=("leg_entry", "net_breakeven"), default="leg_entry"
@@ -700,14 +705,19 @@ def _validate_trail_cli_args(args: argparse.Namespace) -> None:
         raise ValueError("--trail-step-ticks must be >= 1")
     if args.trail_modify_cooldown_ms < 0:
         raise ValueError("--trail-modify-cooldown-ms must be >= 0")
+    if not (0 <= args.tp_near_bps < 5_000):
+        raise ValueError("--tp-near-bps must be in [0, 5000)")
+    if not (1 <= args.loser_tighten_drop_bps < 10_000):
+        raise ValueError("--loser-tighten-drop-bps must be in [1, 10000)")
     if (
         args.trail_distance_pct is not None
         and args.trail_activate_pct is None
         and args.trail_activation_mode != "net_breakeven"
+        and args.trail_mode != "step_ladder"
     ):
         raise ValueError(
-            "--trail-distance-pct requires --trail-activate-pct or "
-            "--trail-activation-mode net_breakeven"
+            "--trail-distance-pct requires --trail-activate-pct, "
+            "--trail-activation-mode net_breakeven, or --trail-mode step_ladder"
         )
 
 
@@ -859,14 +869,19 @@ def _build_session_configs(
         sl_pct=args.sl_pct,
         sl_limit_buffer_bps=args.sl_limit_buffer_bps,
         tp_multiplier=args.tp_multiplier,
+        tp_anchor=args.tp_anchor,
+        tp_near_bps=args.tp_near_bps,
         tp_confirm_on_bid=args.tp_confirm_on_bid,
         close_loser_on_winner_tp=args.close_loser_on_winner_tp,
+        trail_mode=args.trail_mode,
         trail_activate_pct=args.trail_activate_pct,
         trail_activation_mode=args.trail_activation_mode,
         min_net_profit_paise=round(args.min_net_profit_inr * 100),
         trail_distance_pct=(0.25 if args.trail_distance_pct is None else args.trail_distance_pct),
         trail_step_ticks=args.trail_step_ticks,
         trail_modify_cooldown_ns=args.trail_modify_cooldown_ms * 1_000_000,
+        loser_tighten_on_winner_rung=args.loser_tighten_on_winner_rung,
+        loser_tighten_drop_bps=args.loser_tighten_drop_bps,
         sl_trigger_basis=args.sl_trigger_basis,
         move_to_cost_mode=args.move_to_cost_mode,
         entry_start_ist=args.entry_start,
@@ -1468,14 +1483,19 @@ def _run_backtest_cmd(args: argparse.Namespace) -> int:
         sl_pct=args.sl_pct,
         sl_limit_buffer_bps=args.sl_limit_buffer_bps,
         tp_multiplier=args.tp_multiplier,
+        tp_anchor=args.tp_anchor,
+        tp_near_bps=args.tp_near_bps,
         tp_confirm_on_bid=args.tp_confirm_on_bid,
         close_loser_on_winner_tp=args.close_loser_on_winner_tp,
+        trail_mode=args.trail_mode,
         trail_activate_pct=args.trail_activate_pct,
         trail_activation_mode=args.trail_activation_mode,
         min_net_profit_paise=round(args.min_net_profit_inr * 100),
         trail_distance_pct=(0.25 if args.trail_distance_pct is None else args.trail_distance_pct),
         trail_step_ticks=args.trail_step_ticks,
         trail_modify_cooldown_ns=args.trail_modify_cooldown_ms * 1_000_000,
+        loser_tighten_on_winner_rung=args.loser_tighten_on_winner_rung,
+        loser_tighten_drop_bps=args.loser_tighten_drop_bps,
         sl_trigger_basis=args.sl_trigger_basis,
         move_to_cost_mode=args.move_to_cost_mode,
         entry_start_ist=args.entry_start,

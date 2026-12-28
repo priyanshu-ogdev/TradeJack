@@ -327,3 +327,213 @@ def test_standalone_net_be_retry_without_trailing_and_cli_script_wiring() -> Non
     assert "net_be_winner_if_loser_sl_trig=57.40/57.40" in res.stdout
     assert "net_be_if_loser_sl_lim=58.75/58.75" in res.stdout
     assert "trail_locks_be_at_hwm=63.80/63.80" in res.stdout
+
+
+def test_step_ladder_loser_tighten_near_5x_post_entry_low_and_persistence(
+    tmp_path: object,
+) -> None:
+    from pathlib import Path
+
+    from algotrader.state_store import JsonStateStore
+
+    assert isinstance(tmp_path, Path)
+    costs = CostConfig.for_trade_date(date(2026, 12, 31))
+    cfg = StrategyConfig(
+        lots=5,
+        sl_pct=0.25,
+        sl_limit_buffer_bps=500,
+        tp_multiplier=5.0,
+        tp_anchor="post_entry_low",
+        tp_near_bps=300,
+        tp_confirm_on_bid=True,
+        close_loser_on_winner_tp=True,
+        trail_mode="step_ladder",
+        trail_modify_cooldown_ns=1_000_000_000,
+        loser_tighten_on_winner_rung=True,
+        loser_tighten_drop_bps=1000,
+        sl_trigger_basis="bid",
+        move_to_cost_mode="net_breakeven",
+        entry_order_type="LIMIT",
+        exit_order_type="LIMIT",
+        allow_raw_market_orders=False,
+    )
+    engine = StrangleEngine(cfg, costs)
+    st, ce, pe, t_entry = _enter_and_fill_both(engine)
+    assert st.ce_leg is not None and st.pe_leg is not None
+    assert st.ce_leg.sl_trigger_paise == 3_120 and st.ce_leg.sl_limit_paise == 2_960
+    assert st.ce_leg.lowest_ltp_paise == 4_165
+
+    # Seed PE live quote at bid=36.00, then CE dips post-entry to 35.00 (above -25% hard SL 31.20).
+    st, _ = engine.on_option_tick(
+        st, Tick(pe.token, 3_620, 3_600, 3_640, 1_000_000_000, t_entry + 5)
+    )
+    st, ints_dip = engine.on_option_tick(
+        st, Tick(ce.token, 3_500, 3_480, 3_520, 1_500_000_000, t_entry + 6)
+    )
+    assert ints_dip == ()
+    assert st.ce_leg is not None and st.ce_leg.lowest_ltp_paise == 3_500
+
+    # Below +20% (49.98), CE stays on hard -25% SL (31.20); PE stays untouched.
+    st, ints_pre = engine.on_option_tick(
+        st, Tick(ce.token, 4_900, 4_880, 4_920, 2_500_000_000, t_entry + 10)
+    )
+    assert ints_pre == ()
+    assert st.pe_leg is not None and not st.pe_leg.loser_tighten_active
+
+    # CE bid hits +20% (50.00): Rung 1 locks CE at +10% (45.80) AND tightens PE to 0.90*36=32.40!
+    st, ints_r1 = engine.on_option_tick(
+        st, Tick(ce.token, 5_020, 5_000, 5_040, 3_500_000_000, t_entry + 15)
+    )
+    assert len(ints_r1) == 2
+    assert ints_r1[0].leg_side is OptionType.CE and ints_r1[0].trigger_paise == 4_580
+    assert ints_r1[0].reason is ExitReason.TRAILING_SL
+    assert ints_r1[1].leg_side is OptionType.PE and ints_r1[1].trigger_paise == 3_240
+    assert ints_r1[1].reason == "LOSER_TIGHTEN"
+    assert st.pe_leg is not None and st.pe_leg.loser_tighten_active is True
+
+    # Verify rollback_modify_sl reverts loser_tighten_active & loser_ref_paise on failed MODIFY_SL.
+    prev_pe = _enter_and_fill_both(StrangleEngine(cfg, costs))[0].pe_leg
+    assert prev_pe is not None
+    rolled = engine.rollback_modify_sl(st, OptionType.PE, prev_pe)
+    assert rolled.pe_leg is not None and not rolled.pe_leg.loser_tighten_active
+
+    # PE bounces to bid=38.00 -> dynamic tighten moves PE SL up to 0.90*38 = 34.20!
+    st, ints_pe_up = engine.on_option_tick(
+        st, Tick(pe.token, 3_820, 3_800, 3_840, 5_000_000_000, t_entry + 20)
+    )
+    assert len(ints_pe_up) == 1
+    assert ints_pe_up[0].leg_side is OptionType.PE and ints_pe_up[0].trigger_paise == 3_420
+    assert ints_pe_up[0].reason == "LOSER_TIGHTEN"
+
+    # PE drops to bid=35.00 -> SL stays monotonically at 34.20.
+    st, ints_pe_dn = engine.on_option_tick(
+        st, Tick(pe.token, 3_520, 3_500, 3_540, 6_500_000_000, t_entry + 22)
+    )
+    assert ints_pe_dn == ()
+    assert st.pe_leg is not None and st.pe_leg.sl_trigger_paise == 3_420
+
+    # Persistence round-trip preserves lowest_ltp_paise, loser_tighten_active, loser_ref_paise.
+    store = JsonStateStore(tmp_path / "ladder_state.json")
+    store.save(st)
+    reloaded = store.load()
+    assert reloaded is not None and reloaded.ce_leg is not None and reloaded.pe_leg is not None
+    assert reloaded.ce_leg.lowest_ltp_paise == 3_500
+    assert reloaded.pe_leg.loser_tighten_active is True
+    assert reloaded.pe_leg.loser_ref_paise == 3_800
+
+    # Rung 1 lifts to dynamic net-BE from tightened PE SL-limit (32.45 -> 52.00)!
+    st, ints_be = engine.on_option_tick(
+        st, Tick(ce.token, 5_600, 5_580, 5_620, 8_000_000_000, t_entry + 25)
+    )
+    assert len(ints_be) == 1 and ints_be[0].reason == "MOVE_TO_NET_BE"
+    assert ints_be[0].trigger_paise == 5_200
+
+    # Rung 2 (+70% = 70.81): locks +50% = 62.45!
+    st, ints_r2 = engine.on_option_tick(
+        st, Tick(ce.token, 7_120, 7_100, 7_140, 9_500_000_000, t_entry + 30)
+    )
+    assert len(ints_r2) == 1 and ints_r2[0].trigger_paise == 6_245
+    assert ints_r2[0].reason is ExitReason.TRAILING_SL
+
+    # Rung 3 (+120% = 91.63): locks +100% = 83.30!
+    st, ints_r3 = engine.on_option_tick(
+        st, Tick(ce.token, 9_220, 9_200, 9_240, 11_000_000_000, t_entry + 35)
+    )
+    assert len(ints_r3) == 1 and ints_r3[0].trigger_paise == 8_330
+
+    # Near-5x TP anchored to post_entry_low=35.00 -> 5*35=175.00, 97%=169.75!
+    # Below 169.75 (bid=169.50) does NOT fire TP; at bid=169.75 fires TP + closes open PE!
+    st, ints_no_tp = engine.on_option_tick(
+        st, Tick(ce.token, 17_000, 16_950, 17_050, 12_500_000_000, t_entry + 40)
+    )
+    assert all(i.reason is not ExitReason.TARGET_PROFIT for i in ints_no_tp)
+    st, ints_tp = engine.on_option_tick(
+        st, Tick(ce.token, 17_020, 16_975, 17_060, 14_000_000_000, t_entry + 45)
+    )
+    assert [i.leg_side for i in ints_tp] == [
+        OptionType.CE,
+        OptionType.CE,
+        OptionType.PE,
+        OptionType.PE,
+    ]
+    assert ints_tp[1].reason is ExitReason.TARGET_PROFIT
+    assert ints_tp[3].reason is ExitReason.TARGET_PROFIT
+
+    # CLI flags & validation + calc_midtrade_payoff near_tp output.
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "paper-live",
+            "--sl-pct",
+            "0.25",
+            "--tp-multiplier",
+            "5.0",
+            "--tp-anchor",
+            "post_entry_low",
+            "--tp-near-bps",
+            "300",
+            "--tp-confirm-on-bid",
+            "--close-loser-on-winner-tp",
+            "--trail-mode",
+            "step_ladder",
+            "--trail-modify-cooldown-ms",
+            "1000",
+            "--loser-tighten-on-winner-rung",
+            "--loser-tighten-drop-bps",
+            "1000",
+            "--sl-trigger-basis",
+            "bid",
+            "--move-to-cost-mode",
+            "net_breakeven",
+        ]
+    )
+    s_cfg, _, _, _ = _build_session_configs(args, is_live=False, static_v4=None, static_v6=None)
+    assert s_cfg.trail_mode == "step_ladder"
+    assert s_cfg.tp_anchor == "post_entry_low"
+    assert s_cfg.tp_near_bps == 300
+    assert s_cfg.loser_tighten_on_winner_rung is True
+    assert s_cfg.loser_tighten_drop_bps == 1000
+
+    with pytest.raises(ValueError, match="tp-near-bps"):
+        _build_session_configs(
+            parser.parse_args(["paper-live", "--tp-near-bps", "6000"]),
+            is_live=False,
+            static_v4=None,
+            static_v6=None,
+        )
+
+    res = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "scripts/calc_midtrade_payoff.py",
+            "--ce-entry",
+            "41.65",
+            "--pe-entry",
+            "41.65",
+            "--ce-mark",
+            "50.0",
+            "--pe-mark",
+            "36.0",
+            "--ce-low",
+            "35.0",
+            "--qty",
+            "100",
+            "--lot-size",
+            "20",
+            "--sl-pct",
+            "0.25",
+            "--tp-multiplier",
+            "5.0",
+            "--tp-anchor",
+            "post_entry_low",
+            "--tp-near-bps",
+            "300",
+            "--trade-date",
+            "2026-12-31",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "near_tp(post_entry_low,-300bps)=169.75/" in res.stdout
+    assert "rungs_ce=+20->+10(45.80)/+70->+50(62.45)/+120->+100(83.30)" in res.stdout

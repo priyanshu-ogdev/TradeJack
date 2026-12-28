@@ -43,6 +43,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sl-pct", type=float, default=0.50)
     p.add_argument("--sl-limit-buffer-bps", type=int, default=500)
     p.add_argument("--tp-multiplier", type=float, default=None)
+    p.add_argument("--tp-anchor", choices=("entry", "post_entry_low"), default="entry")
+    p.add_argument("--tp-near-bps", type=int, default=0)
+    p.add_argument("--ce-low", type=float, default=None, help="Post-entry CE low for 5x anchor")
+    p.add_argument("--pe-low", type=float, default=None, help="Post-entry PE low for 5x anchor")
     p.add_argument("--trail-activate-pct", type=float, default=None)
     p.add_argument("--trail-distance-pct", type=float, default=0.10)
     p.add_argument("--min-net-profit-inr", type=float, default=0.0)
@@ -164,6 +168,35 @@ def main() -> int:
         f"net_be_if_loser_sl_lim={ce_nbe_l / 100:.2f}/{pe_nbe_l / 100:.2f} "
         f"trail_locks_be_at_hwm={ce_hwm_lock / 100:.2f}/{pe_hwm_lock / 100:.2f}"
     )
+    if args.tp_multiplier is not None:
+        if not (0 <= args.tp_near_bps < 5_000):
+            raise ValueError(f"--tp-near-bps must be in [0, 5000), got {args.tp_near_bps}")
+        tp_bps = round(args.tp_multiplier * 10_000)
+        ce_base = (
+            max(
+                snap.ce_sl_trigger_paise,
+                round((args.ce_low if args.ce_low is not None else args.ce_entry) * 100),
+            )
+            if args.tp_anchor == "post_entry_low"
+            else ce_e_p
+        )
+        pe_base = (
+            max(
+                snap.pe_sl_trigger_paise,
+                round((args.pe_low if args.pe_low is not None else args.pe_entry) * 100),
+            )
+            if args.tp_anchor == "post_entry_low"
+            else pe_e_p
+        )
+        ce_near = ((ce_base * tp_bps) // 10_000) * (10_000 - args.tp_near_bps) // 10_000
+        pe_near = ((pe_base * tp_bps) // 10_000) * (10_000 - args.tp_near_bps) // 10_000
+        print(
+            f"near_tp({args.tp_anchor},-{args.tp_near_bps}bps)="
+            f"{ce_near / 100:.2f}/{pe_near / 100:.2f} "
+            f"rungs_ce=+20->+10({round_to_tick(ce_e_p * 11_000 // 10_000, 5, 'down') / 100:.2f})/"
+            f"+70->+50({round_to_tick(ce_e_p * 15_000 // 10_000, 5, 'down') / 100:.2f})/"
+            f"+120->+100({round_to_tick(ce_e_p * 20_000 // 10_000, 5, 'down') / 100:.2f})"
+        )
     return 0
 
 

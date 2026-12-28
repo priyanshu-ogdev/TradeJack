@@ -165,6 +165,9 @@ class LegPosition:
     entry_order_sent_ns: int = -1
     exit_ladder_step: int = 0
     exit_order_sent_ns: int = -1
+    lowest_ltp_paise: int = 0
+    loser_tighten_active: bool = False
+    loser_ref_paise: int = 0
 
 
 @dataclass(frozen=True, slots=True)

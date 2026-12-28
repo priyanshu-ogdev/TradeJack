@@ -282,6 +282,9 @@ def _leg_from_dict(raw: Mapping[str, object] | None) -> LegPosition | None:
         entry_order_sent_ns=int(str(raw.get("entry_order_sent_ns", -1))),
         exit_ladder_step=max(0, int(str(raw.get("exit_ladder_step", 0)))),
         exit_order_sent_ns=int(str(raw.get("exit_order_sent_ns", -1))),
+        lowest_ltp_paise=max(0, int(str(raw.get("lowest_ltp_paise", 0)))),
+        loser_tighten_active=bool(raw.get("loser_tighten_active", False)),
+        loser_ref_paise=max(0, int(str(raw.get("loser_ref_paise", 0)))),
     )
 
 
@@ -566,6 +569,7 @@ def _reconcile_pending_entry(
             qty=effective_qty,
             entry_price_paise=avg_px,
             highest_ltp_paise=avg_px,
+            lowest_ltp_paise=avg_px,
             status=LegStatus.OPEN,
             sl_trigger_paise=sl_trigger,
             sl_limit_paise=sl_limit,
