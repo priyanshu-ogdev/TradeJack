@@ -483,8 +483,18 @@ def _add_strategy_args(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument("--sl-pct", type=float, default=0.50)
     cmd.add_argument("--sl-limit-buffer-bps", type=int, default=500)
     cmd.add_argument("--tp-multiplier", type=float, default=None)
+    cmd.add_argument("--tp-confirm-on-bid", action="store_true")
+    cmd.add_argument("--close-loser-on-winner-tp", action="store_true")
     cmd.add_argument("--trail-activate-pct", type=float, default=None)
+    cmd.add_argument("--trail-activation-mode", choices=("pct", "net_breakeven"), default="pct")
+    cmd.add_argument("--min-net-profit-inr", type=float, default=0.0)
     cmd.add_argument("--trail-distance-pct", type=float, default=None)
+    cmd.add_argument("--trail-step-ticks", type=int, default=4)
+    cmd.add_argument("--trail-modify-cooldown-ms", type=int, default=500)
+    cmd.add_argument("--sl-trigger-basis", choices=("ltp", "bid"), default="ltp")
+    cmd.add_argument(
+        "--move-to-cost-mode", choices=("leg_entry", "net_breakeven"), default="leg_entry"
+    )
     cmd.add_argument("--entry-start", default="09:20:00")
     cmd.add_argument("--entry-end", default="09:30:00")
     cmd.add_argument("--expiry-squareoff", default="12:00:00")
@@ -683,6 +693,24 @@ def _validate_fy_tag(fy: str) -> str:
     return fy
 
 
+def _validate_trail_cli_args(args: argparse.Namespace) -> None:
+    if args.min_net_profit_inr < 0:
+        raise ValueError("--min-net-profit-inr must be >= 0")
+    if args.trail_step_ticks < 1:
+        raise ValueError("--trail-step-ticks must be >= 1")
+    if args.trail_modify_cooldown_ms < 0:
+        raise ValueError("--trail-modify-cooldown-ms must be >= 0")
+    if (
+        args.trail_distance_pct is not None
+        and args.trail_activate_pct is None
+        and args.trail_activation_mode != "net_breakeven"
+    ):
+        raise ValueError(
+            "--trail-distance-pct requires --trail-activate-pct or "
+            "--trail-activation-mode net_breakeven"
+        )
+
+
 def _validate_session_numeric_args(args: argparse.Namespace) -> None:
     for label, val in (
         ("--capital-inr", args.capital_inr),
@@ -699,6 +727,7 @@ def _validate_session_numeric_args(args: argparse.Namespace) -> None:
         ("--roll-max-match-skew-inr", args.roll_max_match_skew_inr),
         ("--roll-max-combined-inr", args.roll_max_combined_inr),
         ("--roll-max-chase-over-fill-inr", args.roll_max_chase_over_fill_inr),
+        ("--min-net-profit-inr", args.min_net_profit_inr),
     ):
         if not math.isfinite(val):
             raise ValueError(f"{label} must be finite, got {val}")
@@ -710,8 +739,7 @@ def _validate_session_numeric_args(args: argparse.Namespace) -> None:
         raise ValueError("--use-rms-cash and --capital-inr are mutually exclusive")
     if args.duration_sec < 0:
         raise ValueError("--duration-sec must be >= 0")
-    if args.trail_distance_pct is not None and args.trail_activate_pct is None:
-        raise ValueError("--trail-distance-pct requires --trail-activate-pct")
+    _validate_trail_cli_args(args)
     if args.ledger is not None and not args.ledger.strip():
         raise ValueError("--ledger cannot be empty or whitespace")
     if args.state_path is not None and not args.state_path.strip():
@@ -831,8 +859,16 @@ def _build_session_configs(
         sl_pct=args.sl_pct,
         sl_limit_buffer_bps=args.sl_limit_buffer_bps,
         tp_multiplier=args.tp_multiplier,
+        tp_confirm_on_bid=args.tp_confirm_on_bid,
+        close_loser_on_winner_tp=args.close_loser_on_winner_tp,
         trail_activate_pct=args.trail_activate_pct,
+        trail_activation_mode=args.trail_activation_mode,
+        min_net_profit_paise=round(args.min_net_profit_inr * 100),
         trail_distance_pct=(0.25 if args.trail_distance_pct is None else args.trail_distance_pct),
+        trail_step_ticks=args.trail_step_ticks,
+        trail_modify_cooldown_ns=args.trail_modify_cooldown_ms * 1_000_000,
+        sl_trigger_basis=args.sl_trigger_basis,
+        move_to_cost_mode=args.move_to_cost_mode,
         entry_start_ist=args.entry_start,
         entry_end_ist=args.entry_end,
         expiry_day_squareoff_ist=args.expiry_squareoff,
@@ -1432,8 +1468,16 @@ def _run_backtest_cmd(args: argparse.Namespace) -> int:
         sl_pct=args.sl_pct,
         sl_limit_buffer_bps=args.sl_limit_buffer_bps,
         tp_multiplier=args.tp_multiplier,
+        tp_confirm_on_bid=args.tp_confirm_on_bid,
+        close_loser_on_winner_tp=args.close_loser_on_winner_tp,
         trail_activate_pct=args.trail_activate_pct,
+        trail_activation_mode=args.trail_activation_mode,
+        min_net_profit_paise=round(args.min_net_profit_inr * 100),
         trail_distance_pct=(0.25 if args.trail_distance_pct is None else args.trail_distance_pct),
+        trail_step_ticks=args.trail_step_ticks,
+        trail_modify_cooldown_ns=args.trail_modify_cooldown_ms * 1_000_000,
+        sl_trigger_basis=args.sl_trigger_basis,
+        move_to_cost_mode=args.move_to_cost_mode,
         entry_start_ist=args.entry_start,
         entry_end_ist=args.entry_end,
         expiry_day_squareoff_ist=args.expiry_squareoff,

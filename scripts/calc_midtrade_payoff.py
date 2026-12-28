@@ -13,6 +13,10 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from algotrader.config import CostConfig  # noqa: E402
+from algotrader.costs import (  # noqa: E402
+    compute_net_breakeven_exit_paise,
+    round_to_tick,
+)
 from algotrader.decision_math import (  # noqa: E402
     compute_midtrade_snapshot,
     default_sensex_lot_size,
@@ -40,6 +44,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sl-limit-buffer-bps", type=int, default=500)
     p.add_argument("--tp-multiplier", type=float, default=None)
     p.add_argument("--trail-activate-pct", type=float, default=None)
+    p.add_argument("--trail-distance-pct", type=float, default=0.10)
+    p.add_argument("--min-net-profit-inr", type=float, default=0.0)
     p.add_argument("--trade-date", default=None)
     p.add_argument(
         "--expiry-date",
@@ -107,6 +113,56 @@ def main() -> int:
         f"tp={ce_tp}/{pe_tp} trail_activate={ce_tr}/{pe_tr} "
         f"move_to_cost={snap.ce_cost_trigger_paise / 100:.2f}/"
         f"{snap.pe_cost_trigger_paise / 100:.2f}"
+    )
+    costs = CostConfig.for_trade_date(trade_d)
+    ce_e_p = round(args.ce_entry * 100)
+    pe_e_p = round(args.pe_entry * 100)
+    min_net_p = round(max(0.0, args.min_net_profit_inr) * 100)
+    ce_nbe_t = compute_net_breakeven_exit_paise(
+        args.qty,
+        ce_e_p,
+        args.qty,
+        pe_e_p,
+        args.qty * snap.pe_sl_trigger_paise,
+        costs,
+        min_net_profit_paise=min_net_p,
+    )
+    ce_nbe_l = compute_net_breakeven_exit_paise(
+        args.qty,
+        ce_e_p,
+        args.qty,
+        pe_e_p,
+        args.qty * snap.pe_sl_limit_paise,
+        costs,
+        min_net_profit_paise=min_net_p,
+    )
+    pe_nbe_t = compute_net_breakeven_exit_paise(
+        args.qty,
+        pe_e_p,
+        args.qty,
+        ce_e_p,
+        args.qty * snap.ce_sl_trigger_paise,
+        costs,
+        min_net_profit_paise=min_net_p,
+    )
+    pe_nbe_l = compute_net_breakeven_exit_paise(
+        args.qty,
+        pe_e_p,
+        args.qty,
+        ce_e_p,
+        args.qty * snap.ce_sl_limit_paise,
+        costs,
+        min_net_profit_paise=min_net_p,
+    )
+    if not (0.0 < args.trail_distance_pct < 1.0):
+        raise ValueError(f"--trail-distance-pct must be in (0, 1), got {args.trail_distance_pct}")
+    keep_bps = max(1, 10_000 - round(args.trail_distance_pct * 10_000))
+    ce_hwm_lock = round_to_tick((ce_nbe_t * 10_000 + keep_bps - 1) // keep_bps, 5, "up")
+    pe_hwm_lock = round_to_tick((pe_nbe_t * 10_000 + keep_bps - 1) // keep_bps, 5, "up")
+    print(
+        f"net_be_winner_if_loser_sl_trig={ce_nbe_t / 100:.2f}/{pe_nbe_t / 100:.2f} "
+        f"net_be_if_loser_sl_lim={ce_nbe_l / 100:.2f}/{pe_nbe_l / 100:.2f} "
+        f"trail_locks_be_at_hwm={ce_hwm_lock / 100:.2f}/{pe_hwm_lock / 100:.2f}"
     )
     return 0
 

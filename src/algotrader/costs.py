@@ -134,3 +134,73 @@ def apply_slippage_paise(
     if side is Side.BUY:
         return round_to_tick(price_paise + total_adj, tick_size_paise, mode="up")
     return round_to_tick(price_paise - total_adj, tick_size_paise, mode="down")
+
+
+def _order_charges_for_count_paise(
+    side: Side,
+    turnover_paise: int,
+    config: CostConfig,
+    order_count: int,
+) -> int:
+    if turnover_paise <= 0:
+        return 0
+    n = max(1, order_count)
+    brokerage = n * config.brokerage_per_order_paise
+    exchange_fee = (turnover_paise * config.exchange_txn_ppm) // 1_000_000
+    sebi_fee = (turnover_paise * config.sebi_turnover_ppm) // 1_000_000
+    stt = (turnover_paise * config.stt_sell_ppm) // 1_000_000 if side is Side.SELL else 0
+    stamp = (turnover_paise * config.stamp_duty_buy_ppm) // 1_000_000 if side is Side.BUY else 0
+    gst = ((brokerage + exchange_fee + sebi_fee) * config.gst_bps) // 10_000
+    return brokerage + stt + exchange_fee + sebi_fee + stamp + gst
+
+
+def compute_net_breakeven_exit_paise(
+    winner_qty: int,
+    winner_entry_paise: int,
+    loser_entry_qty: int,
+    loser_entry_paise: int,
+    loser_exit_value_paise: int,
+    config: CostConfig,
+    *,
+    tick_size_paise: int = 5,
+    min_net_profit_paise: int = 0,
+    winner_buy_orders: int = 1,
+    loser_buy_orders: int = 1,
+    winner_sell_orders: int = 1,
+    loser_sell_orders: int = 1,
+) -> int:
+    """Solve minimum tick-aligned winner SELL price (paise) covering loser + all charges."""
+    if winner_qty <= 0 or winner_entry_paise <= 0:
+        return 0
+    w_buy_val = winner_qty * winner_entry_paise
+    l_buy_val = max(0, loser_entry_qty) * max(0, loser_entry_paise)
+    l_sell_val = max(0, loser_exit_value_paise)
+    w_buy_chg = _order_charges_for_count_paise(Side.BUY, w_buy_val, config, winner_buy_orders)
+    l_buy_chg = _order_charges_for_count_paise(Side.BUY, l_buy_val, config, loser_buy_orders)
+    l_sell_chg = (
+        _order_charges_for_count_paise(Side.SELL, l_sell_val, config, loser_sell_orders)
+        if l_sell_val > 0
+        else 0
+    )
+    target_net = (
+        w_buy_val
+        + l_buy_val
+        - l_sell_val
+        + w_buy_chg
+        + l_buy_chg
+        + l_sell_chg
+        + max(0, min_net_profit_paise)
+    )
+    lo = tick_size_paise
+    hi = max(tick_size_paise * 2, ((max(0, target_net) * 2) // winner_qty) + 10_000)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        w_sell_val = mid * winner_qty
+        w_sell_chg = _order_charges_for_count_paise(
+            Side.SELL, w_sell_val, config, winner_sell_orders
+        )
+        if w_sell_val - w_sell_chg >= target_net:
+            hi = mid
+        else:
+            lo = mid + 1
+    return round_to_tick(lo, tick_size_paise, mode="up")

@@ -26,7 +26,9 @@ description: >-
      ```powershell
      tradejack trade --mode live --confirm-live I_UNDERSTAND_LIVE_ORDERS --refresh-scrip-master --bfo-safe-limits --offset-value 500 --sl-pct 0.50 --sl-limit-buffer-bps 500 --stagnation-sec 1800 --lots 1
      ```
-   - Optional flags available in `cli.py`: `--tp-multiplier`, `--trail-activate-pct`, `--trail-distance-pct`, `--max-combined-premium-inr`, `--max-daily-loss-inr`, `--entry-mode dynamic_buy_stop`, `--move-gate-csv data/history/sensex_5m.csv`.
+   - **Finalized sell-side flags (net-BE gated 10% price-drop trail, `-35%` loser SL, `6x` bid-confirmed TP):**
+     `--sl-pct 0.35 --sl-limit-buffer-bps 500 --tp-multiplier 6.0 --tp-confirm-on-bid --close-loser-on-winner-tp --trail-activation-mode net_breakeven --trail-distance-pct 0.10 --trail-step-ticks 10 --trail-modify-cooldown-ms 1000 --sl-trigger-basis bid --move-to-cost-mode net_breakeven`
+   - Optional flags available in `cli.py`: `--min-net-profit-inr`, `--trail-activate-pct`, `--max-combined-premium-inr`, `--max-daily-loss-inr`, `--entry-mode dynamic_buy_stop`, `--move-gate-csv data/history/sensex_5m.csv`.
    - User monitors fills and exchange `SELL STOPLOSS_LIMIT` orders in the **Angel One mobile app**.
 
 2. **On-the-spot mid-trade hold / trail / cut / target math:**

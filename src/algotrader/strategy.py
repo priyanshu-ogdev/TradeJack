@@ -4,7 +4,12 @@ import time
 from dataclasses import replace
 
 from algotrader.config import CostConfig, StrategyConfig
-from algotrader.costs import compute_order_charges_paise, compute_sl_limit_paise, round_to_tick
+from algotrader.costs import (
+    compute_net_breakeven_exit_paise,
+    compute_order_charges_paise,
+    compute_sl_limit_paise,
+    round_to_tick,
+)
 from algotrader.limit_ladder import (
     is_urgent_exit_reason,
     next_escalation_step,
@@ -101,6 +106,7 @@ class StrangleEngine:
         "_last_ltp_by_token",
         "_last_ltp_ts_by_token",
         "_last_trail_mod_ns_by_token",
+        "_net_be_cache",
         "_sl_bps",
         "_sl_grace_ns",
         "_squareoff_sec",
@@ -119,6 +125,7 @@ class StrangleEngine:
         self._last_bid_ts_by_token: dict[str, int] = {}
         self._last_ltp_ts_by_token: dict[str, int] = {}
         self._last_trail_mod_ns_by_token: dict[str, int] = {}
+        self._net_be_cache: dict[tuple[int, ...], int] = {}
         self._squareoff_sec = strategy_config.squareoff_sec
         self._expiry_squareoff_sec = strategy_config.expiry_day_squareoff_sec
         self._stagnation_ns = (
@@ -668,6 +675,7 @@ class StrangleEngine:
             return state, ()
         new_leg, intents = self._evaluate_open_leg(
             leg,
+            sibling,
             tick.ltp_paise,
             tick.bid_paise,
             tick.ts_ns,
@@ -675,8 +683,20 @@ class StrangleEngine:
         )
         if new_leg is leg and not intents:
             return state, ()
-        ce_leg = new_leg if side is OptionType.CE else sibling
-        pe_leg = sibling if side is OptionType.CE else new_leg
+        new_sib = sibling
+        if (
+            self._cfg.close_loser_on_winner_tp
+            and new_leg.exit_reason is ExitReason.TARGET_PROFIT
+            and leg.exit_reason is not ExitReason.TARGET_PROFIT
+            and sibling is not None
+            and sibling.status is LegStatus.OPEN
+        ):
+            new_sib, sib_intents = self._close_leg_market(
+                sibling, ExitReason.TARGET_PROFIT, now_ns=tick.ts_ns
+            )
+            intents = intents + sib_intents
+        ce_leg = new_leg if side is OptionType.CE else new_sib
+        pe_leg = new_sib if side is OptionType.CE else new_leg
         return replace(
             state,
             phase=_compute_phase(state.phase, ce_leg, pe_leg),
@@ -684,39 +704,169 @@ class StrangleEngine:
             pe_leg=pe_leg,
         ), intents
 
+    def _leg_net_breakeven_paise(self, leg: LegPosition, sibling: LegPosition | None) -> int:
+        if leg.qty <= 0 or leg.entry_price_paise <= 0:
+            return 0
+        if sibling is None:
+            l_qty = l_entry = l_exit_val = l_buy_ord = l_sell_ord = 0
+        elif sibling.status is LegStatus.CLOSED:
+            l_qty = sibling.entry_filled_qty or sibling.qty
+            l_entry = sibling.entry_price_paise
+            l_exit_val = (
+                sibling.closed_exit_value_paise
+                if sibling.closed_exit_value_paise > 0
+                else sibling.exit_price_paise * sibling.qty
+            )
+            l_buy_ord = max(1, sibling.buy_order_count) if l_qty > 0 else 0
+            l_sell_ord = max(1, sibling.sell_order_count) if l_exit_val > 0 else 0
+        else:
+            l_qty = sibling.entry_filled_qty or (
+                sibling.qty if sibling.status is not LegStatus.ENTRY_PENDING else 0
+            )
+            l_entry = sibling.entry_price_paise if l_qty > 0 else 0
+            l_exit_val = (
+                sibling.sl_limit_paise * l_qty if (l_qty > 0 and sibling.sl_limit_paise > 0) else 0
+            )
+            l_buy_ord = max(1, sibling.buy_order_count) if l_qty > 0 else 0
+            l_sell_ord = 1 if l_exit_val > 0 else 0
+        w_buy_ord = max(1, leg.buy_order_count)
+        cache_key = (
+            leg.qty,
+            leg.entry_price_paise,
+            l_qty,
+            l_entry,
+            l_exit_val,
+            w_buy_ord,
+            l_buy_ord,
+            l_sell_ord,
+            leg.contract.tick_size_paise,
+            self._cfg.min_net_profit_paise,
+        )
+        cached = self._net_be_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        val = compute_net_breakeven_exit_paise(
+            leg.qty,
+            leg.entry_price_paise,
+            l_qty,
+            l_entry,
+            l_exit_val,
+            self._costs,
+            tick_size_paise=leg.contract.tick_size_paise,
+            min_net_profit_paise=self._cfg.min_net_profit_paise,
+            winner_buy_orders=w_buy_ord,
+            loser_buy_orders=l_buy_ord,
+            winner_sell_orders=1,
+            loser_sell_orders=l_sell_ord,
+        )
+        if len(self._net_be_cache) > 64:
+            self._net_be_cache.clear()
+        self._net_be_cache[cache_key] = val
+        return val
+
+    def _sl_modify_ref_top(self, ltp_paise: int, bid_paise: int, *, is_rest_fallback: bool) -> int:
+        if self._cfg.sl_trigger_basis == "bid":
+            if is_rest_fallback or bid_paise <= 0:
+                return 0
+            return min(ltp_paise, bid_paise)
+        return ltp_paise
+
+    def _is_trail_cooled(self, token: str, ts_ns: int) -> bool:
+        last_mod = self._last_trail_mod_ns_by_token.get(token, -1)
+        return (
+            last_mod < 0
+            or self._trail_mod_cooldown_ns == 0
+            or (ts_ns >= last_mod and (ts_ns - last_mod) >= self._trail_mod_cooldown_ns)
+        )
+
+    def _emit_modify_sl(
+        self,
+        leg: LegPosition,
+        new_trigger: int,
+        hwm: int,
+        ts_ns: int,
+        *,
+        trail_active: bool,
+        reason: str,
+        can_clear_breach: bool,
+    ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
+        tick = leg.contract.tick_size_paise
+        self._last_trail_mod_ns_by_token[leg.contract.token] = ts_ns
+        new_limit = compute_sl_limit_paise(
+            new_trigger,
+            self._cfg.sl_limit_buffer_bps,
+            self._cfg.sl_limit_min_ticks,
+            tick,
+        )
+        intent = OrderIntent(
+            intent_type=IntentType.MODIFY_SL,
+            leg_side=leg.contract.option_type,
+            contract=leg.contract,
+            transaction_type=Side.SELL,
+            variety=OrderVariety.STOPLOSS,
+            order_type=OrderType.STOPLOSS_LIMIT,
+            qty=leg.qty,
+            price_paise=new_limit,
+            trigger_paise=new_trigger,
+            order_id=leg.sl_order_id,
+            reason=reason,
+        )
+        updated = replace(
+            leg,
+            highest_ltp_paise=hwm,
+            sl_trigger_paise=new_trigger,
+            sl_limit_paise=new_limit,
+            trail_active=trail_active,
+            sl_breached_ts_ns=-1 if can_clear_breach else leg.sl_breached_ts_ns,
+        )
+        return updated, (intent,)
+
+    def _check_sl_breach(
+        self,
+        leg: LegPosition,
+        ltp_paise: int,
+        bid_paise: int,
+        ts_ns: int,
+    ) -> tuple[LegPosition, tuple[OrderIntent, ...]] | None:
+        breached = leg.sl_limit_paise > 0 and (
+            ltp_paise <= leg.sl_limit_paise or (0 < bid_paise <= leg.sl_limit_paise)
+        )
+        if not breached:
+            return None
+        if leg.sl_breached_ts_ns < 0:
+            if self._sl_grace_ns == 0:
+                return self._close_leg_market(
+                    replace(leg, sl_breached_ts_ns=ts_ns),
+                    ExitReason.GAP_ESCALATION,
+                    force_market=True,
+                    now_ns=ts_ns,
+                )
+            return replace(leg, sl_breached_ts_ns=ts_ns), ()
+        if ts_ns < leg.sl_breached_ts_ns:
+            return leg, ()
+        if ts_ns - leg.sl_breached_ts_ns >= self._sl_grace_ns:
+            return self._close_leg_market(
+                leg, ExitReason.GAP_ESCALATION, force_market=True, now_ns=ts_ns
+            )
+        return leg, ()
+
     def _evaluate_open_leg(
         self,
         leg: LegPosition,
+        sibling: LegPosition | None,
         ltp_paise: int,
         bid_paise: int,
         ts_ns: int,
         *,
         is_rest_fallback: bool = False,
     ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
-        tp_bps = self._tp_bps
-        if tp_bps > 0 and ltp_paise >= (leg.entry_price_paise * tp_bps) // 10_000:
+        tp_check_px = bid_paise if self._cfg.tp_confirm_on_bid else ltp_paise
+        if self._tp_bps > 0 and tp_check_px >= (leg.entry_price_paise * self._tp_bps) // 10_000:
             return self._close_leg_market(leg, ExitReason.TARGET_PROFIT, now_ns=ts_ns)
 
-        breached = leg.sl_limit_paise > 0 and (
-            ltp_paise <= leg.sl_limit_paise or (0 < bid_paise <= leg.sl_limit_paise)
-        )
-        if breached:
-            if leg.sl_breached_ts_ns < 0:
-                if self._sl_grace_ns == 0:
-                    return self._close_leg_market(
-                        replace(leg, sl_breached_ts_ns=ts_ns),
-                        ExitReason.GAP_ESCALATION,
-                        force_market=True,
-                        now_ns=ts_ns,
-                    )
-                return replace(leg, sl_breached_ts_ns=ts_ns), ()
-            if ts_ns < leg.sl_breached_ts_ns:
-                return leg, ()
-            if ts_ns - leg.sl_breached_ts_ns >= self._sl_grace_ns:
-                return self._close_leg_market(
-                    leg, ExitReason.GAP_ESCALATION, force_market=True, now_ns=ts_ns
-                )
-            return leg, ()
+        breach_out = self._check_sl_breach(leg, ltp_paise, bid_paise, ts_ns)
+        if breach_out is not None:
+            return breach_out
 
         # Clear any armed gap-breach timer only on a live positive bid & trigger recovery.
         can_clear_breach = (
@@ -729,92 +879,111 @@ class StrangleEngine:
             if leg.sl_breached_ts_ns >= 0 and can_clear_breach
             else leg
         )
-
-        if self._trail_activate_bps > 0:
-            hwm = max(cleared.highest_ltp_paise, ltp_paise)
-            activate_paise = (
-                cleared.entry_price_paise * (10_000 + self._trail_activate_bps)
-            ) // 10_000
-            tick = cleared.contract.tick_size_paise
-            step_paise = self._cfg.trail_step_ticks * tick
-            raw_catchup = (hwm * (10_000 - self._trail_distance_bps)) // 10_000
-            catchup_trigger = round_to_tick(raw_catchup, tick, mode="down")
-            needs_catchup = (
-                cleared.sl_order_id is not None
-                and not cleared.sl_triggered
-                and (cleared.trail_active or hwm >= activate_paise)
-                and catchup_trigger < ltp_paise
-                and catchup_trigger >= cleared.sl_trigger_paise + step_paise
+        ref_top = self._sl_modify_ref_top(ltp_paise, bid_paise, is_rest_fallback=is_rest_fallback)
+        use_net_be = self._cfg.trail_activation_mode == "net_breakeven" or (
+            self._cfg.move_winner_sl_to_cost
+            and self._cfg.move_to_cost_mode == "net_breakeven"
+            and sibling is not None
+            and sibling.status is LegStatus.CLOSED
+        )
+        net_be_trigger = self._leg_net_breakeven_paise(cleared, sibling) if use_net_be else 0
+        trail_enabled = (
+            self._trail_activate_bps > 0 or self._cfg.trail_activation_mode == "net_breakeven"
+        )
+        if trail_enabled:
+            trail_px = ref_top if self._cfg.sl_trigger_basis == "bid" else ltp_paise
+            if self._cfg.sl_trigger_basis == "bid" and trail_px <= 0:
+                return cleared, ()
+            return self._maybe_advance_trail(
+                cleared,
+                trail_px,
+                ref_top,
+                ts_ns,
+                net_be_trigger=net_be_trigger,
+                can_clear_breach=can_clear_breach,
             )
-            if ltp_paise > cleared.highest_ltp_paise or needs_catchup:
-                return self._maybe_advance_trail(
-                    cleared, ltp_paise, ts_ns, can_clear_breach=can_clear_breach
-                )
-
+        if (
+            use_net_be
+            and sibling is not None
+            and sibling.status is LegStatus.CLOSED
+            and cleared.sl_order_id is not None
+            and not cleared.sl_triggered
+            and net_be_trigger > cleared.sl_trigger_paise
+            and ref_top > net_be_trigger
+            and self._is_trail_cooled(cleared.contract.token, ts_ns)
+        ):
+            return self._emit_modify_sl(
+                cleared,
+                net_be_trigger,
+                max(cleared.highest_ltp_paise, ltp_paise),
+                ts_ns,
+                trail_active=cleared.trail_active,
+                reason="MOVE_TO_NET_BE",
+                can_clear_breach=can_clear_breach,
+            )
         return cleared, ()
+
+    def _compute_trail_target(
+        self,
+        leg: LegPosition,
+        hwm: int,
+        net_be_trigger: int,
+    ) -> tuple[bool, int, bool]:
+        tick = leg.contract.tick_size_paise
+        if self._cfg.trail_activation_mode == "net_breakeven":
+            armed = net_be_trigger > 0 and (leg.trail_active or hwm >= net_be_trigger)
+            if not armed:
+                return False, 0, False
+            raw_trail = round_to_tick(
+                (hwm * (10_000 - self._trail_distance_bps)) // 10_000, tick, mode="down"
+            )
+            return True, max(net_be_trigger, raw_trail), raw_trail < net_be_trigger
+        activate_paise = (leg.entry_price_paise * (10_000 + self._trail_activate_bps)) // 10_000
+        if not (leg.trail_active or hwm >= activate_paise):
+            return False, 0, False
+        raw_trail = round_to_tick(
+            (hwm * (10_000 - self._trail_distance_bps)) // 10_000, tick, mode="down"
+        )
+        return True, raw_trail, False
 
     def _maybe_advance_trail(
         self,
         leg: LegPosition,
         ltp_paise: int,
+        ref_top: int,
         ts_ns: int,
         *,
+        net_be_trigger: int = 0,
         can_clear_breach: bool = False,
     ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
         tick = leg.contract.tick_size_paise
         hwm = max(leg.highest_ltp_paise, ltp_paise)
-        activate_paise = (leg.entry_price_paise * (10_000 + self._trail_activate_bps)) // 10_000
-        if not (leg.trail_active or hwm >= activate_paise):
-            return replace(leg, highest_ltp_paise=hwm), ()
-
-        raw_trigger = (hwm * (10_000 - self._trail_distance_bps)) // 10_000
-        new_trigger = round_to_tick(raw_trigger, tick, mode="down")
+        armed, new_trigger, is_be_floor = self._compute_trail_target(leg, hwm, net_be_trigger)
+        if not armed:
+            return replace(leg, highest_ltp_paise=hwm) if hwm != leg.highest_ltp_paise else leg, ()
         step_paise = self._cfg.trail_step_ticks * tick
-
-        last_mod = self._last_trail_mod_ns_by_token.get(leg.contract.token, -1)
-        cooled = (
-            last_mod < 0
-            or self._trail_mod_cooldown_ns == 0
-            or (ts_ns >= last_mod and (ts_ns - last_mod) >= self._trail_mod_cooldown_ns)
+        min_next = (
+            (leg.sl_trigger_paise + 1) if is_be_floor else (leg.sl_trigger_paise + step_paise)
         )
         if (
             leg.sl_order_id is not None
             and not leg.sl_triggered
-            and new_trigger < ltp_paise
-            and new_trigger >= leg.sl_trigger_paise + step_paise
-            and cooled
+            and ref_top > 0
+            and new_trigger < ref_top
+            and new_trigger >= min_next
+            and self._is_trail_cooled(leg.contract.token, ts_ns)
         ):
-            self._last_trail_mod_ns_by_token[leg.contract.token] = ts_ns
-            new_limit = compute_sl_limit_paise(
-                new_trigger,
-                self._cfg.sl_limit_buffer_bps,
-                self._cfg.sl_limit_min_ticks,
-                tick,
-            )
-            intent = OrderIntent(
-                intent_type=IntentType.MODIFY_SL,
-                leg_side=leg.contract.option_type,
-                contract=leg.contract,
-                transaction_type=Side.SELL,
-                variety=OrderVariety.STOPLOSS,
-                order_type=OrderType.STOPLOSS_LIMIT,
-                qty=leg.qty,
-                price_paise=new_limit,
-                trigger_paise=new_trigger,
-                order_id=leg.sl_order_id,
-                reason=ExitReason.TRAILING_SL,
-            )
-            updated = replace(
+            reason = "MOVE_TO_NET_BE" if is_be_floor else ExitReason.TRAILING_SL
+            return self._emit_modify_sl(
                 leg,
-                highest_ltp_paise=hwm,
-                sl_trigger_paise=new_trigger,
-                sl_limit_paise=new_limit,
+                new_trigger,
+                hwm,
+                ts_ns,
                 trail_active=True,
-                sl_breached_ts_ns=-1 if can_clear_breach else leg.sl_breached_ts_ns,
+                reason=reason,
+                can_clear_breach=can_clear_breach,
             )
-            return updated, (intent,)
-
-        return replace(leg, highest_ltp_paise=hwm), ()
+        return replace(leg, highest_ltp_paise=hwm) if hwm != leg.highest_ltp_paise else leg, ()
 
     def _close_leg_market(
         self,
@@ -1672,7 +1841,7 @@ class StrangleEngine:
             and sibling.sl_order_id is not None
         ):
             updated_sib, intents = self._maybe_move_sibling_sl_to_cost(
-                sibling, sib_side, now_ns=update.ts_ns
+                sibling, sib_side, closed_leg=closed_leg, now_ns=update.ts_ns
             )
             next_state = self._with_leg(next_state, sib_side, updated_sib)
 
@@ -1735,14 +1904,22 @@ class StrangleEngine:
         sibling: LegPosition,
         sib_side: OptionType,
         *,
+        closed_leg: LegPosition | None = None,
         now_ns: int = 0,
     ) -> tuple[LegPosition, tuple[OrderIntent, ...]]:
         if sibling.sl_triggered or sibling.sl_breached_ts_ns >= 0:
             return sibling, ()
         tick = sibling.contract.tick_size_paise
-        cost_trigger = round_to_tick(sibling.entry_price_paise, tick, mode="up")
+        use_net_be = self._cfg.move_to_cost_mode == "net_breakeven" and closed_leg is not None
+        cost_trigger = (
+            self._leg_net_breakeven_paise(sibling, closed_leg)
+            if use_net_be
+            else round_to_tick(sibling.entry_price_paise, tick, mode="up")
+        )
         last_ltp = self._fresh_ltp(sibling.contract.token, now_ns)
-        if last_ltp <= 0 or cost_trigger <= sibling.sl_trigger_paise or last_ltp <= cost_trigger:
+        last_bid = self._fresh_bid(sibling.contract.token, now_ns)
+        ref_top = self._sl_modify_ref_top(last_ltp, last_bid, is_rest_fallback=False)
+        if ref_top <= 0 or cost_trigger <= sibling.sl_trigger_paise or ref_top <= cost_trigger:
             return sibling, ()
 
         new_limit = compute_sl_limit_paise(
@@ -1762,7 +1939,7 @@ class StrangleEngine:
             price_paise=new_limit,
             trigger_paise=cost_trigger,
             order_id=sibling.sl_order_id,
-            reason="MOVE_TO_COST",
+            reason="MOVE_TO_NET_BE" if use_net_be else "MOVE_TO_COST",
         )
         updated = replace(
             sibling,

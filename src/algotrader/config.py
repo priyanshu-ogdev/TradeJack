@@ -46,11 +46,17 @@ class StrategyConfig:
     sl_limit_min_ticks: int = 2
     sl_fill_grace_ns: int = 1_500_000_000
     tp_multiplier: float | None = None
+    tp_confirm_on_bid: bool = False
+    close_loser_on_winner_tp: bool = False
     trail_activate_pct: float | None = None
+    trail_activation_mode: Literal["pct", "net_breakeven"] = "pct"
+    min_net_profit_paise: int = 0
     trail_distance_pct: float = 0.25
     trail_step_ticks: int = 4
     trail_modify_cooldown_ns: int = 500_000_000
+    sl_trigger_basis: Literal["ltp", "bid"] = "ltp"
     move_winner_sl_to_cost: bool = True
+    move_to_cost_mode: Literal["leg_entry", "net_breakeven"] = "leg_entry"
     allow_reentry: bool = False
     reentry_cooldown_sec: int = 300
     max_order_qty: int = 1000
@@ -181,6 +187,16 @@ class StrategyConfig:
             raise ValueError(f"tp_multiplier must be finite > 1.0, got {self.tp_multiplier}")
         self._validate_trail_and_exit_bounds()
 
+    def _validate_sell_mode_bounds(self) -> None:
+        if self.trail_activation_mode not in ("pct", "net_breakeven"):
+            raise ValueError(f"Invalid trail_activation_mode: {self.trail_activation_mode}")
+        if self.min_net_profit_paise < 0:
+            raise ValueError("min_net_profit_paise must be >= 0")
+        if self.sl_trigger_basis not in ("ltp", "bid"):
+            raise ValueError(f"Invalid sl_trigger_basis: {self.sl_trigger_basis}")
+        if self.move_to_cost_mode not in ("leg_entry", "net_breakeven"):
+            raise ValueError(f"Invalid move_to_cost_mode: {self.move_to_cost_mode}")
+
     def _validate_trail_and_exit_bounds(self) -> None:
         if self.trail_activate_pct is not None and (
             not math.isfinite(self.trail_activate_pct) or self.trail_activate_pct <= 0.0
@@ -188,6 +204,7 @@ class StrategyConfig:
             raise ValueError("trail_activate_pct must be finite > 0")
         if not math.isfinite(self.trail_distance_pct) or not (0.0 < self.trail_distance_pct < 1.0):
             raise ValueError("trail_distance_pct must be in (0, 1)")
+        self._validate_sell_mode_bounds()
         if self.trail_step_ticks < 1 or self.max_exit_retries < 1:
             raise ValueError("trail_step_ticks >= 1 and max_exit_retries >= 1 required")
         if self.trail_modify_cooldown_ns < 0 or self.ltp_max_age_ns < 0:
