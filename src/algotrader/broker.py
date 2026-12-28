@@ -1553,7 +1553,7 @@ class SmartAPIBroker:
             return True
         return False
 
-    def _ensure_static_ip(self, *, force: bool = False) -> None:
+    def _ensure_static_ip(self, *, force: bool = False, allow_echo_blip: bool = False) -> None:
         if not self._risk.require_static_ip_for_live:
             return
         now_ns = time.monotonic_ns()
@@ -1566,9 +1566,10 @@ class SmartAPIBroker:
             return
         try:
             if self._cfg.use_ipv6_endpoint:
+                actual_ip = self._ipv6_fetcher()
                 verify_static_ipv6(
                     self._risk.expected_static_ipv6,
-                    self._ipv6_fetcher(),
+                    actual_ip,
                     require_for_live=True,
                 )
             else:
@@ -1577,8 +1578,13 @@ class SmartAPIBroker:
         except PermissionError as exc:
             raise BrokerStaticIpError(str(exc)) from exc
         except (ConnectionError, OSError) as exc:
+            if allow_echo_blip:
+                logger.warning("IP echo blip during open-leg auth refresh; continuing: %s", exc)
+                return
             raise BrokerTransientError(f"IP echo check unreachable: {exc}") from exc
         self._last_ip_check_ns = now_ns
+        if self._client is not None and actual_ip:
+            setattr(self._client, "clientPublicIp", actual_ip)  # noqa: B010
 
     def connect(self) -> None:
         if not (
@@ -1624,6 +1630,19 @@ class SmartAPIBroker:
                 sess.proxies = {}
             if sess is not None and hasattr(sess, "verify"):
                 sess.verify = True
+            if (
+                sess is not None
+                and callable(getattr(sess, "request", None))
+                and not getattr(sess, "_tj_no_redirect", False)
+            ):
+                orig_req = sess.request
+
+                def _no_redirect(method: str, url: str, _orig: Any = orig_req, **kw: Any) -> Any:
+                    kw.setdefault("allow_redirects", False)
+                    return _orig(method, url, **kw)
+
+                sess.request = _no_redirect
+                sess._tj_no_redirect = True
 
     def _login_session_locked(self, *, min_interval_ns: int = 0) -> bool:
         self._reject_proxy_or_custom_ca_env()
@@ -1647,7 +1666,18 @@ class SmartAPIBroker:
                     if self._cfg.use_ipv6_endpoint
                     else "https://apiconnect.angelone.in"
                 )
-                client = smart_mod.SmartConnect(api_key=self._cfg.api_key, root=root_url)
+                client = smart_mod.SmartConnect(
+                    api_key=self._cfg.api_key,
+                    root=root_url,
+                    pool={"pool_connections": 2, "pool_maxsize": 4},
+                )
+                expected_ip = (
+                    self._risk.expected_static_ipv6
+                    if self._cfg.use_ipv6_endpoint
+                    else self._risk.expected_static_ipv4
+                )
+                if expected_ip:
+                    client.clientPublicIp = expected_ip
                 self._disable_client_env_proxies(client)
                 _harden_logzero()
                 self._client = client
@@ -1676,11 +1706,11 @@ class SmartAPIBroker:
             self._last_login_ns = time.monotonic_ns()
             return True
 
-    def refresh_session(self, *, force: bool = False) -> bool:
+    def refresh_session(self, *, force: bool = False, allow_echo_blip: bool = False) -> bool:
         """Re-authenticate with static-IP check & rate limiting (once per 15s unless forced)."""
         if self._ws_stop.is_set() and not force:
             return False
-        self._ensure_static_ip(force=True)
+        self._ensure_static_ip(force=True, allow_echo_blip=allow_echo_blip)
         return self._login_session_locked(min_interval_ns=0 if force else _MIN_RELOGIN_INTERVAL_NS)
 
     def disconnect(self) -> None:
@@ -1890,15 +1920,21 @@ class SmartAPIBroker:
         del tick
         return []
 
-    def submit_intent(self, intent: OrderIntent, ts_ns: int) -> list[OrderUpdate]:
+    def submit_intent(
+        self,
+        intent: OrderIntent,
+        ts_ns: int,
+        *,
+        is_entry_roll_cancel: bool = False,
+    ) -> list[OrderUpdate]:
         del ts_ns
         self._last_order_id = None
         if self._client is None:
             raise RuntimeError("SmartAPIBroker is not connected")
 
-        prio = intent_priority(intent)
+        prio = intent_priority(intent, is_entry_roll_cancel=is_entry_roll_cancel)
         is_emergency = prio <= 3
-        if not is_emergency:
+        if not is_emergency and not is_entry_roll_cancel:
             self._ensure_static_ip()
         try:
             self._limiter.acquire_with_priority(int(prio))
@@ -2047,8 +2083,10 @@ class SmartAPIBroker:
             "ordertype": intent.order_type.value,
             "producttype": self._cfg.product_type,
             "duration": "DAY",
-            "price": _paise_to_rupee_str(intent.price_paise),
-            "triggerprice": _paise_to_rupee_str(intent.trigger_paise),
+            "price": _paise_to_rupee_str(intent.price_paise) if intent.price_paise > 0 else "0",
+            "triggerprice": (
+                _paise_to_rupee_str(intent.trigger_paise) if intent.trigger_paise > 0 else "0"
+            ),
             "quantity": str(intent.qty),
             "tradingsymbol": intent.contract.symbol,
             "symboltoken": intent.contract.token,

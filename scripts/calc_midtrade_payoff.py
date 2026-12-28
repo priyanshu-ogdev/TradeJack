@@ -41,13 +41,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tp-multiplier", type=float, default=None)
     p.add_argument("--trail-activate-pct", type=float, default=None)
     p.add_argument("--trade-date", default=None)
+    p.add_argument(
+        "--expiry-date",
+        default=None,
+        help="Optional YYYY-MM-DD expiry date (20->25 lot flip on 2027-01-07)",
+    )
     return p
 
 
 def main() -> int:
     args = _build_parser().parse_args()
     trade_d = date.fromisoformat(args.trade_date) if args.trade_date else now_ist_datetime().date()
-    lot_size = args.lot_size if args.lot_size is not None else default_sensex_lot_size(trade_d)
+    expiry_d = date.fromisoformat(args.expiry_date) if args.expiry_date else None
+    lot_size = (
+        args.lot_size
+        if args.lot_size is not None
+        else default_sensex_lot_size(trade_d, expiry_date=expiry_d)
+    )
     if args.qty <= 0 or args.qty % lot_size != 0:
         raise ValueError(
             f"--qty ({args.qty}) must be a positive multiple of --lot-size ({lot_size}; "
@@ -61,7 +71,7 @@ def main() -> int:
         round(args.pe_mark * 100),
         args.qty,
         lot_size,
-        CostConfig(),
+        CostConfig.for_trade_date(trade_d),
         freeze_qty=args.freeze_qty,
         sl_pct=args.sl_pct,
         sl_limit_buffer_bps=args.sl_limit_buffer_bps,

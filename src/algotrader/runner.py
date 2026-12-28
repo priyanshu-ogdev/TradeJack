@@ -435,10 +435,15 @@ class TradingSessionRunner:
             return w, handed_off, False
         if leg.status is LegStatus.ENTRY_PENDING:
             if w.order_id is None and leg.entry_order_id is not None:
+                next_status = (
+                    WatchStatus.CANCEL_PENDING
+                    if w.status is WatchStatus.CANCEL_PENDING
+                    else WatchStatus.ORDER_RESTING
+                )
                 return (
                     replace(
                         w,
-                        status=WatchStatus.ORDER_RESTING,
+                        status=next_status,
                         order_id=leg.entry_order_id,
                         pending_place_tag="",
                         ambiguous_place=False,
@@ -616,6 +621,7 @@ class TradingSessionRunner:
         now_ns: int,
         *,
         allow_repairs: bool = True,
+        allow_cancel_on_kill: bool = False,
     ) -> tuple[RollPairState, bool, str, tuple[OrderIntent, ...], tuple[OptionType, ...]]:
         assert self._roll_coord is not None  # noqa: S101
         if (
@@ -631,7 +637,9 @@ class TradingSessionRunner:
                 now_ns=now_ns,
             )
             cancels: tuple[OrderIntent, ...] = ()
-            if allow_repairs and w.status is RollWatchStatus.CANCEL_PENDING:
+            if (allow_repairs or allow_cancel_on_kill) and (
+                w.status is RollWatchStatus.CANCEL_PENDING
+            ):
                 upd_leg = replace(
                     leg,
                     pending_cancel_order_id=leg.entry_order_id,
@@ -763,30 +771,54 @@ class TradingSessionRunner:
         now_ns: int,
         *,
         allow_repairs: bool = True,
+        allow_cancel_on_kill: bool = False,
     ) -> tuple[RollPairState, bool, str, tuple[OrderIntent, ...], tuple[OptionType, ...]]:
         if leg is None:
             return pair, False, "", (), ()
         w = pair.ce_watch if side is OptionType.CE else pair.pe_watch
         if leg.status is LegStatus.ENTRY_PENDING:
             return self._sync_pending_roll_entry_watch(
-                pair, side, w, leg, orders_by_id, now_ns, allow_repairs=allow_repairs
+                pair,
+                side,
+                w,
+                leg,
+                orders_by_id,
+                now_ns,
+                allow_repairs=allow_repairs,
+                allow_cancel_on_kill=allow_cancel_on_kill,
             )
         if leg.status is LegStatus.CLOSED:
             nxt, chg = self._sync_closed_roll_watch(pair, side, w, leg)
             cancels: tuple[OrderIntent, ...] = ()
-            if allow_repairs and self._roll_coord is not None:
+            if (allow_repairs or allow_cancel_on_kill) and self._roll_coord is not None:
                 other_side = OptionType.PE if side is OptionType.CE else OptionType.CE
                 other_w = nxt.ce_watch if other_side is OptionType.CE else nxt.pe_watch
                 if other_w.status in (
                     RollWatchStatus.ORDER_RESTING,
                     RollWatchStatus.PARTIAL_FILL,
                 ):
-                    nxt, cancels = self._roll_coord.force_cancel_pair(
-                        nxt,
-                        reason="SIBLING_CLOSED",
-                        now_ns=now_ns,
-                        now_ist_sec=self._last_ist_sec,
-                    )
+                    if leg.qty > 0 and w.status is not RollWatchStatus.FILLED:
+                        # Closed filled leg: cancel sibling only (do not cancel filled leg).
+                        upd_other, cancels = self._roll_coord._begin_cancel(
+                            other_w,
+                            RollCancelIntent.ABORT_CANCEL,
+                            "SIBLING_CLOSED",
+                            expired=False,
+                            now_ns=now_ns,
+                            now_ist_sec=self._last_ist_sec,
+                        )
+                        nxt = (
+                            replace(nxt, ce_watch=upd_other)
+                            if other_side is OptionType.CE
+                            else replace(nxt, pe_watch=upd_other)
+                        )
+                    else:
+                        nxt, cancels = self._roll_coord.force_cancel_pair(
+                            nxt,
+                            reason="SIBLING_CLOSED",
+                            now_ns=now_ns,
+                            now_ist_sec=self._last_ist_sec,
+                        )
                     chg = True
             return nxt, chg, "", cancels, ()
         handed = pair.ce_handed_off if side is OptionType.CE else pair.pe_handed_off
@@ -912,11 +944,24 @@ class TradingSessionRunner:
             self._roll_state = None
             self._save_roll_pair_state()
             return
+        kill_active = self._risk.is_kill_switch_active(force=True)
         cur, ce_chg, ce_halt, ce_ints, _ = self._sync_roll_watch_with_leg(
-            pair, OptionType.CE, ce_leg, orders_by_id, now_ns, allow_repairs=allow_repairs
+            pair,
+            OptionType.CE,
+            ce_leg,
+            orders_by_id,
+            now_ns,
+            allow_repairs=allow_repairs,
+            allow_cancel_on_kill=kill_active,
         )
         cur, pe_chg, pe_halt, pe_ints, _ = self._sync_roll_watch_with_leg(
-            cur, OptionType.PE, pe_leg, orders_by_id, now_ns, allow_repairs=allow_repairs
+            cur,
+            OptionType.PE,
+            pe_leg,
+            orders_by_id,
+            now_ns,
+            allow_repairs=allow_repairs,
+            allow_cancel_on_kill=kill_active,
         )
         halt = ce_halt or pe_halt
         if halt:
@@ -927,7 +972,7 @@ class TradingSessionRunner:
         if ce_chg or pe_chg:
             self._finalize_synced_roll_pair(cur, now_ns, allow_repairs=allow_repairs)
             pending_ints = ce_ints + pe_ints
-            if allow_repairs and pending_ints:
+            if (allow_repairs or kill_active) and pending_ints:
                 self._dispatch_roll_intents(pending_ints, now_ns)
         elif (
             allow_repairs
@@ -1117,6 +1162,7 @@ class TradingSessionRunner:
                 else replace(self._state, pe_leg=prev_leg)
             )
             self._save_state(self._state)
+        self._save_roll_pair_state()
 
     def _roll_loop_stopped(self) -> bool:
         return (
@@ -1454,7 +1500,7 @@ class TradingSessionRunner:
                 )
                 if w.status is RollWatchStatus.FILLED and not h
             )
-            if is_pair_complete
+            if (is_pair_complete or next_pair.status is RollPairStatus.BOTH_FILLED)
             else newly_filled
         )
         for leg_side in handoff_sides:
@@ -1610,7 +1656,10 @@ class TradingSessionRunner:
                 )
         if pair.status is RollPairStatus.ABORTED:
             had_fill = pair.ce_watch.filled_qty > 0 or pair.pe_watch.filled_qty > 0
-            clean_non_fill = not had_fill and pair.abort_reason == "ENTRY_WINDOW_EXPIRED"
+            clean_non_fill = not had_fill and pair.abort_reason in (
+                "ENTRY_WINDOW_EXPIRED",
+                "BELOW_MIN_PREMIUM_FLOOR",
+            )
             abort_reason: ExitReason | None = None if clean_non_fill else ExitReason.ORPHAN_UNWIND
             self._close_unfilled_roll_legs(pair, exit_reason=abort_reason)
             ce_l, pe_l = self._state.ce_leg, self._state.pe_leg
@@ -2275,7 +2324,21 @@ class TradingSessionRunner:
             and self._has_open_exposure(loaded)
         )
         if loaded is None or (not is_same_day and not carry_open):
-            return self._restore_empty_or_stale()
+            base = self._restore_empty_or_stale()
+            if (
+                loaded is None
+                and self._roll_state is not None
+                and self._roll_state.trade_date == self._trade_date.isoformat()
+                and self._roll_state.status
+                not in (RollPairStatus.BOTH_FILLED, RollPairStatus.ABORTED)
+            ):
+                self._health.record_alert("HALTED: ROLL_PAIR_MISSING_MAIN_STATE")
+                return replace(
+                    base,
+                    phase=StranglePhase.HALTED,
+                    halt_reason="ROLL_PAIR_MISSING_MAIN_STATE",
+                )
+            return base
 
         self._seed_tag_seq_from_state(loaded)
         if carry_open:
@@ -2503,7 +2566,14 @@ class TradingSessionRunner:
         if not callable(refresh):
             return
         try:
-            if refresh():
+            if self._has_open_exposure(self._state):
+                try:
+                    ok = bool(refresh(allow_echo_blip=True))
+                except TypeError:
+                    ok = bool(refresh())
+            else:
+                ok = bool(refresh())
+            if ok:
                 self._health.auth_refreshes += 1
                 logger.warning("SmartAPI session refreshed after auth error")
         except Exception as exc:  # noqa: BLE001 — keep runner alive for next retry
@@ -3363,6 +3433,15 @@ class TradingSessionRunner:
             self.process_tick(tick, _defer_mtm=True)
         now_ns = time.monotonic_ns()
         self._squareoff_preserving_roll_entries(ExitReason.KILL_SWITCH, now_ns)
+        if self._roll_coord is not None and self._roll_state is not None:
+            stalled = self._roll_coord._check_watch_stalls(
+                self._roll_state, self._last_ist_sec, now_ns
+            )
+            if stalled is not None:
+                self._roll_state, stall_ints = stalled
+                if stall_ints:
+                    self._dispatch_roll_intents(stall_ints, now_ns)
+                self._save_roll_pair_state()
         self._state, esc_intents = self._engine.check_limit_order_escalations(self._state, now_ns)
         if esc_intents and not self._reconcile_needed:
             self._dispatch_resilient(self._state, esc_intents, now_ns)
@@ -3767,6 +3846,13 @@ class TradingSessionRunner:
                             0,
                             min(int(funds.net_available_paise), int(funds.available_cash_paise)),
                         )
+                    except BrokerAuthError as exc:
+                        self._health.broker_errors += 1
+                        self._try_refresh_auth()
+                        logger.warning("fetch_funds auth error; deferring RMS sizing: %s", exc)
+                    except BrokerTransientError as exc:
+                        self._health.broker_errors += 1
+                        logger.warning("fetch_funds transient error; deferring RMS sizing: %s", exc)
                     finally:
                         # Always advance cache timestamp so rate-limit blips back off for TTL.
                         self._last_funds_ns = now_ns

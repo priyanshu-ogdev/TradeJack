@@ -45,8 +45,9 @@ def is_spot_drift_exceeded(
     """Return True if spot moved past max_spot_drift_bps from entry_spot_paise."""
     if cfg.max_spot_drift_bps <= 0 or pair.entry_spot_paise <= 0 or spot_paise <= 0:
         return False
-    drift_bps = (abs(spot_paise - pair.entry_spot_paise) * 10_000) // pair.entry_spot_paise
-    return drift_bps > cfg.max_spot_drift_bps
+    return abs(spot_paise - pair.entry_spot_paise) * 10_000 > (
+        cfg.max_spot_drift_bps * pair.entry_spot_paise
+    )
 
 
 def is_leg_ratio_exceeded(
@@ -135,6 +136,10 @@ def _pick_chase_candidate(
     cfg: TargetPremiumRollConfig,
     ask_cap: int,
 ) -> tuple[OptionContract, Tick] | None:
+    eff_cap = ask_cap
+    if cfg.max_leg_price_ratio_bps > 0 and pair.matched_ref_paise > 0:
+        ratio_hi = (pair.matched_ref_paise * cfg.max_leg_price_ratio_bps) // 10_000
+        eff_cap = min(eff_cap, ratio_hi) if eff_cap > 0 else ratio_hi
     q = ctx.quotes_by_token.get(watch.contract.token)
     if q is not None:
         ref = _eligible_roll_ref_px(
@@ -146,7 +151,11 @@ def _pick_chase_candidate(
             watch.roll_trigger_paise,
             require_bid_ask_quotes=ctx.require_bid_ask_quotes,
         )
-        if ref > 0 and (ask_cap <= 0 or ref <= ask_cap):
+        if (
+            ref > 0
+            and (eff_cap <= 0 or ref <= eff_cap)
+            and not is_leg_ratio_exceeded(pair.matched_ref_paise, ref, cfg)
+        ):
             return watch.contract, q
     if watch.roll_attempts >= cfg.max_rolls_per_leg:
         return None
@@ -165,7 +174,7 @@ def _pick_chase_candidate(
         roll_trigger_paise=watch.roll_trigger_paise,
         sibling_strike_paise=other_w.contract.strike_paise,
         target_premium_paise=pair.matched_ref_paise or cfg.target_premium_paise,
-        max_ask_paise=ask_cap,
+        max_ask_paise=eff_cap,
     )
 
 
@@ -196,7 +205,7 @@ def _pick_reanchor_candidate(
             cfg=cfg,
             require_bid_ask_quotes=ctx.require_bid_ask_quotes,
             roll_trigger_paise=eff_trig,
-            match_on_order_limit=(cfg.limit_mode != "capped"),
+            match_on_order_limit=False,
             max_ask_paise=ask_cap_int,
         )
     q = ctx.quotes_by_token.get(watch.contract.token)
@@ -277,7 +286,7 @@ def pick_roll_or_match_contract(
             cfg=cfg,
             require_bid_ask_quotes=ctx.require_bid_ask_quotes,
             roll_trigger_paise=eff_trig,
-            match_on_order_limit=(cfg.limit_mode != "capped"),
+            match_on_order_limit=False,
             max_ask_paise=ask_cap_int,
         )
     return select_next_roll_contract(
@@ -338,8 +347,8 @@ def _compute_chase_limit(
     if raw_px is None:
         return None
     cap_paise = cfg.roll_max_buy_limit_paise
-    if watch.roll_trigger_paise > tick:
-        cap_paise = min(cap_paise, watch.roll_trigger_paise - tick)
+    if watch.roll_trigger_paise > 1:
+        cap_paise = min(cap_paise, round_to_tick(watch.roll_trigger_paise - 1, tick, mode="down"))
     if rem_budget is not None:
         if rem_budget <= 0:
             return None

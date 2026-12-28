@@ -1022,7 +1022,10 @@ class PremiumRollPairCoordinator:
             )
             or (
                 intent is RollCancelIntent.REPRICE_MATCH
-                and watch.match_attempts < self._cfg.max_match_attempts
+                and (
+                    watch.cancel_reason == "QTY_LOCK_RESIZE_SIBLING"
+                    or watch.match_attempts < self._cfg.max_match_attempts
+                )
             )
             or (
                 intent is RollCancelIntent.REANCHOR_DOWN

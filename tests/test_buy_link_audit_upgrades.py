@@ -1137,3 +1137,273 @@ def test_final_audit_fixes_sl_reject_sync_cancel_ws_delta_reanchor_and_cli(
     assert s_ok.premium_roll.max_match_attempts == 3
     assert s_ok.premium_roll.max_chase_steps == 2
     assert s_ok.premium_roll.max_transient_retries == 5
+
+
+def test_consolidated_buy_audit_kill_both_filled_math_broker_and_customizations(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import sys
+
+    from algotrader.broker import SmartAPIBroker
+    from algotrader.cli import _build_session_configs, build_parser
+    from algotrader.dynamic_entry import WatchStatus
+    from algotrader.models import OrderIntent, OrderType, OrderVariety, Side
+    from algotrader.premium_roll import compute_match_buy_limit_paise
+    from algotrader.roll_pair_policy import is_spot_drift_exceeded, pick_roll_or_match_contract
+
+    master = _chain()
+    costs = CostConfig.for_trade_date(date(2026, 12, 28))
+    exp = date(2026, 12, 31)
+    ce = master._contracts_by_expiry[exp][(8_300_000, OptionType.CE)]
+    pe = master._contracts_by_expiry[exp][(8_200_000, OptionType.PE)]
+    ist = parse_ist_time_sec("09:25:00")
+    t1 = 1_000_000_000
+
+    # 1. Math: capped rolled match uses live ask (not filled_ref) & clamps above live ask.
+    cap_cfg = TargetPremiumRollConfig(
+        entry_limit_cap_paise=5_000,
+        roll_max_buy_limit_paise=5_800,
+        roll_trigger_paise=6_000,
+        roll_buffer_bps=200,
+        limit_mode="capped",
+    )
+    assert (
+        compute_match_buy_limit_paise(5_200, 5, cap_cfg, is_rolled=True, ref_px_paise=5_500)
+        == 5_610
+    )
+    assert (
+        compute_match_buy_limit_paise(5_500, 5, cap_cfg, is_rolled=True, ref_px_paise=4_200)
+        == 4_285
+    )
+
+    # 2. Math: exact spot drift cross-mult (50.999 bps > 50 bps!) + match picks live ask.
+    d_cfg = TargetPremiumRollConfig(
+        target_premium_paise=4_900,
+        target_min_paise=4_400,
+        entry_limit_cap_paise=5_200,
+        roll_trigger_paise=6_000,
+        roll_max_buy_limit_paise=5_800,
+        limit_mode="pct_discount",
+        passive_discount_bps=1_500,
+        max_spot_drift_bps=50,
+        max_leg_price_ratio_bps=15_000,
+        max_match_attempts=0,
+        modify_cooldown_ns=0,
+    )
+    d_coord, d_pair = _resting_pair(master, d_cfg, qty=40, ce_limit=4_165, pe_limit=3_500)
+    d_pair = replace(d_pair, entry_spot_paise=8_000_000)
+    assert is_spot_drift_exceeded(d_pair, 8_040_799, d_cfg) is True
+    # Match on live ask picks P2 (ask=4165) over P4 (ask=4900) under REPRICE_MATCH.
+    m_pair = replace(
+        d_pair,
+        entry_spot_paise=8_250_000,
+        matched_ref_paise=4_165,
+        pe_watch=replace(
+            d_pair.pe_watch,
+            status=RollWatchStatus.ROLLING,
+            active_order_id=None,
+            cancel_intent=RollCancelIntent.REPRICE_MATCH,
+        ),
+    )
+    picked = pick_roll_or_match_contract(
+        m_pair,
+        OptionType.PE,
+        _ctx(
+            master,
+            {
+                "P4": Tick("P4", 4_900, 4_880, 4_900, t1, ist),
+                "P2": Tick("P2", 4_165, 4_145, 4_165, t1, ist),
+            },
+            now_ist_sec=ist,
+            now_ns=t1,
+        ),
+        d_cfg,
+    )
+    assert picked is not None and picked[0].token == "P2"
+
+    # 3. QTY_LOCK_RESIZE_SIBLING works even when max_match_attempts == 0!
+    q_nxt, q_ints, _, _ = d_coord.on_order_update(
+        d_pair, OrderUpdate("CE_1", "C3", OrderStatus.CANCELLED, 20, 4_165, t1 + 100), ist, t1 + 100
+    )
+    assert len(q_ints) == 1 and q_nxt.pe_watch.cancel_reason == "QTY_LOCK_RESIZE_SIBLING"
+    q_roll, _, _, _ = d_coord.on_order_update(
+        q_nxt, OrderUpdate("PE_1", "P4", OrderStatus.CANCELLED, 0, 0, t1 + 200), ist, t1 + 200
+    )
+    assert q_roll.pe_watch.status is RollWatchStatus.ROLLING
+
+    # 4. dynamic_buy_stop preserves CANCEL_PENDING when attaching ambiguous order_id!
+    from algotrader.dynamic_entry import LegEntryWatch
+
+    stub_w = LegEntryWatch(
+        contract=ce,
+        qty=20,
+        status=WatchStatus.CANCEL_PENDING,
+        order_id=None,
+        ambiguous_place=True,
+        pending_cancel_reason="BELOW_MIN_PREMIUM_FLOOR",
+    )
+    synced_w, _, chg_w = TradingSessionRunner._sync_watch_with_leg(
+        stub_w,
+        LegPosition(ce, 20, status=LegStatus.ENTRY_PENDING, entry_order_id="D_ORD_1"),
+        False,
+    )
+    assert (
+        chg_w and synced_w.status is WatchStatus.CANCEL_PENDING and synced_w.order_id == "D_ORD_1"
+    )
+
+    # 5. KILL_SWITCH attaches & cancels ambiguous CANCEL_PENDING roll order (allow_repairs=False).
+    ks_file = tmp_path / "KILL_SWITCH"
+    ks_file.write_text("STOP", encoding="utf-8")
+    s_cfg = StrategyConfig(
+        entry_start_ist="09:20:00",
+        entry_end_ist="10:00:00",
+        entry_order_type="LIMIT",
+        exit_order_type="LIMIT",
+        allow_raw_market_orders=False,
+        entry_mode="target_premium_roll",
+        premium_roll=TargetPremiumRollConfig(modify_cooldown_ns=0),
+    )
+    ks_runner = TradingSessionRunner(
+        SessionConfig(date(2026, 12, 28), s_cfg, costs, RiskConfig(kill_switch_file=str(ks_file))),
+        master,
+        PaperBroker(costs, sim_config=PaperSimConfig(cancel_latency_ns=0)),
+        JsonStateStore(tmp_path / "ks.json"),
+    )
+    assert ks_runner._roll_coord is not None
+    ks_pair = ks_runner._roll_coord.start_pair(
+        "2026-12-28", ce, pe, 20, 20, 4_900, 4_900, 4_165, 4_165, now_ist_sec=ist, now_ns=t1
+    )
+    ks_runner._roll_state = replace(
+        ks_pair,
+        ce_watch=replace(
+            ks_pair.ce_watch,
+            status=RollWatchStatus.CANCEL_PENDING,
+            active_order_id=None,
+            ambiguous_place=True,
+            cancel_intent=RollCancelIntent.ABORT_CANCEL,
+            cancel_reason="KILL_SWITCH",
+        ),
+        pe_watch=replace(ks_pair.pe_watch, status=RollWatchStatus.CANCELLED),
+    )
+    ks_runner._state = replace(
+        ks_runner._state,
+        phase=StranglePhase.HALTED,
+        ce_leg=LegPosition(ce, 20, status=LegStatus.ENTRY_PENDING, entry_order_id="AMB_CE_1"),
+        pe_leg=LegPosition(pe, 0, status=LegStatus.CLOSED),
+    )
+    ks_runner._sync_roll_pair_with_state(
+        [{"orderid": "AMB_CE_1", "status": "open", "filledshares": "0"}],
+        allow_repairs=False,
+    )
+    assert ks_runner._state.ce_leg is not None
+    assert ks_runner._state.ce_leg.pending_cancel_order_id == "AMB_CE_1"
+
+    # 6. BOTH_FILLED with pe_handed_off=False hands off under default per_leg_immediate!
+    ks_file.unlink()
+    bf_runner = TradingSessionRunner(
+        SessionConfig(date(2026, 12, 28), s_cfg, costs, RiskConfig()),
+        master,
+        PaperBroker(costs, sim_config=PaperSimConfig(cancel_latency_ns=0)),
+        JsonStateStore(tmp_path / "bf.json"),
+    )
+    bf_pair = replace(
+        ks_pair,
+        status=RollPairStatus.BOTH_FILLED,
+        ce_handed_off=True,
+        pe_handed_off=False,
+        ce_watch=replace(
+            ks_pair.ce_watch,
+            status=RollWatchStatus.FILLED,
+            filled_qty=20,
+            avg_fill_paise=4_165,
+            active_order_id="C_BF",
+        ),
+        pe_watch=replace(
+            ks_pair.pe_watch,
+            status=RollWatchStatus.FILLED,
+            filled_qty=20,
+            avg_fill_paise=4_165,
+            active_order_id="P_BF",
+        ),
+    )
+    bf_runner._roll_state = bf_pair
+    bf_runner._state = replace(
+        bf_runner._state,
+        phase=StranglePhase.ENTERING,
+        ce_leg=LegPosition(
+            ce, 20, status=LegStatus.OPEN, entry_price_paise=4_165, entry_order_id="C_BF"
+        ),
+        pe_leg=LegPosition(pe, 20, status=LegStatus.ENTRY_PENDING, entry_order_id="P_BF"),
+    )
+    bf_runner._sync_roll_pair_with_state([], allow_repairs=True)
+    assert bf_runner._roll_state is None
+    assert bf_runner._state.pe_leg is not None and bf_runner._state.pe_leg.status is LegStatus.OPEN
+
+    # 7. SmartAPIBroker._modify_sl sends "0" (not "0.00") & live CLI forces LIMIT ladder!
+    captured: list[dict[str, str]] = []
+
+    class _FakeClient:
+        def modifyOrder(self, params: dict[str, str]):
+            captured.append(params)
+            return {"status": True, "data": {"orderid": "O1"}}
+
+    sb = SmartAPIBroker.__new__(SmartAPIBroker)
+    from algotrader.config import BrokerConfig
+    from algotrader.risk_guard import TokenBucketRateLimiter
+
+    sb._cfg = BrokerConfig()
+    sb._risk = RiskConfig()
+    sb._limiter = TokenBucketRateLimiter()
+    sb._client = _FakeClient()  # type: ignore[assignment]
+    sb._last_order_id = None
+    sb._modify_sl(
+        OrderIntent(
+            intent_type=IntentType.MODIFY_ENTRY,
+            leg_side=OptionType.CE,
+            contract=ce,
+            transaction_type=Side.BUY,
+            variety=OrderVariety.NORMAL,
+            order_type=OrderType.LIMIT,
+            qty=20,
+            price_paise=4_165,
+            trigger_paise=0,
+            order_id="O1",
+        )
+    )
+    assert captured and captured[0]["triggerprice"] == "0"
+
+    parser = build_parser()
+    live_args = parser.parse_args(["trade", "--mode", "live"])
+    s_live, _, sz_live, _ = _build_session_configs(
+        live_args, is_live=True, static_v4="1.2.3.4", static_v6=None
+    )
+    assert s_live.allow_raw_market_orders is False
+    assert s_live.entry_order_type == "LIMIT" and s_live.exit_order_type == "LIMIT"
+    assert sz_live is None
+
+    # 8. calc_strangle_card.py honors --expiry-date 2027-01-07 (lot=25) during Dec 2026!
+    r = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            "scripts/calc_strangle_card.py",
+            "--spot",
+            "80000",
+            "--ce-strike",
+            "80500",
+            "--pe-strike",
+            "79500",
+            "--ce-price",
+            "49",
+            "--pe-price",
+            "49",
+            "--trade-date",
+            "2026-12-28",
+            "--expiry-date",
+            "2027-01-07",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "lot_size=25" in r.stdout or "qty=25" in r.stdout

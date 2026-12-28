@@ -52,6 +52,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-combined-premium-inr", type=float, default=20_000.0)
     p.add_argument("--trade-date", default=None, help="YYYY-MM-DD (default: today IST)")
     p.add_argument("--dyn-rebound-bps", type=int, default=0, help=">0 prints dip-trailing preview")
+    p.add_argument(
+        "--expiry-date",
+        default=None,
+        help="Optional YYYY-MM-DD expiry date (20->25 lot flip on 2027-01-07)",
+    )
     p.add_argument("--dyn-buy-limit-buffer-bps", type=int, default=200)
     p.add_argument("--dyn-max-entry-price-inr", type=float, default=0.0)
     p.add_argument("--dyn-min-entry-price-inr", type=float, default=5.0)
@@ -82,7 +87,12 @@ def main() -> int:
     ):
         raise ValueError("--expected-exc-bps must be finite > 0")
     trade_d = date.fromisoformat(args.trade_date) if args.trade_date else now_ist_datetime().date()
-    lot_size = args.lot_size if args.lot_size is not None else default_sensex_lot_size(trade_d)
+    expiry_d = date.fromisoformat(args.expiry_date) if args.expiry_date else None
+    lot_size = (
+        args.lot_size
+        if args.lot_size is not None
+        else default_sensex_lot_size(trade_d, expiry_date=expiry_d)
+    )
     spot_p = round(args.spot * 100)
     k_ce_p, k_pe_p = round(args.ce_strike * 100), round(args.pe_strike * 100)
     ce_p, pe_p = round(args.ce_price * 100), round(args.pe_price * 100)
@@ -95,7 +105,7 @@ def main() -> int:
         pe_p,
         args.lots,
         lot_size,
-        CostConfig(),
+        CostConfig.for_trade_date(trade_d),
         freeze_qty=args.freeze_qty,
         sl_pct=args.sl_pct,
         sl_limit_buffer_bps=args.sl_limit_buffer_bps,

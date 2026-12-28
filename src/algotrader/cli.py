@@ -179,6 +179,31 @@ def _add_session_args(cmd: argparse.ArgumentParser, *, include_mode: bool) -> No
         help="Use live Angel One available cash for 50/50 lot sizing",
     )
     cmd.add_argument(
+        "--max-order-qty",
+        type=int,
+        default=1000,
+        help="Single-order qty ceiling (default 1000; 50 lots@20 Dec / 40 lots@25 Jan 2027)",
+    )
+    cmd.add_argument(
+        "--safety-buffer-bps",
+        type=int,
+        default=200,
+        help="Cash buffer bps for capital/RMS lot sizing (default 200)",
+    )
+    cmd.add_argument(
+        "--allow-unequal-lots",
+        action="store_true",
+        help="Allow independent 50/50 leg lot counts during capital/RMS sizing",
+    )
+    cmd.add_argument("--min-dte", type=int, default=0, help="Min days to expiry (default 0)")
+    cmd.add_argument("--max-dte", type=int, default=7, help="Max days to expiry (default 7)")
+    cmd.add_argument(
+        "--max-bid-ask-spread-bps",
+        type=int,
+        default=1000,
+        help="Max acceptable bid-ask spread in bps (default 1000)",
+    )
+    cmd.add_argument(
         "--move-gate-csv",
         default=None,
         help="Optional 5m Sensex CSV enabling real-time 09:20 OR5 move-gate filter",
@@ -387,6 +412,18 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--target-lots", type=int, default=None, help="Optional max desired lots/leg")
     pa.add_argument(
         "--buffer-bps", type=int, default=200, help="Safety buffer in bps (default 200)"
+    )
+    pa.add_argument(
+        "--max-combined-premium-inr",
+        type=float,
+        default=20_000.0,
+        help="Hard combined CE+PE premium cap matching live RiskConfig (default 20000)",
+    )
+    pa.add_argument(
+        "--max-order-qty",
+        type=int,
+        default=1000,
+        help="Single-order qty ceiling matching live StrategyConfig (default 1000)",
     )
     eq_grp = pa.add_mutually_exclusive_group()
     eq_grp.add_argument(
@@ -748,12 +785,24 @@ def _build_session_configs(
         if args.entry_mode == "target_premium_roll"
         else None
     )
+    if args.ws_band_pts <= 0:
+        raise ValueError(f"--ws-band-pts must be > 0, got {args.ws_band_pts}")
+    if args.max_order_qty <= 0:
+        raise ValueError(f"--max-order-qty must be > 0, got {args.max_order_qty}")
+    if args.capital_inr > 0 and args.capital_inr > args.max_combined_premium_inr:
+        logger.warning(
+            "--capital-inr %.2f exceeds --max-combined-premium-inr %.2f; entries cap at %.2f",
+            args.capital_inr,
+            args.max_combined_premium_inr,
+            args.max_combined_premium_inr,
+        )
+    allow_raw_mkt = False if is_live else (not args.bfo_safe_limits)
     entry_type = (
         "LIMIT"
-        if (args.bfo_safe_limits or args.entry_mode == "target_premium_roll")
+        if (is_live or args.bfo_safe_limits or args.entry_mode == "target_premium_roll")
         else args.entry_order_type
     )
-    exit_type = "LIMIT" if args.bfo_safe_limits else args.exit_order_type
+    exit_type = "LIMIT" if (is_live or args.bfo_safe_limits) else args.exit_order_type
     dyn_pair = (
         DynamicPairConfig(
             entry=DynamicEntryConfig(
@@ -773,8 +822,12 @@ def _build_session_configs(
         lots=args.lots,
         otm_offset_mode=args.offset_mode,
         otm_offset_value=args.offset_value,
+        min_dte=args.min_dte,
+        max_dte=args.max_dte,
         balance_premium_max_steps=args.balance_premium_max_steps,
         balance_premium_max_skew_bps=args.balance_premium_max_skew_bps,
+        max_order_qty=args.max_order_qty,
+        max_bid_ask_spread_bps=args.max_bid_ask_spread_bps,
         sl_pct=args.sl_pct,
         sl_limit_buffer_bps=args.sl_limit_buffer_bps,
         tp_multiplier=args.tp_multiplier,
@@ -791,7 +844,7 @@ def _build_session_configs(
         entry_limit_slippage_bps=args.entry_limit_slippage_bps,
         exit_order_type=exit_type,
         exit_limit_slippage_bps=args.exit_limit_slippage_bps,
-        allow_raw_market_orders=not args.bfo_safe_limits,
+        allow_raw_market_orders=allow_raw_mkt,
         entry_mode=args.entry_mode,
         dynamic_pair=dyn_pair,
         premium_roll=prem_roll,
@@ -808,10 +861,17 @@ def _build_session_configs(
     )
     sizing_cfg: CapitalSizingConfig | None = None
     if args.use_rms_cash:
-        sizing_cfg = CapitalSizingConfig(mode="rms")
+        sizing_cfg = CapitalSizingConfig(
+            mode="rms",
+            safety_buffer_bps=args.safety_buffer_bps,
+            require_equal_lots=not args.allow_unequal_lots,
+        )
     elif args.capital_inr > 0:
         sizing_cfg = CapitalSizingConfig(
-            mode="capital", capital_paise=round(args.capital_inr * 100)
+            mode="capital",
+            capital_paise=round(args.capital_inr * 100),
+            safety_buffer_bps=args.safety_buffer_bps,
+            require_equal_lots=not args.allow_unequal_lots,
         )
     mg_cfg = (
         MoveGateConfig(
@@ -1183,6 +1243,12 @@ def _run_plan_allocation(args: argparse.Namespace) -> int:
         lot_size=lot_size,
         freeze_qty=args.freeze_qty,
     )
+    max_lots_cap = min(args.max_order_qty, args.freeze_qty) // lot_size
+    eff_target_lots = (
+        min(args.target_lots, max_lots_cap)
+        if args.target_lots is not None
+        else (max_lots_cap if max_lots_cap > 0 else None)
+    )
     res = allocate_strangle_lots(
         round(args.capital_inr * 100),
         ce,
@@ -1190,8 +1256,9 @@ def _run_plan_allocation(args: argparse.Namespace) -> int:
         round(args.ce_price * 100),
         round(args.pe_price * 100),
         CostConfig.for_trade_date(trade_d),
-        target_lots=args.target_lots,
+        target_lots=eff_target_lots,
         safety_buffer_bps=args.buffer_bps,
+        max_combined_premium_paise=round(args.max_combined_premium_inr * 100),
         require_equal_lots=not args.allow_unequal_lots,
     )
     print(

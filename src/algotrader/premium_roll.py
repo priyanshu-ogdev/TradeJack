@@ -223,9 +223,16 @@ def compute_match_buy_limit_paise(
     if filled_ref_paise <= 0 or tick_size_paise <= 0:
         raise ValueError("filled_ref_paise and tick_size_paise must be positive")
     if cfg.limit_mode == "capped" and not cfg.match_in_capped_mode:
-        px = compute_capped_buy_limit_paise(
-            filled_ref_paise, tick_size_paise, cfg, is_rolled=is_rolled
-        )
+        base_ref = ref_px_paise if (is_rolled and ref_px_paise > 0) else filled_ref_paise
+        px = compute_capped_buy_limit_paise(base_ref, tick_size_paise, cfg, is_rolled=is_rolled)
+        if ref_px_paise > 0:
+            raw_slip = (ref_px_paise * cfg.roll_buffer_bps) // 10_000
+            ask_cap = round_to_tick(
+                ref_px_paise + max(raw_slip, tick_size_paise if cfg.roll_buffer_bps > 0 else 0),
+                tick_size_paise,
+                mode="up",
+            )
+            px = min(px, ask_cap)
         if strict_budget_cap_paise > 0:
             px = min(px, round_to_tick(strict_budget_cap_paise, tick_size_paise, mode="down"))
         return px if px >= min_option_premium_paise else None
@@ -530,6 +537,8 @@ def _match_candidate_score(
     min_option_premium_paise: int,
     match_on_order_limit: bool,
 ) -> tuple[int, int, int] | None:
+    if ref_px > cfg.roll_max_buy_limit_paise:
+        return None
     cmp_px = ref_px
     if match_on_order_limit and cfg.limit_mode != "capped":
         lim = compute_passive_buy_limit_paise(
@@ -543,8 +552,6 @@ def _match_candidate_score(
             return None
         cmp_px = lim
     cap_penalty = 0 if ref_px <= cfg.entry_limit_cap_paise else 1
-    if match_on_order_limit:
-        return (cap_penalty, dist_skew, abs(cmp_px - target_premium_paise))
     return (cap_penalty, abs(cmp_px - target_premium_paise), dist_skew)
 
 
