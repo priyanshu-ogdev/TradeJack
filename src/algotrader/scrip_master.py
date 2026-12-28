@@ -442,6 +442,9 @@ class SensexScripMaster:
         *,
         target_premium_paise: int | None = None,
         strict_band: bool = False,
+        prefer_lowest_combined: bool = False,
+        max_combined_paise: int = 0,
+        bid_ask_by_token: Mapping[str, tuple[int, int]] | None = None,
     ) -> tuple[OptionContract, OptionContract] | None:
         mid_target = (
             target_premium_paise
@@ -449,27 +452,59 @@ class SensexScripMaster:
             else (target_min_paise + target_max_paise) // 2
         )
         best_pair: tuple[OptionContract, OptionContract] | None = None
-        best_score: tuple[int, int, int, int] | None = None
+        best_score: tuple[int, ...] | None = None
         for d_ce, ce, ce_px in ce_cands:
             for d_pe, pe, pe_px in pe_cands:
                 dist_skew = abs(d_ce - d_pe)
                 if dist_skew > max_distance_skew_paise:
+                    continue
+                combined = ce_px + pe_px
+                if max_combined_paise > 0 and combined > max_combined_paise:
                     continue
                 penalty = self._band_penalty(
                     ce_px, target_min_paise, target_max_paise
                 ) + self._band_penalty(pe_px, target_min_paise, target_max_paise)
                 if strict_band and penalty > 0:
                     continue
-                score = (
-                    penalty,
-                    dist_skew,
-                    abs(ce_px - mid_target) + abs(pe_px - mid_target),
-                    abs(ce_px - pe_px),
-                )
+                px_skew = abs(ce_px - pe_px)
+                if prefer_lowest_combined:
+                    spread_bps = self._pair_spread_bps(ce.token, pe.token, bid_ask_by_token)
+                    score: tuple[int, ...] = (
+                        penalty,
+                        combined,
+                        px_skew,
+                        dist_skew,
+                        spread_bps,
+                    )
+                else:
+                    score = (
+                        penalty,
+                        dist_skew,
+                        abs(ce_px - mid_target) + abs(pe_px - mid_target),
+                        px_skew,
+                    )
                 if best_score is None or score < best_score:
                     best_score = score
                     best_pair = (ce, pe)
         return best_pair
+
+    @staticmethod
+    def _pair_spread_bps(
+        ce_token: str,
+        pe_token: str,
+        bid_ask_by_token: Mapping[str, tuple[int, int]] | None,
+    ) -> int:
+        if bid_ask_by_token is None:
+            return 0
+        total = 0
+        for tok in (ce_token, pe_token):
+            ba = bid_ask_by_token.get(tok)
+            if ba is None:
+                continue
+            bid, ask = ba
+            if bid > 0 and ask >= bid:
+                total += ((ask - bid) * 20_000) // (bid + ask)
+        return total
 
     def select_symmetric_target_premium_contracts(
         self,
@@ -482,6 +517,9 @@ class SensexScripMaster:
         max_distance_skew_paise: int = 30_000,
         target_premium_paise: int | None = None,
         strict_band: bool = False,
+        prefer_lowest_combined: bool = False,
+        max_combined_paise: int = 0,
+        bid_ask_by_token: Mapping[str, tuple[int, int]] | None = None,
     ) -> tuple[OptionContract, OptionContract]:
         """Select OTM CE & PE at almost equal distance from spot in [min, max] premium band."""
         if expiry not in self._contracts_by_expiry:
@@ -502,6 +540,9 @@ class SensexScripMaster:
             max_distance_skew_paise,
             target_premium_paise=target_premium_paise,
             strict_band=strict_band,
+            prefer_lowest_combined=prefer_lowest_combined,
+            max_combined_paise=max_combined_paise,
+            bid_ask_by_token=bid_ask_by_token,
         )
         if best_pair is None:
             raise LookupError(

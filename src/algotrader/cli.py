@@ -270,6 +270,32 @@ def _add_roll_args(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument("--roll-chase-after-sec", type=int, default=0)
     cmd.add_argument("--roll-cancel-timeout-sec", type=int, default=5)
     cmd.add_argument("--roll-modify-cooldown-ms", type=int, default=500)
+    cmd.add_argument("--roll-max-combined-inr", type=float, default=0.0)
+    cmd.add_argument("--roll-max-spot-drift-bps", type=int, default=0)
+    cmd.add_argument("--roll-max-leg-ratio-bps", type=int, default=0)
+    cmd.add_argument(
+        "--roll-joint-dip-mode",
+        choices=("off", "rebound"),
+        default="off",
+    )
+    cmd.add_argument("--roll-joint-rebound-bps", type=int, default=300)
+    cmd.add_argument("--roll-joint-confirm-ticks", type=int, default=2)
+    cmd.add_argument("--roll-dip-deadline-reserve-sec", type=int, default=60)
+    cmd.add_argument("--roll-reanchor-down-bps", type=int, default=0)
+    cmd.add_argument(
+        "--roll-match-direction",
+        choices=("cheaper_or_equal", "symmetric_legacy"),
+        default="cheaper_or_equal",
+    )
+    cmd.add_argument("--roll-match-in-capped", action="store_true")
+    cmd.add_argument("--roll-max-rolling-wait-sec", type=int, default=15)
+    cmd.add_argument("--roll-spike-confirm-ticks", type=int, default=1)
+    cmd.add_argument("--roll-max-chase-over-fill-inr", type=float, default=0.0)
+    cmd.add_argument(
+        "--roll-pair-handoff-policy",
+        choices=("per_leg_immediate", "pair_complete_only"),
+        default="per_leg_immediate",
+    )
     cmd.add_argument(
         "--latency-ms",
         type=int,
@@ -630,6 +656,8 @@ def _validate_session_numeric_args(args: argparse.Namespace) -> None:
         ("--roll-max-limit-inr", args.roll_max_limit_inr),
         ("--roll-passive-step-inr", args.roll_passive_step_inr),
         ("--roll-max-match-skew-inr", args.roll_max_match_skew_inr),
+        ("--roll-max-combined-inr", args.roll_max_combined_inr),
+        ("--roll-max-chase-over-fill-inr", args.roll_max_chase_over_fill_inr),
     ):
         if not math.isfinite(val):
             raise ValueError(f"{label} must be finite, got {val}")
@@ -690,6 +718,20 @@ def _build_session_configs(
             chase_after_sec=args.roll_chase_after_sec,
             cancel_confirm_timeout_sec=args.roll_cancel_timeout_sec,
             modify_cooldown_ns=max(0, args.roll_modify_cooldown_ms) * 1_000_000,
+            max_combined_per_share_paise=round(args.roll_max_combined_inr * 100),
+            max_spot_drift_bps=args.roll_max_spot_drift_bps,
+            max_leg_price_ratio_bps=args.roll_max_leg_ratio_bps,
+            joint_dip_mode=args.roll_joint_dip_mode,
+            joint_rebound_bps=args.roll_joint_rebound_bps,
+            joint_min_confirm_ticks=args.roll_joint_confirm_ticks,
+            dip_deadline_reserve_sec=args.roll_dip_deadline_reserve_sec,
+            reanchor_down_bps=args.roll_reanchor_down_bps,
+            match_direction=args.roll_match_direction,
+            match_in_capped_mode=args.roll_match_in_capped,
+            max_rolling_wait_sec=args.roll_max_rolling_wait_sec,
+            spike_confirm_ticks=args.roll_spike_confirm_ticks,
+            max_chase_over_fill_paise=round(args.roll_max_chase_over_fill_inr * 100),
+            pair_handoff_policy=args.roll_pair_handoff_policy,
         )
         if args.entry_mode == "target_premium_roll"
         else None

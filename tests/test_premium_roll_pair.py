@@ -335,6 +335,7 @@ def test_one_filled_rematch_chase_and_timeout_and_exhausted() -> None:
         limit_mode="step_down",
         passive_step_paise=500,
         max_match_skew_paise=400,
+        match_direction="symmetric_legacy",
         chase_after_sec=30,
         pair_fill_timeout_sec=120,
         max_rolls_per_leg=2,

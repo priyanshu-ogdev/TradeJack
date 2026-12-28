@@ -466,22 +466,26 @@ class DynamicBuyWatchEngine:
                 pending_cancel_reason="",
             )
         if update.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED):
-            if watch.filled_qty > 0:
-                return watch
-            retired = (
-                watch.retired_order_ids
-                if update.order_id in watch.retired_order_ids
-                else (*watch.retired_order_ids, update.order_id)
-            )
-            terminal = WatchStatus.EXPIRED if watch.cancel_is_expiry else WatchStatus.CANCELLED
-            return replace(
-                watch,
-                status=terminal,
-                order_id=None,
-                pending_cancel_reason="",
-                retired_order_ids=retired,
-            )
+            return self._handle_cancelled_update(watch, update)
         return watch
+
+    @staticmethod
+    def _handle_cancelled_update(watch: LegEntryWatch, update: OrderUpdate) -> LegEntryWatch:
+        if watch.filled_qty > 0:
+            return watch
+        retired = (
+            watch.retired_order_ids
+            if update.order_id in watch.retired_order_ids
+            else (*watch.retired_order_ids, update.order_id)
+        )
+        terminal = WatchStatus.EXPIRED if watch.cancel_is_expiry else WatchStatus.CANCELLED
+        return replace(
+            watch,
+            status=terminal,
+            order_id=None,
+            pending_cancel_reason="",
+            retired_order_ids=retired,
+        )
 
 
 def _parse_strict_int(raw: object, name: str) -> int:

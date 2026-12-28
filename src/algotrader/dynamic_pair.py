@@ -109,6 +109,8 @@ def _derive_status(
             or (pe_target_qty > 0 and pe_filled_qty < pe_target_qty)
         )
         if partial_mismatch:
+            if prev is PairStatus.UNWINDING_ORPHAN:
+                return PairStatus.UNWINDING_ORPHAN, reason or "IMBALANCED_FILL_QTY"
             return PairStatus.BOTH_FILLED, reason or "IMBALANCED_FILL_QTY"
         return PairStatus.BOTH_FILLED, ""
     if ce_s in _CANCELLED_WATCH and pe_s in _CANCELLED_WATCH:
@@ -258,10 +260,12 @@ class DynamicPairCoordinator:
         return self._cancel_both(pair, reason, expired=False, orphan_on_pending=True)
 
     def skip_orphan_sides(self, pair: DynamicPairState) -> frozenset[OptionType]:
-        """Protect unplaced WATCHING or ambiguous-place legs from false ENTRY_ORDER_ID_MISSING."""
+        """Protect unplaced WATCHING/ORDER_RESTING or ambiguous-place legs from false halt."""
         out: set[OptionType] = set()
         for side, w in ((OptionType.CE, pair.ce_watch), (OptionType.PE, pair.pe_watch)):
-            if (w.status is WatchStatus.WATCHING and w.order_id is None) or w.ambiguous_place:
+            if (
+                w.status in (WatchStatus.WATCHING, WatchStatus.ORDER_RESTING) and w.order_id is None
+            ) or w.ambiguous_place:
                 out.add(side)
         return frozenset(out)
 

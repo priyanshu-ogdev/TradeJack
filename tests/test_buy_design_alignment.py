@@ -456,7 +456,9 @@ def test_signoff_fixes_squareoff_phase_retired_cancel_and_watching_retry(tmp_pat
     )
     pair = replace(
         pair,
-        ce_watch=replace(pair.ce_watch, retired_order_ids=("OLD_CE",), last_action_ts_ns=t1),
+        ce_watch=replace(
+            pair.ce_watch, retired_order_ids=("OLD_CE",), needs_retry=True, last_action_ts_ns=t1
+        ),
     )
     runner._roll_state = pair
     runner._state = replace(
