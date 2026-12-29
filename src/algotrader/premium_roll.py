@@ -16,8 +16,9 @@ class TargetPremiumRollConfig:
 
     Defaults use Policy C (simultaneous capped marketable ``BUY LIMIT`` at ``entry_limit_cap_paise``
     with explicit ``roll_trigger_paise`` > cap and ``pair_fill_timeout_sec=120`` orphan protection)
-    to avoid passive-bid adverse selection. Optional ``step_down`` and ``pct_discount`` modes
-    support passive price improvement with optional ``chase_after_sec`` escalation before timeout.
+    to avoid passive-bid adverse selection. Optional ``step_down``, ``pct_discount``, and
+    ``fixed_passive`` modes support passive price improvement with optional ``chase_after_sec``
+    escalation before timeout.
     """
 
     target_premium_paise: int = 4_000  # Rs 40.00
@@ -28,7 +29,8 @@ class TargetPremiumRollConfig:
     roll_buffer_bps: int = 200  # +2.0% above live ask when chasing next strike on roll/chase
     max_rolls_per_leg: int = 3
     max_distance_skew_paise: int = 30_000  # 300 index pts max CE/PE distance skew
-    limit_mode: Literal["capped", "step_down", "pct_discount"] = "capped"
+    limit_mode: Literal["capped", "step_down", "pct_discount", "fixed_passive"] = "capped"
+    fixed_buy_limit_paise: int = 0  # Exact passive BUY LIMIT when limit_mode="fixed_passive"
     passive_step_paise: int = 500  # Rs 5 step-down (e.g. 41/43->40, 38->35)
     passive_discount_bps: int = 1_000  # -10% when limit_mode="pct_discount"
     roll_trigger_mode: Literal["abs", "pct", "either"] = "abs"
@@ -104,9 +106,20 @@ class TargetPremiumRollConfig:
         ):
             raise ValueError("Invalid PE/CE buy-link policy bounds")
 
+    def _validate_fixed_passive_field(self) -> None:
+        if self.fixed_buy_limit_paise < 0:
+            raise ValueError("fixed_buy_limit_paise must be >= 0")
+        if self.limit_mode == "fixed_passive" and not (
+            0 < self.fixed_buy_limit_paise <= self.entry_limit_cap_paise
+        ):
+            raise ValueError(
+                "Require 0 < fixed_buy_limit_paise <= entry_limit_cap_paise for fixed_passive"
+            )
+
     def _validate_extended_fields(self) -> None:
-        if self.limit_mode not in ("capped", "step_down", "pct_discount"):
+        if self.limit_mode not in ("capped", "step_down", "pct_discount", "fixed_passive"):
             raise ValueError(f"Invalid limit_mode: {self.limit_mode!r}")
+        self._validate_fixed_passive_field()
         if self.passive_step_paise < 0 or (
             self.limit_mode == "step_down" and self.passive_step_paise == 0
         ):
@@ -182,7 +195,7 @@ def compute_passive_buy_limit_paise(
     chase_marketable: bool = False,
     min_option_premium_paise: int = 500,
 ) -> int | None:
-    """Compute tick-aligned BUY LIMIT under capped/step_down/pct_discount or chase mode.
+    """Compute tick-aligned BUY LIMIT under capped/step_down/pct_discount/fixed_passive or chase.
 
     Returns ``None`` when the resulting limit falls below ``min_option_premium_paise``.
     """
@@ -196,7 +209,11 @@ def compute_passive_buy_limit_paise(
 
     cap_paise = cfg.roll_max_buy_limit_paise if is_rolled else cfg.entry_limit_cap_paise
     cap_down = round_to_tick(cap_paise, tick_size_paise, mode="down")
-    if cfg.limit_mode == "step_down":
+    if cfg.limit_mode == "fixed_passive":
+        if ref_px_paise < min_option_premium_paise or ref_px_paise <= cfg.fixed_buy_limit_paise:
+            return None
+        raw = cfg.fixed_buy_limit_paise
+    elif cfg.limit_mode == "step_down":
         step = cfg.passive_step_paise
         # Snap strictly below exact multiples? e.g. 41/43->40, 38->35, 40->40.
         raw = (ref_px_paise // step) * step

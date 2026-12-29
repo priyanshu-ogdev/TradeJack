@@ -48,32 +48,67 @@ Do **not** run `--mode live` until **all** items below pass during live BSE mark
 
 ---
 
-## 4. Standard Daily Commands (Windows PowerShell)
+## 4. Standard Daily Commands (Windows PowerShell 5.1)
 
-### Pre-Market (`08:55 – 09:10 IST`)
+### Pre-Market & Pre-Open Gap Audit (`08:55 – 09:14:45 IST`)
 ```powershell
 .\scripts\preflight.ps1
 tradejack status
+python scripts/capture_preopen_gap.py
 ```
-Check ScripMaster rollover (`20` qty/lot through `31DEC2026`, **`25` qty/lot from `07JAN2027`** onward) and note holiday-shifted weekly expiries in `BSE_TRADING_HOLIDAYS_2026_2027`:
-- `2026-03-26` (Thu, Ram Navami) → expiry **Wed `2026-03-25`**
-- `2026-05-28` (Thu, Bakri Id) → expiry **Wed `2026-05-27`**
-- `2027-04-14` (Wed, Ambedkar Jayanti) & `2027-04-15` (Thu, Ram Navami) → expiry **Tue `2027-04-13`**
+`capture_preopen_gap.py` performs a read-only BSE Sensex auction poll (`getMarketData("FULL")` with LTP fallback; default `--interval-sec 2.0 --until-ist 09:14:45`, or pass `--duration-sec` / `--max-samples`) to audit the `09:00–09:07/09:15 IST` pre-open gap before entry. Never read, print, or touch `.env`, `ANGEL_*`, `data/`, or raw `logs/`.
 
-### Paper-Live Session (Default Validation — Zero Real Orders)
+**Contract rollover & fee schedule:**
+- Lot size: **`20`** qty/lot through `31DEC2026` (`325` ppm BSE txn) → **`25`** qty/lot from **`07JAN2027`** onward (`355` ppm BSE txn effective `2027-01-01`).
+- Holiday-shifted weekly expiries (`BSE_TRADING_HOLIDAYS_2026_2027`):
+  - `2026-03-26` (Thu, Ram Navami) → expiry **Wed `2026-03-25`**
+  - `2026-05-28` (Thu, Bakri Id) → expiry **Wed `2026-05-27`**
+  - `2027-04-14` (Wed, Ambedkar Jayanti) & `2027-04-15` (Thu, Ram Navami) → expiry **Tue `2027-04-13`**
+
+### Opening Paper-Live Play (`09:15 IST` — `₹80–₹100 → Fixed ₹60 LIMIT` + Finalized Sell Side `fe712f3`)
+Zero real orders. Selects symmetric CE/PE in `₹80–₹100`, rests passive `BUY LIMIT` at `₹60`, and applies the finalized sell side (`fe712f3`):
+- **Hard SL on fill:** `-25%` exchange-side `SELL STOPLOSS_LIMIT` (`5%` buffer, `--sl-trigger-basis bid`).
+- **Step-ladder trail:** `+20%→+10%`, `+70%→+50%`, `+120%→+100%` … `+420%→+400%` with dynamic `net_breakeven` auto-lift (`--trail-modify-cooldown-ms 1000`).
+- **Opposite-leg dynamic tighten:** `-10%` monotonic tighten on winner rung (`--loser-tighten-drop-bps 1000`, clamped `>= -25%` hard SL floor; **no `+5%` upper sell**).
+- **Near-`5x` TP:** post-entry-low bid-confirmed TP with `--tp-near-bps 300` (`--close-loser-on-winner-tp` exits open loser).
+
 ```powershell
-tradejack paper-live --refresh-scrip-master --bfo-safe-limits --offset-value 500 --sl-pct 0.50 --stagnation-sec 1800
-```
-Optional dynamic dip-trailing `BUY STOPLOSS_LIMIT` entry:
-```powershell
-tradejack paper-live --refresh-scrip-master --bfo-safe-limits --entry-mode dynamic_buy_stop --offset-value 500 --sl-pct 0.50
-```
-Optional causal 09:20 OR5 move-gate (volatility-regime filter; **not** a standalone profit predictor):
-```powershell
-tradejack paper-live --refresh-scrip-master --bfo-safe-limits --move-gate-csv data/history/sensex_5m.csv --move-gate-threshold-bps 50 --move-gate-cutoff 0.60
+tradejack paper-live --refresh-scrip-master --bfo-safe-limits --entry-mode target_premium_roll --entry-start 09:15:00 --entry-end 09:30:00 --target-min-inr 80 --target-premium-inr 100 --entry-limit-cap-inr 100 --roll-max-limit-inr 100 --roll-trigger-inr 120 --roll-limit-mode fixed_passive --roll-fixed-buy-limit-inr 60 --roll-pair-fill-timeout-sec 120 --roll-max-attempts 3 --sl-pct 0.25 --sl-limit-buffer-bps 500 --tp-multiplier 5.0 --tp-anchor post_entry_low --tp-near-bps 300 --tp-confirm-on-bid --close-loser-on-winner-tp --trail-mode step_ladder --trail-modify-cooldown-ms 1000 --loser-tighten-on-winner-rung --loser-tighten-drop-bps 1000 --sl-trigger-basis bid --move-to-cost-mode net_breakeven
 ```
 
-### Live Session (Explicit Owner Confirmation Required)
+> **Adverse-selection warning (`fixed_passive ₹60`):** If one leg drops `₹90 → ₹60` because of a **directional spot move**, the opposite leg jumps **higher** toward `₹120–₹145` (even `₹171` on `0-DTE`) instead of dropping. Both legs fill at `₹60` **only** on IV crush, range decay, or a sharp two-way reversal — keep `--roll-pair-fill-timeout-sec` (orphan guard) and `--roll-max-attempts` (`max_rolls_per_leg`) active. Note: `--roll-max-combined-inr` gates the live **ask sum** at selection time (do not set it to `120` for an `₹80–₹100` band), `--roll-chase-after-sec > 0` can escalate past `₹60` up to `--roll-max-limit-inr`, and `prefer_lowest_combined=True` favors pairs near the lower end of `[₹80, ₹100]`.
+
+Optional variants:
+- Baseline immediate entry (legacy `-50%` SL + stagnation): `tradejack paper-live --refresh-scrip-master --bfo-safe-limits --offset-value 500 --sl-pct 0.50 --stagnation-sec 1800`
+- Dynamic dip-trailing `BUY STOPLOSS_LIMIT`: `tradejack paper-live --refresh-scrip-master --bfo-safe-limits --entry-mode dynamic_buy_stop --offset-value 500 --sl-pct 0.50`
+- Causal 09:20 OR5 move-gate (volatility-regime filter; **not** a standalone profit predictor): append `--move-gate-csv data/history/sensex_5m.csv --move-gate-threshold-bps 50 --move-gate-cutoff 0.60`
+
+### Honest Fill & `₹10,000` Sizing Reference (Black-76 + Exact Charges)
+
+**Black-76 spot drop vs IV crush for `₹90 → ₹60` (illustrative `F = 80,000`, `r = 6.5%`, `100`-pt strikes):**
+
+| Expiry Horizon | Symmetric Strikes (~`₹90`) | Spot Move to Drop One Leg to `₹60` | Opposite Leg Price at That Spot Move | Flat-Spot IV Crush for Both = `₹60` | Pure Theta (no move/IV) |
+|---|---|---|---|---|---|
+| `5-DTE` (`13%` IV) | `81300 CE ₹91.1` / `78700 PE ₹86.6` | `-250 pts` (CE→`₹60`) / `+225 pts` (PE→`₹60`) | `₹127.5` PE / `₹129.1` CE | `-1.6 pp` CE / `-1.4 pp` PE | `~28h` |
+| `2-DTE` (`14%` IV) | `80700 CE ₹93.1` / `79300 PE ₹91.1` | `-195 pts` (CE→`₹60`) / `+190 pts` (PE→`₹60`) | `₹136.2` PE / `₹137.9` CE | `-2.1 pp` CE / `-2.0 pp` PE | `~14h` |
+| `1-DTE` (`14%` IV) | `80400 CE ₹86.7` / `79600 PE ₹85.8` | `-125 pts` (CE→`₹60`) / `+125 pts` (PE→`₹60`) | `₹120.9` PE / `₹122.3` CE | `-2.1 pp` CE / `-2.0 pp` PE | `~7h` |
+| `0-DTE` (`18%` IV, `6h`) | `80100 CE ₹105.7` / `79900 PE ₹105.5` | `-140 pts` (CE→`₹60`) / `+140 pts` (PE→`₹60`) | `₹171.0` PE / `₹171.4` CE | `-5.8 pp` CE / `-5.7 pp` PE | `~4h` |
+
+**Exact `₹10,000` budget lot sizing (equal CE+PE lots, `200 bps` default buffer = `₹9,800` usable, incl. `₹20/order` brokerage, `1500 ppm` sell STT, `30 ppm` buy stamp, `1 ppm` SEBI, `18%` GST):**
+
+| Entry Band / Fill | `1L/leg` Cash (Dec `20` / Jan `25`) | `1L` Flat RT Chg (`+BE/sh`) | Max Lots ≤ `₹9,800` (Dec `20, 325 ppm`) | Max Lots ≤ `₹9,800` (Jan `25, 355 ppm`) |
+|---|---|---|---|---|
+| `₹41` | `₹1,687.84` / `₹2,098.10` | `₹98.10` (`+₹2.45`) / `₹99.20` (`+₹1.98`) | `5L/leg` (`100q`, `₹8,250.56`; `6L` at `0%` buf = `₹9,891.22`) | `4L/leg` (`100q`, `₹8,250.86`) |
+| `₹53` | `₹2,168.06` / `₹2,698.36` | `₹99.24` (`+₹2.48`) / `₹100.62` (`+₹2.01`) | `4L/leg` (`80q`, `₹8,530.66`) | `3L/leg` (`75q`, `₹8,000.74`) |
+| `₹60` (fill target) | `₹2,448.18` / `₹3,048.52` | `₹99.90` (`+₹2.50`) / `₹101.46` (`+₹2.03`) | `4L/leg` (`80q`, `₹9,651.16`; both `-25%` SL `-₹2,511.92`) | `3L/leg` (`75q`, `₹9,051.20`; both `-25%` SL `-₹2,361.32`) |
+| `₹80` | `₹3,248.50` / `₹4,048.98` | `₹101.72` (`+₹2.54`) / `₹103.84` (`+₹2.08`) | `3L/leg` (`60q`, `₹9,651.16`) | `2L/leg` (`50q`, `₹8,050.78`) |
+| `₹90` | `₹3,648.66` / `₹4,549.18` | `₹102.62` (`+₹2.57`) / `₹104.98` (`+₹2.10`) | `2L/leg` (`40q`, `₹7,250.16`) | `2L/leg` (`50q`, `₹9,051.20`) |
+| `₹100` | `₹4,048.84` / `₹5,049.40` | `₹103.56` (`+₹2.59`) / `₹106.16` (`+₹2.12`) | `2L/leg` (`40q`, `₹8,050.50`) | `1L/leg` (`25q`, `₹5,049.40`) |
+
+*Takeaway:* `1L/leg @ ₹80–₹100` uses `₹3,249–₹5,049` (keeping `~50%–67%` buffer with lower fixed-brokerage % drag than `1L @ ₹41–₹53`), while `₹41–₹53` fits `3–5L/leg` inside `₹10,000`. Always size dynamically from ScripMaster `lot_size` via `tradejack plan-allocation`.
+
+### Live Session (Explicit Same-Session Owner Confirmation Required)
+Never run live without explicit same-session approval of the Parameter Decision Card and verbatim `--confirm-live I_UNDERSTAND_LIVE_ORDERS`:
 ```powershell
 tradejack trade --mode live --confirm-live I_UNDERSTAND_LIVE_ORDERS --refresh-scrip-master --bfo-safe-limits --offset-value 500 --sl-pct 0.50 --stagnation-sec 1800 --lots 1
 ```

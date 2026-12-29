@@ -279,9 +279,10 @@ def _add_roll_args(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument("--roll-max-skew-pts", type=int, default=300)
     cmd.add_argument(
         "--roll-limit-mode",
-        choices=("capped", "step_down", "pct_discount"),
+        choices=("capped", "step_down", "pct_discount", "fixed_passive"),
         default="capped",
     )
+    cmd.add_argument("--roll-fixed-buy-limit-inr", type=float, default=0.0)
     cmd.add_argument("--roll-passive-step-inr", type=float, default=5.0)
     cmd.add_argument("--roll-passive-discount-bps", type=int, default=1000)
     cmd.add_argument(
@@ -698,6 +699,22 @@ def _validate_fy_tag(fy: str) -> str:
     return fy
 
 
+def _validate_fixed_passive_cli_args(args: argparse.Namespace) -> None:
+    val = args.roll_fixed_buy_limit_inr
+    if val < 0:
+        raise ValueError(f"--roll-fixed-buy-limit-inr must be >= 0, got {val}")
+    is_fp = args.entry_mode == "target_premium_roll" and args.roll_limit_mode == "fixed_passive"
+    if val != 0 and not is_fp:
+        raise ValueError(
+            "--roll-fixed-buy-limit-inr requires --entry-mode target_premium_roll "
+            "and --roll-limit-mode fixed_passive"
+        )
+    if is_fp and round(val * 100) < 500:
+        raise ValueError(
+            f"--roll-fixed-buy-limit-inr must be >= Rs 5.00 (min option premium), got {val}"
+        )
+
+
 def _validate_trail_cli_args(args: argparse.Namespace) -> None:
     if args.min_net_profit_inr < 0:
         raise ValueError("--min-net-profit-inr must be >= 0")
@@ -733,6 +750,7 @@ def _validate_session_numeric_args(args: argparse.Namespace) -> None:
         ("--entry-limit-cap-inr", args.entry_limit_cap_inr),
         ("--roll-trigger-inr", args.roll_trigger_inr),
         ("--roll-max-limit-inr", args.roll_max_limit_inr),
+        ("--roll-fixed-buy-limit-inr", args.roll_fixed_buy_limit_inr),
         ("--roll-passive-step-inr", args.roll_passive_step_inr),
         ("--roll-max-match-skew-inr", args.roll_max_match_skew_inr),
         ("--roll-max-combined-inr", args.roll_max_combined_inr),
@@ -750,6 +768,7 @@ def _validate_session_numeric_args(args: argparse.Namespace) -> None:
     if args.duration_sec < 0:
         raise ValueError("--duration-sec must be >= 0")
     _validate_trail_cli_args(args)
+    _validate_fixed_passive_cli_args(args)
     if args.ledger is not None and not args.ledger.strip():
         raise ValueError("--ledger cannot be empty or whitespace")
     if args.state_path is not None and not args.state_path.strip():
@@ -792,6 +811,7 @@ def _build_session_configs(
             max_rolls_per_leg=args.roll_max_attempts,
             max_distance_skew_paise=args.roll_max_skew_pts * 100,
             limit_mode=args.roll_limit_mode,
+            fixed_buy_limit_paise=round(args.roll_fixed_buy_limit_inr * 100),
             passive_step_paise=round(args.roll_passive_step_inr * 100),
             passive_discount_bps=args.roll_passive_discount_bps,
             roll_trigger_mode=args.roll_trigger_mode,

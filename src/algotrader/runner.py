@@ -4176,8 +4176,13 @@ class TradingSessionRunner:
                 ):
                     continue
                 ref_px = q.ask_paise if q.ask_paise > 0 else q_ltp
+                min_ref = (
+                    max(self._cfg.min_option_premium_paise, roll_cfg.fixed_buy_limit_paise + 1)
+                    if roll_cfg.limit_mode == "fixed_passive"
+                    else self._cfg.min_option_premium_paise
+                )
                 if q_ltp < self._cfg.min_option_premium_paise or not (
-                    self._cfg.min_option_premium_paise <= ref_px <= roll_cfg.entry_limit_cap_paise
+                    min_ref <= ref_px <= roll_cfg.entry_limit_cap_paise
                 ):
                     continue
                 if not SensexScripMaster._is_spread_acceptable(
@@ -4196,6 +4201,7 @@ class TradingSessionRunner:
                 prefer_lowest_combined=roll_cfg.prefer_lowest_combined,
                 max_combined_paise=roll_cfg.max_combined_per_share_paise,
                 bid_ask_by_token=bid_ask_map,
+                strict_band=(roll_cfg.limit_mode == "fixed_passive"),
             )
         return self._master.select_balanced_strangle_contracts(
             expiry=expiry,
@@ -4325,6 +4331,8 @@ class TradingSessionRunner:
             and roll_cfg is not None
             and (roll_cfg.max_rolls_per_leg > 0 or roll_cfg.chase_after_sec > 0)
         ):
+            if roll_cfg.limit_mode == "fixed_passive" and roll_cfg.chase_after_sec == 0:
+                return ce_px, pe_px
             hi = roll_cfg.roll_max_buy_limit_paise
             return max(ce_px, hi), max(pe_px, hi)
         return ce_px, pe_px

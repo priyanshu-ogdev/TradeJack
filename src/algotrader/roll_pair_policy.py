@@ -93,7 +93,7 @@ def should_reanchor_down(
     """Return a strictly lower passive BUY LIMIT when ask fell while remaining above resting bid."""
     if (
         cfg.reanchor_down_bps <= 0
-        or cfg.limit_mode == "capped"
+        or cfg.limit_mode in ("capped", "fixed_passive")
         or watch.target_phase is RollTargetPhase.CHASE_MARKETABLE
         or watch.initial_ref_paise <= 0
         or ref_px <= 0
