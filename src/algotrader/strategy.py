@@ -594,12 +594,61 @@ class StrangleEngine:
 
         ce_leg = state.ce_leg
         if ce_leg is not None and ce_leg.contract.token == tick.token:
-            return self._apply_leg_tick(state, OptionType.CE, ce_leg, state.pe_leg, tick)
+            next_state, leg_ints = self._apply_leg_tick(
+                state, OptionType.CE, ce_leg, state.pe_leg, tick
+            )
+            if leg_ints:
+                return next_state, leg_ints
+            return self._maybe_combined_sl_or_max_hold(next_state, tick.ts_ns)
 
         pe_leg = state.pe_leg
         if pe_leg is not None and pe_leg.contract.token == tick.token:
-            return self._apply_leg_tick(state, OptionType.PE, pe_leg, ce_leg, tick)
+            next_state, leg_ints = self._apply_leg_tick(state, OptionType.PE, pe_leg, ce_leg, tick)
+            if leg_ints:
+                return next_state, leg_ints
+            return self._maybe_combined_sl_or_max_hold(next_state, tick.ts_ns)
 
+        return state, ()
+
+    def _maybe_combined_sl_or_max_hold(
+        self,
+        state: StrangleState,
+        now_ns: int,
+    ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
+        """Enforce comb50_no_r1 combined-strangle MTM stop and max-hold timeout."""
+        if state.phase is not StranglePhase.ACTIVE_BOTH:
+            return state, ()
+        comb_sl = self._cfg.combined_sl_pct
+        max_hold_sec = self._cfg.max_hold_sec
+        if comb_sl is None and max_hold_sec is None:
+            return state, ()
+        if (
+            max_hold_sec is not None
+            and state.entry_ts_ns > 0
+            and now_ns >= state.entry_ts_ns
+            and (now_ns - state.entry_ts_ns) >= max_hold_sec * 1_000_000_000
+        ):
+            return self.force_squareoff(state, ExitReason.MAX_HOLD_EXIT, now_ns=now_ns)
+        if comb_sl is None:
+            return state, ()
+        ce_leg, pe_leg = state.ce_leg, state.pe_leg
+        if ce_leg is None or pe_leg is None:
+            return state, ()
+        if ce_leg.status is not LegStatus.OPEN or pe_leg.status is not LegStatus.OPEN:
+            return state, ()
+        entry_cost = ce_leg.entry_price_paise * ce_leg.qty + pe_leg.entry_price_paise * pe_leg.qty
+        if entry_cost <= 0:
+            return state, ()
+        ce_bid = self._last_bid_by_token.get(ce_leg.contract.token, 0)
+        pe_bid = self._last_bid_by_token.get(pe_leg.contract.token, 0)
+        ce_px = ce_bid if ce_bid > 0 else self._fresh_ltp(ce_leg.contract.token, now_ns)
+        pe_px = pe_bid if pe_bid > 0 else self._fresh_ltp(pe_leg.contract.token, now_ns)
+        if ce_px <= 0 or pe_px <= 0:
+            return state, ()
+        cur_val = ce_px * ce_leg.qty + pe_px * pe_leg.qty
+        sl_bps = round(comb_sl * 10_000)
+        if cur_val * 10_000 <= entry_cost * (10_000 - sl_bps):
+            return self.force_squareoff(state, ExitReason.COMBINED_SL, now_ns=now_ns)
         return state, ()
 
     def on_spot_tick(
@@ -698,7 +747,8 @@ class StrangleEngine:
             )
             intents = intents + sib_intents
         elif (
-            self._cfg.loser_tighten_on_winner_rung
+            self._cfg.exit_profile != "comb50_no_r1"
+            and self._cfg.loser_tighten_on_winner_rung
             and new_leg.trail_active
             and not leg.trail_active
             and sibling is not None
@@ -1009,6 +1059,8 @@ class StrangleEngine:
             if tracked.sl_breached_ts_ns >= 0 and can_clear_breach
             else tracked
         )
+        if self._cfg.exit_profile == "comb50_no_r1":
+            return cleared, ()
         ref_top = self._sl_modify_ref_top(ltp_paise, bid_paise, is_rest_fallback=is_rest_fallback)
         if cleared.loser_tighten_active and not cleared.trail_active:
             cleared, tighten_ints = self._maybe_tighten_loser(

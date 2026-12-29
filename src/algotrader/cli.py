@@ -66,6 +66,11 @@ from algotrader.move_gate_eval import (
     compute_slice_eval,
     evaluate_lognormal_aci_intervals,
 )
+from algotrader.move_gate_intraday import (
+    DEFAULT_INTRADAY_THRESHOLD_BPS,
+    fit_and_eval_intraday_model,
+    save_intraday_model,
+)
 from algotrader.paper_sim import PaperSimConfig
 from algotrader.premium_roll import TargetPremiumRollConfig
 from algotrader.risk_guard import (
@@ -94,6 +99,7 @@ from algotrader.vix_features import (
 )
 
 _SENSEX_BSE_CM_TOKEN = "99919000"  # noqa: S105
+_INDIA_VIX_NSE_TOKEN = "99926017"  # noqa: S105
 _LIVE_CONFIRM_TOKEN = "I_UNDERSTAND_LIVE_ORDERS"  # noqa: S105
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _MARKET_PREOPEN_CONNECT_SEC = 9 * 3600 + 14 * 60 + 30
@@ -228,6 +234,7 @@ def _add_session_args(cmd: argparse.ArgumentParser, *, include_mode: bool) -> No
         default=None,
         help="Optional append-only public ML feature store dir (e.g. data/ml_store)",
     )
+    _add_intraday_and_stage2_args(cmd)
     cmd.add_argument(
         "--move-gate-threshold-bps",
         type=int,
@@ -479,7 +486,76 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     _add_move_gate_subparser(sub)
+    _add_move_gate_2h_subparser(sub)
     return parser
+
+
+def _add_intraday_and_stage2_args(cmd: argparse.ArgumentParser) -> None:
+    cmd.add_argument(
+        "--intraday-gate-model",
+        default=None,
+        help="Optional JSON model exported by tradejack move-gate-2h",
+    )
+    cmd.add_argument(
+        "--intraday-gate-mode",
+        choices=("off", "shadow", "enforce"),
+        default="off",
+        help="Sensex anytime-2h BarrierPrior gate mode (default off)",
+    )
+    cmd.add_argument("--intraday-gate-cutoff", type=float, default=None)
+    cmd.add_argument(
+        "--stage2-gate-mode",
+        choices=("off", "shadow", "enforce"),
+        default="off",
+        help="Sensex mode=3 VRP/GEX physics gate mode (default off)",
+    )
+    cmd.add_argument("--stage2-max-dte", type=int, default=1)
+    cmd.add_argument("--stage2-min-vrp-ratio", type=float, default=1.15)
+    cmd.add_argument("--stage2-max-spread-pct", type=float, default=0.025)
+    cmd.add_argument(
+        "--enable-live-vix",
+        action="store_true",
+        help="Subscribe isolated NSE INDIA VIX (99926017) for Sensex kappa/VRP parity",
+    )
+
+
+def _add_move_gate_2h_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    mg2 = sub.add_parser(
+        "move-gate-2h",
+        help="Train/evaluate pure-stdlib Sensex anytime-2h BarrierPrior + EWMA model",
+    )
+    mg2.add_argument("--csv", default="data/history/sensex_5m.csv", help="5m Sensex CSV path")
+    mg2.add_argument(
+        "--vix-csv", default="data/history/india_vix_5m.csv", help="5m India VIX CSV path"
+    )
+    mg2.add_argument("--threshold-bps", type=float, default=DEFAULT_INTRADAY_THRESHOLD_BPS)
+    mg2.add_argument("--cutoff", type=float, default=0.50)
+    mg2.add_argument("--test-start", default="2025-07-01", help="OOS test start YYYY-MM-DD")
+    mg2.add_argument("--out", default=None, help="Optional JSON path to save fitted model")
+
+
+def _run_move_gate_2h(args: argparse.Namespace) -> int:
+    model, summary = fit_and_eval_intraday_model(
+        args.csv,
+        args.vix_csv,
+        threshold_bps=args.threshold_bps,
+        cutoff=args.cutoff,
+        test_start=date.fromisoformat(args.test_start),
+    )
+    print(
+        f"sensex_2h_barrier train_days={model.train_days} train_rows={model.train_rows} "
+        f"train_end={model.train_end_date} kappa={summary.barrier_kappa:.3f} "
+        f"test_days={summary.test_days} test_rows={summary.test_rows} "
+        f"pos={summary.pos_rate:.2%} mean_p={summary.mean_pred:.4f} "
+        f"mean_p_ewma={summary.mean_pred_ewma:.4f} auc={summary.auc:.4f} "
+        f"ll={summary.logloss:.4f} br={summary.brier:.4f} "
+        f"ll_ewma={summary.logloss_ewma:.4f} br_ewma={summary.brier_ewma:.4f} "
+        f"rev={summary.reversal_rate:.2%}"
+    )
+    if args.out:
+        saved = save_intraday_model(model, args.out)
+        print(f"saved_model={saved}")
+    return 0
 
 
 def _add_move_gate_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -538,6 +614,14 @@ def _add_strategy_args(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument("--tp-confirm-on-bid", action="store_true")
     cmd.add_argument("--close-loser-on-winner-tp", action="store_true")
     cmd.add_argument("--trail-mode", choices=("continuous", "step_ladder"), default="continuous")
+    cmd.add_argument(
+        "--exit-profile",
+        choices=("leg_default", "comb50_no_r1"),
+        default="leg_default",
+        help="Exit profile: leg_default (current) or comb50_no_r1 (-50% comb SL, no R1 clip)",
+    )
+    cmd.add_argument("--combined-sl-pct", type=float, default=None)
+    cmd.add_argument("--max-hold-sec", type=int, default=None)
     cmd.add_argument("--trail-activate-pct", type=float, default=None)
     cmd.add_argument("--trail-activation-mode", choices=("pct", "net_breakeven"), default="pct")
     cmd.add_argument("--min-net-profit-inr", type=float, default=0.0)
@@ -943,6 +1027,9 @@ def _build_session_configs(
         tp_confirm_on_bid=args.tp_confirm_on_bid,
         close_loser_on_winner_tp=args.close_loser_on_winner_tp,
         trail_mode=args.trail_mode,
+        exit_profile=args.exit_profile,
+        combined_sl_pct=args.combined_sl_pct,
+        max_hold_sec=args.max_hold_sec,
         trail_activate_pct=args.trail_activate_pct,
         trail_activation_mode=args.trail_activation_mode,
         min_net_profit_paise=round(args.min_net_profit_inr * 100),
@@ -1122,7 +1209,17 @@ def _run_session_loop(
     spot_paise = _fetch_ltp_with_retry(live_feed, "BSE", "SENSEX", _SENSEX_BSE_CM_TOKEN, stop_event)
     bfo_tokens = _build_ws_token_list(master, exp, spot_paise, args, runner)
     # Depth travels inside Tick for race-free consumer-thread paper matching.
-    live_feed.start_websocket(bfo_tokens, runner.tick_queue, _now_ist_sec, _SENSEX_BSE_CM_TOKEN)
+    if args.enable_live_vix:
+        live_feed.start_websocket(
+            bfo_tokens,
+            runner.tick_queue,
+            _now_ist_sec,
+            _SENSEX_BSE_CM_TOKEN,
+            nse_vix_token=_INDIA_VIX_NSE_TOKEN,
+            vix_callback=runner.record_vix_tick,
+        )
+    else:
+        live_feed.start_websocket(bfo_tokens, runner.tick_queue, _now_ist_sec, _SENSEX_BSE_CM_TOKEN)
     deadline = time.monotonic() + args.duration_sec if args.duration_sec > 0 else None
     while not stop_event.is_set() and (deadline is None or time.monotonic() < deadline):
         now_s = _now_ist_sec()
@@ -1247,6 +1344,14 @@ def _run_session(args: argparse.Namespace, *, mode: str) -> int:
             move_gate=mg_cfg,
             market_data_client=live_feed,
             ml_store_dir=args.ml_store_dir,
+            intraday_gate_model_path=args.intraday_gate_model,
+            intraday_gate_mode=args.intraday_gate_mode,
+            intraday_gate_cutoff=args.intraday_gate_cutoff,
+            stage2_gate_mode=args.stage2_gate_mode,
+            stage2_max_dte=args.stage2_max_dte,
+            stage2_min_vrp_ratio=args.stage2_min_vrp_ratio,
+            stage2_max_spread_pct=args.stage2_max_spread_pct,
+            enable_live_vix=args.enable_live_vix,
         ),
         master,
         exec_broker,
@@ -1607,6 +1712,9 @@ def _run_backtest_cmd(args: argparse.Namespace) -> int:
         tp_confirm_on_bid=args.tp_confirm_on_bid,
         close_loser_on_winner_tp=args.close_loser_on_winner_tp,
         trail_mode=args.trail_mode,
+        exit_profile=args.exit_profile,
+        combined_sl_pct=args.combined_sl_pct,
+        max_hold_sec=args.max_hold_sec,
         trail_activate_pct=args.trail_activate_pct,
         trail_activation_mode=args.trail_activation_mode,
         min_net_profit_paise=round(args.min_net_profit_inr * 100),
@@ -1657,6 +1765,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "status": _run_status,
         "plan-allocation": _run_plan_allocation,
         "move-gate": _run_move_gate,
+        "move-gate-2h": _run_move_gate_2h,
         "tax-report": _run_tax_report,
         "backtest": _run_backtest_cmd,
         "sweep": _run_sweep_cmd,

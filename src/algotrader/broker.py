@@ -2181,6 +2181,9 @@ class SmartAPIBroker:
         depth_callback: (
             Callable[[str, tuple[DepthLevel, ...], tuple[DepthLevel, ...]], None] | None
         ) = None,
+        *,
+        nse_vix_token: str | None = None,
+        vix_callback: Callable[[Tick], None] | None = None,
     ) -> None:
         """Pump SmartWebSocketV2 ticks & embedded 5-level depth into consumer."""
         with self._ws_lock:
@@ -2198,6 +2201,8 @@ class SmartAPIBroker:
         token_list: list[dict[str, object]] = [{"exchangeType": 4, "tokens": list(bfo_tokens)}]
         if bse_cm_spot_token:
             token_list.append({"exchangeType": 3, "tokens": [bse_cm_spot_token]})
+        if nse_vix_token:
+            token_list.append({"exchangeType": 1, "tokens": [nse_vix_token]})
         with self._ws_lock:
             self._ws_token_list = token_list
             self._ws_last_msg_ns = 0
@@ -2207,12 +2212,41 @@ class SmartAPIBroker:
             self._ws_last_option_activity_ns = time.monotonic_ns()
             thread = threading.Thread(
                 target=self._run_ws_loop,
-                args=(ws_cls, token_list, tick_queue, ist_sec_provider, depth_callback),
+                args=(
+                    ws_cls,
+                    token_list,
+                    tick_queue,
+                    ist_sec_provider,
+                    depth_callback,
+                    nse_vix_token,
+                    vix_callback,
+                ),
                 name="smartapi-ws",
                 daemon=True,
             )
             self._ws_thread = thread
         thread.start()
+
+    @staticmethod
+    def _extract_ws_tokens_by_exchange(
+        token_list: Sequence[Mapping[str, object]],
+    ) -> tuple[list[str], list[str], list[str]]:
+        bfo: list[str] = []
+        spot: list[str] = []
+        nse: list[str] = []
+        for entry in token_list:
+            raw = entry.get("tokens")
+            if not isinstance(raw, list):
+                continue
+            exch = entry.get("exchangeType")
+            toks = [str(t) for t in raw]
+            if exch == 4:
+                bfo = toks
+            elif exch == 3:
+                spot = toks
+            elif exch == 1:
+                nse = toks
+        return bfo, spot, nse
 
     def set_subscriptions(
         self,
@@ -2221,19 +2255,13 @@ class SmartAPIBroker:
     ) -> None:
         """Merge additional BFO tokens into active WS subscriptions without dropping open legs."""
         with self._ws_lock:
-            existing_bfo: list[str] = []
-            existing_spot: list[str] = []
-            for entry in self._ws_token_list:
-                raw = entry.get("tokens")
-                if not isinstance(raw, list):
-                    continue
-                if entry.get("exchangeType") == 4:
-                    existing_bfo = [str(t) for t in raw]
-                elif entry.get("exchangeType") == 3:
-                    existing_spot = [str(t) for t in raw]
+            existing_bfo, existing_spot, existing_nse = self._extract_ws_tokens_by_exchange(
+                self._ws_token_list
+            )
             added_bfo = [t for t in dict.fromkeys(bfo_tokens) if t and t not in existing_bfo]
-            merged = [*existing_bfo, *added_bfo]
-            new_list: list[dict[str, object]] = [{"exchangeType": 4, "tokens": merged}]
+            new_list: list[dict[str, object]] = [
+                {"exchangeType": 4, "tokens": [*existing_bfo, *added_bfo]}
+            ]
             added_spot = (
                 [bse_cm_spot_token]
                 if (bse_cm_spot_token and bse_cm_spot_token not in existing_spot)
@@ -2242,6 +2270,8 @@ class SmartAPIBroker:
             spot_toks = [bse_cm_spot_token] if bse_cm_spot_token else existing_spot
             if spot_toks:
                 new_list.append({"exchangeType": 3, "tokens": spot_toks})
+            if existing_nse:
+                new_list.append({"exchangeType": 1, "tokens": existing_nse})
             delta_list: list[dict[str, object]] = []
             if added_bfo:
                 delta_list.append({"exchangeType": 4, "tokens": added_bfo})
@@ -2394,6 +2424,8 @@ class SmartAPIBroker:
         depth_callback: (
             Callable[[str, tuple[DepthLevel, ...], tuple[DepthLevel, ...]], None] | None
         ),
+        nse_vix_token: str | None = None,
+        vix_callback: Callable[[Tick], None] | None = None,
     ) -> None:
         try:
             if not isinstance(msg, Mapping) or self._ws_stop.is_set():
@@ -2401,6 +2433,14 @@ class SmartAPIBroker:
             now_ns = time.monotonic_ns()
             with self._ws_lock:
                 self._ws_last_msg_ns = now_ns
+            exch_str = str(msg.get("exchange_type") or "")
+            raw_tok = str(msg.get("token") or "").strip().strip('"')
+            is_vix = exch_str == "1" or (nse_vix_token is not None and raw_tok == nse_vix_token)
+            if is_vix:
+                vix_tick = parse_ws_quote(msg, now_ns, ist_sec_provider())
+                if vix_tick is not None and vix_callback is not None and not self._ws_stop.is_set():
+                    vix_callback(vix_tick)
+                return
             if depth_callback is not None:
                 depth = extract_ws_depth(msg)
                 if depth is not None:
@@ -2409,7 +2449,7 @@ class SmartAPIBroker:
             if tick is not None and not self._ws_stop.is_set():
                 with self._ws_lock:
                     self._ws_last_tick_ns = now_ns
-                    if str(msg.get("exchange_type") or "") == "3" or tick.token == "99919000":  # noqa: S105
+                    if exch_str == "3" or tick.token == "99919000":  # noqa: S105
                         self._ws_last_spot_tick_ns = now_ns
                     else:
                         self._ws_last_option_tick_ns = now_ns
@@ -2493,12 +2533,21 @@ class SmartAPIBroker:
         depth_callback: (
             Callable[[str, tuple[DepthLevel, ...], tuple[DepthLevel, ...]], None] | None
         ) = None,
+        nse_vix_token: str | None = None,
+        vix_callback: Callable[[Tick], None] | None = None,
     ) -> None:
         backoff = self._cfg.ws_reconnect_base_sec
         ever_opened = False
 
         def _on_data(_ws: object, msg: Mapping[str, object]) -> None:
-            self._handle_ws_message(msg, tick_queue, ist_sec_provider, depth_callback)
+            self._handle_ws_message(
+                msg,
+                tick_queue,
+                ist_sec_provider,
+                depth_callback,
+                nse_vix_token=nse_vix_token,
+                vix_callback=vix_callback,
+            )
 
         while not self._ws_stop.is_set():
             self._maybe_refresh_ws_session()

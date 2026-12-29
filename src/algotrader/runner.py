@@ -4,7 +4,9 @@ import logging
 import math
 import queue
 import secrets
+import threading
 import time
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
@@ -28,9 +30,20 @@ from algotrader.dynamic_pair import (
     PairStatus,
     _derive_status,
 )
+from algotrader.intraday_bars import (
+    IntradayFeatureSnapshot,
+    IntradayGateState,
+    IntradayGateStateMachine,
+    SensexIntradayBars,
+)
 from algotrader.ledger import LedgerMode, TradeLedger
 from algotrader.limit_ladder import resolve_reference_price_paise, select_ladder_price_paise
-from algotrader.ml_store import MarketDailyRecord, MlFeatureStore, TradeOutcomeRecord
+from algotrader.ml_store import (
+    MarketDailyRecord,
+    MlFeatureStore,
+    SensexMode3SnapshotRecord,
+    TradeOutcomeRecord,
+)
 from algotrader.models import (
     EntryQuotes,
     ExitReason,
@@ -61,6 +74,13 @@ from algotrader.move_gate import (
     load_5m_bars_csv,
     prepare_live_move_gate,
     score_prepared_gate,
+)
+from algotrader.move_gate_intraday import (
+    IntradayBarrierModel,
+    IntradayEwmaState,
+    IntradayGateDecision,
+    load_intraday_model,
+    score_intraday_bar,
 )
 from algotrader.premium_roll import (
     JointDipState,
@@ -94,6 +114,12 @@ from algotrader.sizing import (
     allocate_strangle_lots,
     compute_total_buy_cost_paise,
     compute_total_sell_cost_paise,
+)
+from algotrader.stage2_gate import (
+    SensexLegSnapshot,
+    SensexWallTracker,
+    Stage2GateDecision,
+    evaluate_stage2_gate,
 )
 from algotrader.state_store import JsonStateStore, reconcile_with_broker_snapshot
 from algotrader.strategy import _BLOCKING_EXIT_REASONS, StrangleEngine, _compute_phase
@@ -197,6 +223,14 @@ class SessionConfig:
     move_gate: MoveGateConfig | None = None
     market_data_client: object | None = None
     ml_store_dir: str | None = None
+    intraday_gate_model_path: str | None = None
+    intraday_gate_mode: Literal["off", "shadow", "enforce"] = "off"
+    intraday_gate_cutoff: float | None = None
+    stage2_gate_mode: Literal["off", "shadow", "enforce"] = "off"
+    stage2_max_dte: int = 1
+    stage2_min_vrp_ratio: float = 1.15
+    stage2_max_spread_pct: float = 0.025
+    enable_live_vix: bool = False
 
 
 class TradingSessionRunner:
@@ -241,6 +275,7 @@ class TradingSessionRunner:
         self._ml_store = (
             MlFeatureStore(session_config.ml_store_dir) if session_config.ml_store_dir else None
         )
+        self._init_intraday_components(session_config)
         self._risk = DailyRiskGuard(session_config.risk)
         self._engine = StrangleEngine(session_config.strategy, effective_costs)
         self._queue: queue.SimpleQueue[Tick] = queue.SimpleQueue()
@@ -4124,6 +4159,7 @@ class TradingSessionRunner:
 
         if tick.token == self._spot_token:
             self._record_spot_for_or5(tick)
+            self._update_intraday_analytics(tick)
             self._state, spot_intents = self._engine.on_spot_tick(self._state, tick)
             if spot_intents:
                 self._dispatch_resilient(self._state, spot_intents, tick.ts_ns)
@@ -4323,26 +4359,27 @@ class TradingSessionRunner:
             max_spread_bps=self._cfg.max_bid_ask_spread_bps,
         )
 
+    def _fresh_entry_quote_maps(
+        self, ts_ns: int
+    ) -> tuple[dict[str, int], dict[str, tuple[int, int]]]:
+        ltp_map: dict[str, int] = {}
+        bid_ask_map: dict[str, tuple[int, int]] = {}
+        for tok, q in self._quotes.items():
+            if self._is_quote_stale(ts_ns, q.ts_ns):
+                continue
+            if q.ltp_paise > 0:
+                ltp_map[tok] = q.ltp_paise
+            if q.bid_paise > 0 and q.ask_paise > 0:
+                bid_ask_map[tok] = (q.bid_paise, q.ask_paise)
+        return ltp_map, bid_ask_map
+
     def _try_build_spot_entry(self, tick: Tick) -> tuple[OrderIntent, ...]:
         expiry = self._master.select_expiry(self._trade_date, self._cfg.min_dte, self._cfg.max_dte)
-        ltp_map = {
-            tok: q.ltp_paise
-            for tok, q in self._quotes.items()
-            if not self._is_quote_stale(tick.ts_ns, q.ts_ns) and q.ltp_paise > 0
-        }
-        bid_ask_map = {
-            tok: (q.bid_paise, q.ask_paise)
-            for tok, q in self._quotes.items()
-            if not self._is_quote_stale(tick.ts_ns, q.ts_ns) and q.bid_paise > 0 and q.ask_paise > 0
-        }
+        ltp_map, bid_ask_map = self._fresh_entry_quote_maps(tick.ts_ns)
         ce, pe = self._select_entry_pair(expiry, tick, ltp_map, bid_ask_map)
         ce_q = self._quotes.get(ce.token)
         pe_q = self._quotes.get(pe.token)
-        if ce_q is None or pe_q is None or ce_q.ltp_paise <= 0 or pe_q.ltp_paise <= 0:
-            return ()
-        if self._is_quote_stale(tick.ts_ns, ce_q.ts_ns) or self._is_quote_stale(
-            tick.ts_ns, pe_q.ts_ns
-        ):
+        if ce_q is None or pe_q is None or ce_q.token not in ltp_map or pe_q.token not in ltp_map:
             return ()
 
         ce_px = self._effective_entry_buy_px(ce_q, ce.tick_size_paise)
@@ -4355,6 +4392,8 @@ class TradingSessionRunner:
         lots = self._resolve_entry_lots(ce, pe, ce_res_px, pe_res_px)
         if lots <= 0:
             self._joint_dip = JointDipState()
+            return ()
+        if not self._check_intraday_and_stage2(ce, pe, ce_q, pe_q, lots, tick):
             return ()
         ce_prem, ce_chg = compute_total_buy_cost_paise(
             lots * ce.lot_size, ce_res_px, ce.lot_size, ce.freeze_qty, self._costs
@@ -4460,6 +4499,282 @@ class TradingSessionRunner:
             return max(ce_px, hi), max(pe_px, hi)
         return ce_px, pe_px
 
+    def _init_intraday_components(self, session_config: SessionConfig) -> None:
+        self._intraday_gate_mode = session_config.intraday_gate_mode
+        self._intraday_gate_cutoff = session_config.intraday_gate_cutoff
+        self._intraday_gate_model: IntradayBarrierModel | None = (
+            load_intraday_model(session_config.intraday_gate_model_path)
+            if session_config.intraday_gate_model_path
+            else None
+        )
+        self._intraday_ewma = IntradayEwmaState()
+        self._intraday_bars = SensexIntradayBars(session_config.trade_date)
+        self._intraday_sm = IntradayGateStateMachine(
+            cooldown_sec=7200, max_trades_per_day=session_config.risk.max_trades_per_day
+        )
+        self._intraday_sm_state = IntradayGateState()
+        self._last_intraday_decision: IntradayGateDecision | None = None
+        self._stage2_mode = session_config.stage2_gate_mode
+        self._stage2_max_dte = session_config.stage2_max_dte
+        self._stage2_min_vrp_ratio = session_config.stage2_min_vrp_ratio
+        self._stage2_max_spread_pct = session_config.stage2_max_spread_pct
+        self._wall_tracker = SensexWallTracker()
+        self._last_stage2_decision: Stage2GateDecision | None = None
+        self._vix_lock = threading.Lock()
+        self._vix_history: deque[tuple[int, float]] = deque(maxlen=240)
+        self._latest_vix_level = 0.0
+        self._last_mode3_log_min = -1
+
+    def record_vix_tick(self, tick: Tick) -> None:
+        """Thread-safe handler for isolated NSE INDIA VIX (99926017) ticks."""
+        if tick.ltp_paise <= 0:
+            return
+        level = tick.ltp_paise / 100.0
+        with self._vix_lock:
+            self._latest_vix_level = level
+            self._vix_history.append((tick.ist_sec_of_day, level))
+
+    def _vix_features(self, now_sec: int) -> tuple[float, float, float]:
+        with self._vix_lock:
+            level = self._latest_vix_level
+            hist = list(self._vix_history)
+        if level <= 0.5 or not hist:
+            return 0.0, 0.0, 0.0
+
+        def _ago(delta_sec: int) -> float:
+            cutoff = now_sec - delta_sec
+            ref = 0.0
+            for ts_s, val in hist:
+                if ts_s <= cutoff:
+                    ref = val
+            return math.log(max(level, 0.5) / max(ref, 0.5)) * 100.0 if ref > 0.5 else 0.0
+
+        return level, _ago(900), _ago(3600)
+
+    def _leg_snapshot(self, contract: OptionContract, q: Tick) -> SensexLegSnapshot:
+        return SensexLegSnapshot(
+            option_type=contract.option_type,
+            strike_inr=contract.strike_paise / 100.0,
+            ltp_paise=q.ltp_paise,
+            bid_paise=q.bid_paise,
+            ask_paise=q.ask_paise,
+            open_interest=q.open_interest,
+            volume=q.volume,
+            vwap_paise=q.vwap_paise,
+            depth5_bid_qty=sum(lvl.qty for lvl in q.bids),
+            depth5_ask_qty=sum(lvl.qty for lvl in q.asks),
+        )
+
+    def _update_intraday_analytics(self, tick: Tick) -> None:
+        if tick.ltp_paise <= 0:
+            return
+        self._intraday_sm_state = self._intraday_sm.on_tick(
+            self._intraday_sm_state, tick.ist_sec_of_day
+        )
+        done_1m, done_5m = self._intraday_bars.ingest_spot_tick(
+            tick.ltp_paise / 100.0, tick.ist_sec_of_day
+        )
+        if done_5m is not None:
+            self._score_intraday_snapshot(done_5m, tick.ist_sec_of_day)
+        if done_1m is not None and self._ml_store is not None:
+            self._maybe_log_mode3_snapshot(tick, done_1m.bucket_min)
+
+    def _score_intraday_snapshot(self, snap: IntradayFeatureSnapshot, now_sec: int) -> None:
+        if self._intraday_gate_mode == "off" or self._intraday_gate_model is None:
+            return
+        vix_lvl, v15, v1h = self._vix_features(now_sec)
+        try:
+            dec = score_intraday_bar(
+                self._intraday_gate_model,
+                snap,
+                self._trade_date,
+                vix_level=vix_lvl,
+                vix_chg_15m=v15,
+                vix_chg_1h=v1h,
+                ewma_state=self._intraday_ewma,
+                cutoff=self._intraday_gate_cutoff,
+            )
+        except (ValueError, OverflowError, ZeroDivisionError) as exc:
+            logger.warning("Intraday 2h gate scoring failed: %s", exc)
+            return
+        self._last_intraday_decision = dec
+        logger.info(
+            "intraday_2h_gate mode=%s allow=%s p=%.3f p0=%.3f sigma_2h=%.1fbps "
+            "bias=%+.3f reason=%s er15=%.2f vr5=%.2f",
+            self._intraday_gate_mode,
+            dec.allow_trade,
+            dec.p_move,
+            dec.p_barrier_prior,
+            dec.sigma_2h_pred_bps,
+            dec.ewma_bias,
+            dec.reason,
+            snap.shadow_1m.er_15m,
+            snap.shadow_1m.vr_5m,
+        )
+
+    def _eval_stage2_for_pair(
+        self,
+        ce: OptionContract,
+        pe: OptionContract,
+        ce_q: Tick,
+        pe_q: Tick,
+        qty_per_leg: int,
+        spot_tick: Tick,
+    ) -> Stage2GateDecision:
+        try:
+            exp_d = date.fromisoformat(ce.expiry)
+            cal_dte = max(0, (exp_d - self._trade_date).days)
+        except ValueError:
+            cal_dte = 0
+        rem_hr = max(0.5, (15 * 3600 + 30 * 60 - spot_tick.ist_sec_of_day) / 3600.0)
+        t_years = (cal_dte * 24.0 + rem_hr) / (365.0 * 24.0)
+        ce_snap = self._leg_snapshot(ce, ce_q)
+        pe_snap = self._leg_snapshot(pe, pe_q)
+        spot_inr = spot_tick.ltp_paise / 100.0
+        wall = self._wall_tracker.update(
+            spot_tick.ist_sec_of_day, spot_inr, (ce_snap, pe_snap), t_years
+        )
+        vix_lvl, _, _ = self._vix_features(spot_tick.ist_sec_of_day)
+        sigma_2h = (
+            self._last_intraday_decision.sigma_2h_pred_bps
+            if self._last_intraday_decision is not None
+            else (
+                self._gate_decision.expected_excursion_bps
+                if self._gate_decision is not None
+                else 0.0
+            )
+        )
+        return evaluate_stage2_gate(
+            spot_inr=spot_inr,
+            ce_leg=ce_snap,
+            pe_leg=pe_snap,
+            t_years=t_years,
+            dte=cal_dte,
+            qty_per_leg=max(qty_per_leg, ce.lot_size),
+            costs=self._costs,
+            sigma_2h_pred_bps=sigma_2h,
+            vix_level=vix_lvl,
+            wall=wall,
+            max_dte=self._stage2_max_dte,
+            min_vrp_ratio=self._stage2_min_vrp_ratio,
+            max_spread_pct=self._stage2_max_spread_pct,
+        )
+
+    def _check_intraday_and_stage2(
+        self,
+        ce: OptionContract,
+        pe: OptionContract,
+        ce_q: Tick,
+        pe_q: Tick,
+        lots: int,
+        spot_tick: Tick,
+    ) -> bool:
+        if self._intraday_gate_mode == "enforce":
+            dec = self._last_intraday_decision
+            if dec is None or not dec.allow_trade:
+                return False
+            if not self._intraday_sm.can_enter(self._intraday_sm_state, spot_tick.ist_sec_of_day):
+                return False
+        if self._stage2_mode == "off":
+            return True
+        s2 = self._eval_stage2_for_pair(ce, pe, ce_q, pe_q, lots * ce.lot_size, spot_tick)
+        self._last_stage2_decision = s2
+        logger.info(
+            "stage2_gate mode=%s allow=%s reason=%s vrp=%.2f spread=%.3f "
+            "kappa_ce=%.2f kappa_pe=%.2f pin=%s unpin=%s cost_inr=%.2f",
+            self._stage2_mode,
+            s2.allow_trade,
+            s2.reason,
+            s2.vrp_ratio,
+            s2.spread_pct,
+            s2.kappa_ce,
+            s2.kappa_pe,
+            s2.pin_veto,
+            s2.unpin_squeeze,
+            s2.live_cost_paise / 100.0,
+        )
+        return True if self._stage2_mode == "shadow" else s2.allow_trade
+
+    def _maybe_log_mode3_snapshot(self, spot_tick: Tick, bucket_min: int) -> None:
+        if self._ml_store is None or bucket_min == self._last_mode3_log_min:
+            return
+        self._last_mode3_log_min = bucket_min
+        ce_leg, pe_leg = self._state.ce_leg, self._state.pe_leg
+        ce_c = ce_leg.contract if ce_leg is not None else None
+        pe_c = pe_leg.contract if pe_leg is not None else None
+        if ce_c is None or pe_c is None:
+            try:
+                exp = self._master.select_expiry(
+                    self._trade_date, self._cfg.min_dte, self._cfg.max_dte
+                )
+                ltp_m = {t: q.ltp_paise for t, q in self._quotes.items() if q.ltp_paise > 0}
+                ba_m = {
+                    t: (q.bid_paise, q.ask_paise)
+                    for t, q in self._quotes.items()
+                    if q.bid_paise > 0 and q.ask_paise > 0
+                }
+                ce_c, pe_c = self._select_entry_pair(exp, spot_tick, ltp_m, ba_m)
+            except (LookupError, ValueError):
+                return
+        ce_q = self._quotes.get(ce_c.token)
+        pe_q = self._quotes.get(pe_c.token)
+        if ce_q is None or pe_q is None:
+            return
+        s2 = self._eval_stage2_for_pair(
+            ce_c, pe_c, ce_q, pe_q, max(self._cfg.lots, 1) * ce_c.lot_size, spot_tick
+        )
+        self._last_stage2_decision = s2
+        vix_lvl, _, _ = self._vix_features(spot_tick.ist_sec_of_day)
+        sh = self._intraday_bars.latest_shadow_1m
+        d_dec = self._last_intraday_decision
+        try:
+            dte_val = max(0, (date.fromisoformat(ce_c.expiry) - self._trade_date).days)
+        except ValueError:
+            dte_val = 0
+        ts_ist = (
+            f"{self._trade_date.isoformat()}T{bucket_min // 60:02d}:{bucket_min % 60:02d}:00+05:30"
+        )
+        try:
+            self._ml_store.append_mode3_snapshot(
+                SensexMode3SnapshotRecord(
+                    ts_ist=ts_ist,
+                    trade_date=self._trade_date.isoformat(),
+                    spot_paise=spot_tick.ltp_paise,
+                    vix_level=vix_lvl,
+                    dte=dte_val,
+                    ce_symbol=ce_c.symbol,
+                    pe_symbol=pe_c.symbol,
+                    ce_strike_paise=ce_c.strike_paise,
+                    pe_strike_paise=pe_c.strike_paise,
+                    ce_bid_paise=ce_q.bid_paise,
+                    ce_ask_paise=ce_q.ask_paise,
+                    ce_ltp_paise=ce_q.ltp_paise,
+                    ce_oi=ce_q.open_interest,
+                    pe_bid_paise=pe_q.bid_paise,
+                    pe_ask_paise=pe_q.ask_paise,
+                    pe_ltp_paise=pe_q.ltp_paise,
+                    pe_oi=pe_q.open_interest,
+                    iv_ask_ce=s2.iv_ask_ce,
+                    iv_ask_pe=s2.iv_ask_pe,
+                    kappa_ce=s2.kappa_ce,
+                    kappa_pe=s2.kappa_pe,
+                    spread_pct=s2.spread_pct,
+                    vrp_ratio=s2.vrp_ratio,
+                    pin_veto=s2.pin_veto,
+                    unpin_squeeze=s2.unpin_squeeze,
+                    wall_strike_inr=s2.wall_strike_inr,
+                    stage1_p_move=d_dec.p_move if d_dec is not None else 0.0,
+                    stage1_sigma_2h_bps=d_dec.sigma_2h_pred_bps if d_dec is not None else 0.0,
+                    stage2_allow=s2.allow_trade,
+                    stage2_reason=s2.reason,
+                    shadow_er_15m=sh.er_15m,
+                    shadow_vr_5m=sh.vr_5m,
+                    shadow_bpv_30m_bps=sh.bpv_30m_bps,
+                )
+            )
+        except OSError as exc:
+            logger.warning("Failed appending Sensex mode=3 snapshot: %s", exc)
+
     def _check_joint_dip_ready(
         self,
         ce: OptionContract,
@@ -4520,6 +4835,14 @@ class TradingSessionRunner:
             and self._last_ist_sec >= 0
         ):
             self._state = replace(self._state, last_closed_ist_sec=self._last_ist_sec)
+            self._intraday_sm_state = self._intraday_sm.on_exit(
+                self._intraday_sm_state, self._last_ist_sec
+            )
+        elif (
+            self._state.phase is StranglePhase.ACTIVE_BOTH
+            and prev_phase is not StranglePhase.ACTIVE_BOTH
+        ):
+            self._intraday_sm_state = self._intraday_sm.on_fill(self._intraday_sm_state)
 
     def _cancel_unfilled_siblings_if_exiting(
         self,

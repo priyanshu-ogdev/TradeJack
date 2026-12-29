@@ -96,6 +96,46 @@ class TradeOutcomeRecord:
     schema_version: int = _SCHEMA_VERSION
 
 
+@dataclass(frozen=True, slots=True)
+class SensexMode3SnapshotRecord:
+    """1-minute Sensex BFO mode=3 snapshot for real kappa & Stage-2 calibration (public only)."""
+
+    ts_ist: str
+    trade_date: str
+    spot_paise: int
+    vix_level: float
+    dte: int
+    ce_symbol: str
+    pe_symbol: str
+    ce_strike_paise: int
+    pe_strike_paise: int
+    ce_bid_paise: int
+    ce_ask_paise: int
+    ce_ltp_paise: int
+    ce_oi: int
+    pe_bid_paise: int
+    pe_ask_paise: int
+    pe_ltp_paise: int
+    pe_oi: int
+    iv_ask_ce: float
+    iv_ask_pe: float
+    kappa_ce: float
+    kappa_pe: float
+    spread_pct: float
+    vrp_ratio: float
+    pin_veto: bool
+    unpin_squeeze: bool
+    wall_strike_inr: float
+    stage1_p_move: float
+    stage1_sigma_2h_bps: float
+    stage2_allow: bool
+    stage2_reason: str
+    shadow_er_15m: float = 0.0
+    shadow_vr_5m: float = 1.0
+    shadow_bpv_30m_bps: float = 0.0
+    schema_version: int = _SCHEMA_VERSION
+
+
 class MlFeatureStore:
     """Thread-safe append-only JSONL writer under data/ml_store/ (public market data only)."""
 
@@ -110,7 +150,12 @@ class MlFeatureStore:
     def _append(
         self,
         filename: str,
-        record: MarketDailyRecord | OptionSnapshotRecord | TradeOutcomeRecord,
+        record: (
+            MarketDailyRecord
+            | OptionSnapshotRecord
+            | TradeOutcomeRecord
+            | SensexMode3SnapshotRecord
+        ),
     ) -> Path:
         target = self._root / filename
         line = json.dumps(asdict(record), separators=(",", ":"), allow_nan=False) + "\n"
@@ -130,3 +175,6 @@ class MlFeatureStore:
 
     def append_trade_outcome(self, record: TradeOutcomeRecord) -> Path:
         return self._append("trade_outcomes.jsonl", record)
+
+    def append_mode3_snapshot(self, record: SensexMode3SnapshotRecord) -> Path:
+        return self._append(f"sensex_mode3_{record.trade_date}.jsonl", record)

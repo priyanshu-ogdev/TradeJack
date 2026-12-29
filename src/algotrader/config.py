@@ -63,6 +63,9 @@ class StrategyConfig:
     tp_confirm_on_bid: bool = False
     close_loser_on_winner_tp: bool = False
     trail_mode: Literal["continuous", "step_ladder"] = "continuous"
+    exit_profile: Literal["leg_default", "comb50_no_r1"] = "leg_default"
+    combined_sl_pct: float | None = None
+    max_hold_sec: int | None = None
     profit_ladder_rungs: tuple[tuple[int, int], ...] = DEFAULT_PROFIT_LADDER_RUNGS
     trail_activate_pct: float | None = None
     trail_activation_mode: Literal["pct", "net_breakeven"] = "pct"
@@ -224,11 +227,29 @@ class StrategyConfig:
                 raise ValueError("profit_ladder_rungs must be strictly increasing")
             prev_trig, prev_lock = trig_bps, lock_bps
 
+    def _validate_exit_profile(self) -> None:
+        if self.exit_profile not in ("leg_default", "comb50_no_r1"):
+            raise ValueError(f"Invalid exit_profile: {self.exit_profile}")
+        if self.combined_sl_pct is not None and (
+            not math.isfinite(self.combined_sl_pct) or not (0.0 < self.combined_sl_pct < 1.0)
+        ):
+            raise ValueError(f"combined_sl_pct must be in (0, 1), got {self.combined_sl_pct}")
+        if self.max_hold_sec is not None and (
+            isinstance(self.max_hold_sec, bool) or self.max_hold_sec <= 0
+        ):
+            raise ValueError(f"max_hold_sec must be a positive int, got {self.max_hold_sec!r}")
+        if self.exit_profile == "comb50_no_r1":
+            if self.combined_sl_pct is None:
+                object.__setattr__(self, "combined_sl_pct", 0.50)
+            if self.max_hold_sec is None:
+                object.__setattr__(self, "max_hold_sec", 7200)
+
     def _validate_sell_mode_bounds(self) -> None:
         if self.tp_anchor not in ("entry", "post_entry_low"):
             raise ValueError(f"Invalid tp_anchor: {self.tp_anchor}")
         if not (0 <= self.tp_near_bps < 5_000):
             raise ValueError("tp_near_bps must be in [0, 5000)")
+        self._validate_exit_profile()
         if self.trail_mode not in ("continuous", "step_ladder"):
             raise ValueError(f"Invalid trail_mode: {self.trail_mode}")
         self._validate_profit_ladder_rungs()
