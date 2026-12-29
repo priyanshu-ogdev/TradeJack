@@ -242,6 +242,7 @@ def _pick_reanchor_candidate(
         sibling_strike_paise=other_w.contract.strike_paise,
         target_premium_paise=cfg.target_premium_paise,
         max_ask_paise=ask_cap_int,
+        min_ref_paise=(cfg.fixed_buy_limit_paise + 1 if cfg.limit_mode == "fixed_passive" else 0),
     )
 
 
@@ -305,6 +306,7 @@ def pick_roll_or_match_contract(
         sibling_strike_paise=other_w.contract.strike_paise,
         target_premium_paise=cfg.target_premium_paise,
         max_ask_paise=ask_cap_int,
+        min_ref_paise=(cfg.fixed_buy_limit_paise + 1 if cfg.limit_mode == "fixed_passive" else 0),
     )
 
 

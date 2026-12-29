@@ -484,10 +484,12 @@ def select_next_roll_contract(
     sibling_strike_paise: int | None = None,
     target_premium_paise: int = 0,
     max_ask_paise: int = 0,
+    min_ref_paise: int = 0,
 ) -> tuple[OptionContract, Tick] | None:
     """Pick the next further-OTM strike below trigger (respects sibling skew & target pref)."""
     if expiry not in master._contracts_by_expiry or spot_paise <= 0:
         return None
+    eff_min_px = max(min_option_premium_paise, min_ref_paise)
     eff_trig = roll_trigger_paise if roll_trigger_paise is not None else cfg.roll_trigger_paise
     if max_ask_paise > 0:
         eff_trig = min(eff_trig, max_ask_paise + 1)
@@ -525,7 +527,7 @@ def select_next_roll_contract(
             q,
             now_ns,
             max_age_ns,
-            min_option_premium_paise,
+            eff_min_px,
             max_spread_bps,
             eff_trig,
             require_bid_ask_quotes=require_bid_ask_quotes,

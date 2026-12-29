@@ -343,6 +343,87 @@ def test_fixed_passive_high_fixes_no_cross_above_ask_reservation_and_cli() -> No
             )
 
 
+def test_fixed_passive_prefill_roll_skips_candidates_at_or_below_limit() -> None:
+    from algotrader.roll_pair_models import RollCancelIntent, RollPairStatus
+    from algotrader.roll_pair_policy import pick_roll_or_match_contract
+
+    master = _make_chain_master()
+    exp = date(2026, 12, 31)
+    c2 = master._contracts_by_expiry[exp][(8_330_000, OptionType.CE)]
+    p3 = master._contracts_by_expiry[exp][(8_160_000, OptionType.PE)]
+    cfg = TargetPremiumRollConfig(
+        target_min_paise=6_205,
+        target_premium_paise=6_800,
+        entry_limit_cap_paise=7_500,
+        roll_max_buy_limit_paise=7_500,
+        roll_trigger_paise=8_500,
+        limit_mode="fixed_passive",
+        fixed_buy_limit_paise=6_200,
+        max_rolls_per_leg=5,
+        chase_after_sec=0,
+    )
+    pair = RollPairState(
+        trade_date="2026-12-29",
+        status=RollPairStatus.WATCHING,
+        ce_watch=RollLegWatch(
+            contract=c2,
+            qty=60,
+            status=RollWatchStatus.ROLLING,
+            initial_ref_paise=6_940,
+            passive_limit_paise=6_200,
+            roll_trigger_paise=8_500,
+            cancel_intent=RollCancelIntent.ROLL_NEXT,
+        ),
+        pe_watch=RollLegWatch(
+            contract=p3,
+            qty=60,
+            status=RollWatchStatus.ORDER_RESTING,
+            initial_ref_paise=6_740,
+            passive_limit_paise=6_200,
+            roll_trigger_paise=8_500,
+            active_order_id="PE_1",
+        ),
+    )
+    now_ns = 1_000_000_000
+    ist = parse_ist_time_sec("10:32:00")
+    # C3 (83400CE) asks Rs 62.00 (== fixed limit -> MUST skip); C4 (83500CE) asks Rs 65.00 -> pick!
+    ctx = RollMarketCtx(
+        master=master,
+        expiry=exp,
+        spot_paise=8_243_500,
+        quotes_by_token={
+            "C3": Tick("C3", 6_180, 6_160, 6_200, now_ns, ist),
+            "C4": Tick("C4", 6_480, 6_460, 6_500, now_ns, ist),
+        },
+        now_ist_sec=ist,
+        now_ns=now_ns,
+        max_age_ns=10_000_000_000,
+        min_option_premium_paise=500,
+        max_spread_bps=1_000,
+        entry_end_sec=parse_ist_time_sec("11:55:00"),
+    )
+    picked = pick_roll_or_match_contract(pair, OptionType.CE, ctx, cfg)
+    assert picked is not None and picked[0].token == "C4"
+    assert (
+        compute_roll_order_limit(pair, pair.ce_watch, picked[0], 6_500, ctx, cfg, is_rolled=True)
+        == 6_200
+    )
+    # If ONLY C3 (<= 62.00) is available before Leg 1 fills, returns None cleanly.
+    ctx_only_low = RollMarketCtx(
+        master=master,
+        expiry=exp,
+        spot_paise=8_243_500,
+        quotes_by_token={"C3": Tick("C3", 6_180, 6_160, 6_200, now_ns, ist)},
+        now_ist_sec=ist,
+        now_ns=now_ns,
+        max_age_ns=10_000_000_000,
+        min_option_premium_paise=500,
+        max_spread_bps=1_000,
+        entry_end_sec=parse_ist_time_sec("11:55:00"),
+    )
+    assert pick_roll_or_match_contract(pair, OptionType.CE, ctx_only_low, cfg) is None
+
+
 def test_cli_parses_fixed_passive_roll_flags() -> None:
     parser = build_parser()
     args = parser.parse_args(
