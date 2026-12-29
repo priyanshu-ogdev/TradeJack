@@ -2431,16 +2431,19 @@ class SmartAPIBroker:
             if not isinstance(msg, Mapping) or self._ws_stop.is_set():
                 return
             now_ns = time.monotonic_ns()
-            with self._ws_lock:
-                self._ws_last_msg_ns = now_ns
             exch_str = str(msg.get("exchange_type") or "")
             raw_tok = str(msg.get("token") or "").strip().strip('"')
-            is_vix = exch_str == "1" or (nse_vix_token is not None and raw_tok == nse_vix_token)
+            is_vix = nse_vix_token is not None and raw_tok == nse_vix_token
             if is_vix:
                 vix_tick = parse_ws_quote(msg, now_ns, ist_sec_provider())
                 if vix_tick is not None and vix_callback is not None and not self._ws_stop.is_set():
-                    vix_callback(vix_tick)
+                    try:
+                        vix_callback(vix_tick)
+                    except Exception as cb_exc:  # noqa: BLE001 — isolate VIX callback from BFO WS
+                        logger.warning("VIX callback failed (isolated from BFO WS): %s", cb_exc)
                 return
+            with self._ws_lock:
+                self._ws_last_msg_ns = now_ns
             if depth_callback is not None:
                 depth = extract_ws_depth(msg)
                 if depth is not None:

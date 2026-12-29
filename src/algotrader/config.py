@@ -239,10 +239,16 @@ class StrategyConfig:
         ):
             raise ValueError(f"max_hold_sec must be a positive int, got {self.max_hold_sec!r}")
         if self.exit_profile == "comb50_no_r1":
-            if self.combined_sl_pct is None:
-                object.__setattr__(self, "combined_sl_pct", 0.50)
+            comb_sl = 0.50 if self.combined_sl_pct is None else self.combined_sl_pct
+            object.__setattr__(self, "combined_sl_pct", comb_sl)
             if self.max_hold_sec is None:
                 object.__setattr__(self, "max_hold_sec", 7200)
+            if self.sl_pct <= comb_sl:
+                raise ValueError(
+                    f"exit_profile='comb50_no_r1' requires catastrophic leg sl_pct > "
+                    f"combined_sl_pct ({comb_sl}), got sl_pct={self.sl_pct} "
+                    f"(pass e.g. --sl-pct 0.90)"
+                )
 
     def _validate_sell_mode_bounds(self) -> None:
         if self.tp_anchor not in ("entry", "post_entry_low"):

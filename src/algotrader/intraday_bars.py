@@ -24,7 +24,7 @@ _MAX_5M_BARS = 60
 
 @dataclass(frozen=True, slots=True)
 class OhlcBar:
-    """Immutable completed 1-minute Sensex spot OHLC bar."""
+    """Immutable completed 1-minute or 5-minute Sensex spot OHLC bar."""
 
     bucket_min: int
     open: float
@@ -47,7 +47,11 @@ class ShadowMicro1m:
 
 @dataclass(frozen=True, slots=True)
 class IntradayFeatureSnapshot:
-    """Completed 5m rolling Sensex feature snapshot (strictly causal up to closed bar)."""
+    """Completed 5m rolling Sensex feature snapshot (strictly causal up to closed bar).
+
+    `tod_min` is the bar-CLOSE decision minute (e.g. 560 = 09:20 IST for the 09:15-09:19:59 bar),
+    matching training-time indexing in `move_gate_intraday.py` exactly.
+    """
 
     bar: Bar5m
     tod_min: int
@@ -65,6 +69,8 @@ class IntradayFeatureSnapshot:
     bars_completed: int
     max_gap_sec: int
     shadow_1m: ShadowMicro1m
+    has_gap: bool = False
+    gap_bars: int = 0
 
 
 class _OpenBar:
@@ -85,12 +91,12 @@ class _OpenBar:
             self.high = price
         if price < self.low:
             self.low = price
-        self.close = price
         self.ticks += 1
-        gap = sec_of_day - self.last_sec
-        if gap > self.max_gap_sec:
-            self.max_gap_sec = gap
-        if sec_of_day > self.last_sec:
+        if sec_of_day >= self.last_sec:
+            gap = sec_of_day - self.last_sec
+            if gap > self.max_gap_sec:
+                self.max_gap_sec = gap
+            self.close = price
             self.last_sec = sec_of_day
 
 
@@ -140,6 +146,8 @@ class SensexIntradayBars:
         self._trade_date = trade_date
         self._open_1m: _OpenBar | None = None
         self._open_5m: _OpenBar | None = None
+        self._last_emitted_1m = -1
+        self._last_emitted_5m = -1
         self._bars_1m: deque[OhlcBar] = deque(maxlen=_MAX_1M_BARS)
         self._bars_5m: deque[OhlcBar] = deque(maxlen=_MAX_5M_BARS)
         self._rets_5m: deque[float] = deque(maxlen=_MAX_5M_BARS)
@@ -192,6 +200,14 @@ class SensexIntradayBars:
             or ist_sec_of_day >= _SESSION_END_SEC
         ):
             return None, None
+        min_of_day = ist_sec_of_day // 60
+        bucket_5m = (min_of_day // 5) * 5
+        # Reject stale out-of-order ticks from already-closed buckets BEFORE updating day extrema.
+        if min_of_day <= self._last_emitted_1m and bucket_5m <= self._last_emitted_5m:
+            return None, None
+        if self._open_5m is not None and bucket_5m < self._open_5m.bucket:
+            return None, None
+
         if self._day_open <= 0.0:
             self._day_open = price_inr
             self._day_high = price_inr
@@ -200,25 +216,25 @@ class SensexIntradayBars:
             self._day_high = max(self._day_high, price_inr)
             self._day_low = min(self._day_low, price_inr)
 
-        min_of_day = ist_sec_of_day // 60
-        bucket_5m = (min_of_day // 5) * 5
         done_1m = self._roll_1m(min_of_day, price_inr, ist_sec_of_day)
         done_5m = self._roll_5m(bucket_5m, price_inr, ist_sec_of_day)
         return done_1m, done_5m
 
     def flush(self) -> tuple[OhlcBar | None, IntradayFeatureSnapshot | None]:
-        """Finalize currently open 1m/5m bars (used at EOD or deterministic replay end)."""
+        """Finalize currently open 1m/5m bars once (idempotent against duplicate flushes)."""
         done_1m: OhlcBar | None = None
-        if self._open_1m is not None:
+        if self._open_1m is not None and self._open_1m.bucket > self._last_emitted_1m:
             done_1m = self._finalize_1m(self._open_1m)
-            self._open_1m = None
+        self._open_1m = None
         done_5m: IntradayFeatureSnapshot | None = None
-        if self._open_5m is not None:
+        if self._open_5m is not None and self._open_5m.bucket > self._last_emitted_5m:
             done_5m = self._finalize_5m(self._open_5m)
-            self._open_5m = None
+        self._open_5m = None
         return done_1m, done_5m
 
     def _roll_1m(self, bucket: int, price: float, sec: int) -> OhlcBar | None:
+        if bucket <= self._last_emitted_1m:
+            return None
         if self._open_1m is None:
             self._open_1m = _OpenBar(bucket, price, sec)
             return None
@@ -241,10 +257,13 @@ class SensexIntradayBars:
             tick_count=bar.ticks,
             max_gap_sec=bar.max_gap_sec,
         )
+        self._last_emitted_1m = bar.bucket
         self._bars_1m.append(closed)
         return closed
 
     def _roll_5m(self, bucket: int, price: float, sec: int) -> IntradayFeatureSnapshot | None:
+        if bucket <= self._last_emitted_5m:
+            return None
         if self._open_5m is None:
             self._open_5m = _OpenBar(bucket, price, sec)
             return None
@@ -276,6 +295,13 @@ class SensexIntradayBars:
             tick_count=bar.ticks,
             max_gap_sec=bar.max_gap_sec,
         )
+        gap_bars = (
+            max(0, ((bar.bucket - self._last_emitted_5m) // 5) - 1)
+            if self._last_emitted_5m >= 0
+            else 0
+        )
+        has_gap = gap_bars > 0
+        self._last_emitted_5m = bar.bucket
         ref_prev = self._prev_5m_close if self._bars_done > 0 else bar.open
         ret_bps = _log_ret_bps(ref_prev, bar.close)
         self._prev_5m_close = bar.close
@@ -305,7 +331,7 @@ class SensexIntradayBars:
 
         snap = IntradayFeatureSnapshot(
             bar=closed_5m,
-            tod_min=bar.bucket,
+            tod_min=bar.bucket + 5,
             rv_15m_bps=rv_15m,
             rv_30m_bps=rv_30m,
             rv_1h_bps=rv_1h,
@@ -320,6 +346,8 @@ class SensexIntradayBars:
             bars_completed=self._bars_done,
             max_gap_sec=bar.max_gap_sec,
             shadow_1m=_compute_shadow_1m(self._bars_1m),
+            has_gap=has_gap,
+            gap_bars=gap_bars,
         )
         self._last_snapshot = snap
         return snap
@@ -352,6 +380,35 @@ class IntradayGateStateMachine:
         self._cooldown_sec = cooldown_sec
         self._max_trades = max_trades_per_day
 
+    def seed_from_restored(
+        self,
+        *,
+        trades_today: int,
+        in_position: bool,
+        last_closed_ist_sec: int,
+        now_ist_sec: int = -1,
+    ) -> IntradayGateState:
+        """Restore trade cap and cooldown state cleanly after a mid-day process restart."""
+        if in_position:
+            return IntradayGateState(
+                phase=GatePhase.IN_POSITION,
+                cooldown_until_sec=0,
+                trades_taken=max(1, trades_today),
+            )
+        if last_closed_ist_sec >= 0:
+            until = last_closed_ist_sec + self._cooldown_sec
+            if now_ist_sec < 0 or now_ist_sec < until:
+                return IntradayGateState(
+                    phase=GatePhase.COOLDOWN,
+                    cooldown_until_sec=until,
+                    trades_taken=max(0, trades_today),
+                )
+        return IntradayGateState(
+            phase=GatePhase.FLAT,
+            cooldown_until_sec=0,
+            trades_taken=max(0, trades_today),
+        )
+
     def can_enter(self, state: IntradayGateState, now_ist_sec: int) -> bool:
         if state.trades_taken >= self._max_trades:
             return False
@@ -368,11 +425,28 @@ class IntradayGateStateMachine:
             trades_taken=state.trades_taken,
         )
 
-    def on_fill(self, state: IntradayGateState) -> IntradayGateState:
+    def on_fill(self, state: IntradayGateState, *, target_trades: int = 0) -> IntradayGateState:
+        next_trades = (
+            max(state.trades_taken + 1, target_trades)
+            if target_trades > 0
+            else state.trades_taken + 1
+        )
+        if state.phase is GatePhase.IN_POSITION and state.trades_taken >= next_trades:
+            return state
         return IntradayGateState(
             phase=GatePhase.IN_POSITION,
             cooldown_until_sec=state.cooldown_until_sec,
-            trades_taken=state.trades_taken + 1,
+            trades_taken=next_trades,
+        )
+
+    def on_cancel_pending(self, state: IntradayGateState) -> IntradayGateState:
+        """Release PENDING back to FLAT when an entry aborts/expires with zero fills."""
+        if state.phase is not GatePhase.PENDING:
+            return state
+        return IntradayGateState(
+            phase=GatePhase.FLAT,
+            cooldown_until_sec=state.cooldown_until_sec,
+            trades_taken=state.trades_taken,
         )
 
     def on_exit(self, state: IntradayGateState, now_ist_sec: int) -> IntradayGateState:

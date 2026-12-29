@@ -201,12 +201,8 @@ class StrangleEngine:
             raise ValueError(
                 f"Order qty ({ce_qty}, {pe_qty}) exceeds single-order ceiling ({max_ce}, {max_pe})"
             )
-        self._last_ltp_by_token[ce.token] = quotes.ce_tick.ltp_paise
-        self._last_ltp_by_token[pe.token] = quotes.pe_tick.ltp_paise
-        self._last_bid_by_token[ce.token] = quotes.ce_tick.bid_paise
-        self._last_bid_by_token[pe.token] = quotes.pe_tick.bid_paise
-        self._last_ltp_ts_by_token[ce.token] = quotes.ce_tick.ts_ns
-        self._last_ltp_ts_by_token[pe.token] = quotes.pe_tick.ts_ns
+        self._seed_entry_quote_cache(ce.token, quotes.ce_tick)
+        self._seed_entry_quote_cache(pe.token, quotes.pe_tick)
 
         ce_ref = quotes.ce_tick.ask_paise or quotes.ce_tick.ltp_paise
         pe_ref = quotes.pe_tick.ask_paise or quotes.pe_tick.ltp_paise
@@ -236,6 +232,13 @@ class StrangleEngine:
             last_exit_reason=None,
         )
         return next_state, (ce_intent, pe_intent)
+
+    def _seed_entry_quote_cache(self, token: str, tick: Tick) -> None:
+        self._last_ltp_by_token[token] = tick.ltp_paise
+        self._last_bid_by_token[token] = tick.bid_paise
+        self._last_ltp_ts_by_token[token] = tick.ts_ns
+        if tick.bid_paise > 0 and tick.ts_ns > 0:
+            self._last_bid_ts_by_token[token] = tick.ts_ns
 
     def _build_entry_intent(
         self,
@@ -448,6 +451,8 @@ class StrangleEngine:
         urgent = reason in (
             ExitReason.KILL_SWITCH,
             ExitReason.TIME_SQUAREOFF,
+            ExitReason.COMBINED_SL,
+            ExitReason.MAX_HOLD_EXIT,
             ExitReason.STAGNATION_EXIT,
             ExitReason.GAP_ESCALATION,
             ExitReason.TARGET_PROFIT,
@@ -486,7 +491,8 @@ class StrangleEngine:
             return self._close_leg_market(
                 leg,
                 reason,
-                force_market=reason in (ExitReason.KILL_SWITCH, ExitReason.TIME_SQUAREOFF),
+                force_market=reason
+                in (ExitReason.KILL_SWITCH, ExitReason.TIME_SQUAREOFF, ExitReason.COMBINED_SL),
                 emergency=reason is ExitReason.KILL_SWITCH,
                 now_ns=now_ns,
             )
@@ -512,7 +518,8 @@ class StrangleEngine:
         return self._close_leg_market(
             leg,
             reason,
-            force_market=reason in (ExitReason.KILL_SWITCH, ExitReason.TIME_SQUAREOFF),
+            force_market=reason
+            in (ExitReason.KILL_SWITCH, ExitReason.TIME_SQUAREOFF, ExitReason.COMBINED_SL),
             emergency=reason is ExitReason.KILL_SWITCH,
             now_ns=now_ns,
         )
@@ -594,42 +601,56 @@ class StrangleEngine:
 
         ce_leg = state.ce_leg
         if ce_leg is not None and ce_leg.contract.token == tick.token:
+            mh_state, mh_ints = self._maybe_max_hold_exit(state, tick.ts_ns)
+            if mh_ints:
+                return mh_state, mh_ints
             next_state, leg_ints = self._apply_leg_tick(
                 state, OptionType.CE, ce_leg, state.pe_leg, tick
             )
             if leg_ints:
                 return next_state, leg_ints
-            return self._maybe_combined_sl_or_max_hold(next_state, tick.ts_ns)
+            return self._maybe_combined_sl(next_state, tick.ts_ns)
 
         pe_leg = state.pe_leg
         if pe_leg is not None and pe_leg.contract.token == tick.token:
+            mh_state, mh_ints = self._maybe_max_hold_exit(state, tick.ts_ns)
+            if mh_ints:
+                return mh_state, mh_ints
             next_state, leg_ints = self._apply_leg_tick(state, OptionType.PE, pe_leg, ce_leg, tick)
             if leg_ints:
                 return next_state, leg_ints
-            return self._maybe_combined_sl_or_max_hold(next_state, tick.ts_ns)
+            return self._maybe_combined_sl(next_state, tick.ts_ns)
 
         return state, ()
 
-    def _maybe_combined_sl_or_max_hold(
+    def _elapsed_since_entry_ns(self, state: StrangleState, now_ns: int) -> int:
+        if state.entry_ts_ns > 0 and now_ns >= state.entry_ts_ns:
+            return now_ns - state.entry_ts_ns
+        if state.entry_ts_ns == 0 and state.entry_epoch_ms > 0:
+            return max(0, (time.time_ns() // 1_000_000 - state.entry_epoch_ms)) * 1_000_000
+        return 0
+
+    def _maybe_max_hold_exit(
         self,
         state: StrangleState,
         now_ns: int,
     ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
-        """Enforce comb50_no_r1 combined-strangle MTM stop and max-hold timeout."""
         if state.phase is not StranglePhase.ACTIVE_BOTH:
             return state, ()
-        comb_sl = self._cfg.combined_sl_pct
         max_hold_sec = self._cfg.max_hold_sec
-        if comb_sl is None and max_hold_sec is None:
+        if max_hold_sec is None:
             return state, ()
-        if (
-            max_hold_sec is not None
-            and state.entry_ts_ns > 0
-            and now_ns >= state.entry_ts_ns
-            and (now_ns - state.entry_ts_ns) >= max_hold_sec * 1_000_000_000
-        ):
+        if self._elapsed_since_entry_ns(state, now_ns) >= max_hold_sec * 1_000_000_000:
             return self.force_squareoff(state, ExitReason.MAX_HOLD_EXIT, now_ns=now_ns)
-        if comb_sl is None:
+        return state, ()
+
+    def _maybe_combined_sl(
+        self,
+        state: StrangleState,
+        now_ns: int,
+    ) -> tuple[StrangleState, tuple[OrderIntent, ...]]:
+        """Enforce combined-strangle MTM stop using strictly fresh bids/LTPs."""
+        if state.phase is not StranglePhase.ACTIVE_BOTH or self._cfg.combined_sl_pct is None:
             return state, ()
         ce_leg, pe_leg = state.ce_leg, state.pe_leg
         if ce_leg is None or pe_leg is None:
@@ -639,14 +660,14 @@ class StrangleEngine:
         entry_cost = ce_leg.entry_price_paise * ce_leg.qty + pe_leg.entry_price_paise * pe_leg.qty
         if entry_cost <= 0:
             return state, ()
-        ce_bid = self._last_bid_by_token.get(ce_leg.contract.token, 0)
-        pe_bid = self._last_bid_by_token.get(pe_leg.contract.token, 0)
+        ce_bid = self._fresh_bid(ce_leg.contract.token, now_ns)
+        pe_bid = self._fresh_bid(pe_leg.contract.token, now_ns)
         ce_px = ce_bid if ce_bid > 0 else self._fresh_ltp(ce_leg.contract.token, now_ns)
         pe_px = pe_bid if pe_bid > 0 else self._fresh_ltp(pe_leg.contract.token, now_ns)
         if ce_px <= 0 or pe_px <= 0:
             return state, ()
         cur_val = ce_px * ce_leg.qty + pe_px * pe_leg.qty
-        sl_bps = round(comb_sl * 10_000)
+        sl_bps = round(self._cfg.combined_sl_pct * 10_000)
         if cur_val * 10_000 <= entry_cost * (10_000 - sl_bps):
             return self.force_squareoff(state, ExitReason.COMBINED_SL, now_ns=now_ns)
         return state, ()
@@ -675,19 +696,15 @@ class StrangleEngine:
             if move_bps > state.max_spot_move_bps:
                 cur_state = replace(state, max_spot_move_bps=move_bps)
 
+        mh_state, mh_ints = self._maybe_max_hold_exit(cur_state, tick.ts_ns)
+        if mh_ints:
+            return mh_state, mh_ints
         if (
             self._stagnation_ns > 0
             and phase is StranglePhase.ACTIVE_BOTH
             and cur_state.max_spot_move_bps < self._cfg.stagnation_min_spot_move_bps
         ):
-            if tick.ts_ns >= cur_state.entry_ts_ns and cur_state.entry_ts_ns > 0:
-                elapsed_ns = tick.ts_ns - cur_state.entry_ts_ns
-            elif cur_state.entry_ts_ns == 0 and cur_state.entry_epoch_ms > 0:
-                elapsed_ns = (
-                    max(0, (time.time_ns() // 1_000_000 - cur_state.entry_epoch_ms)) * 1_000_000
-                )
-            else:
-                elapsed_ns = 0
+            elapsed_ns = self._elapsed_since_entry_ns(cur_state, tick.ts_ns)
             if elapsed_ns >= self._stagnation_ns:
                 return self._maybe_stagnation_exit(cur_state, now_ns=tick.ts_ns)
         return cur_state, ()
@@ -976,7 +993,14 @@ class StrangleEngine:
         else:
             base = leg.entry_price_paise
         full_tp = (base * self._tp_bps) // 10_000
-        return (full_tp * (10_000 - self._cfg.tp_near_bps)) // 10_000
+        target = (full_tp * (10_000 - self._cfg.tp_near_bps)) // 10_000
+        if (
+            self._cfg.exit_profile == "comb50_no_r1"
+            and self._cfg.close_loser_on_winner_tp
+            and target <= leg.entry_price_paise
+        ):
+            return leg.entry_price_paise + leg.contract.tick_size_paise
+        return target
 
     def _update_post_entry_low(
         self,

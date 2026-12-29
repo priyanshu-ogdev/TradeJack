@@ -130,6 +130,10 @@ class SensexMode3SnapshotRecord:
     stage1_sigma_2h_bps: float
     stage2_allow: bool
     stage2_reason: str
+    tod_min: int = 0
+    stage1_p_barrier_prior: float = 0.0
+    ewma_bias: float = 0.0
+    live_cost_paise: int = 0
     shadow_er_15m: float = 0.0
     shadow_vr_5m: float = 1.0
     shadow_bpv_30m_bps: float = 0.0
@@ -156,6 +160,8 @@ class MlFeatureStore:
             | TradeOutcomeRecord
             | SensexMode3SnapshotRecord
         ),
+        *,
+        fsync: bool = True,
     ) -> Path:
         target = self._root / filename
         line = json.dumps(asdict(record), separators=(",", ":"), allow_nan=False) + "\n"
@@ -164,7 +170,8 @@ class MlFeatureStore:
             with target.open("a", encoding="utf-8", newline="\n") as handle:
                 handle.write(line)
                 handle.flush()
-                os.fsync(handle.fileno())
+                if fsync:
+                    os.fsync(handle.fileno())
         return target
 
     def append_daily_features(self, record: MarketDailyRecord) -> Path:
@@ -177,4 +184,4 @@ class MlFeatureStore:
         return self._append("trade_outcomes.jsonl", record)
 
     def append_mode3_snapshot(self, record: SensexMode3SnapshotRecord) -> Path:
-        return self._append(f"sensex_mode3_{record.trade_date}.jsonl", record)
+        return self._append(f"sensex_mode3_{record.trade_date}.jsonl", record, fsync=False)

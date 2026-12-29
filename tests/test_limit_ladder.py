@@ -211,6 +211,8 @@ class TestEscalationTimingAndSteps:
             ExitReason.KILL_SWITCH,
             ExitReason.GAP_ESCALATION,
             ExitReason.TIME_SQUAREOFF,
+            ExitReason.COMBINED_SL,
+            ExitReason.MAX_HOLD_EXIT,
             ExitReason.ORPHAN_UNWIND,
             ExitReason.SL_REJECTED_EXIT,
         }

@@ -504,6 +504,16 @@ def _add_intraday_and_stage2_args(cmd: argparse.ArgumentParser) -> None:
     )
     cmd.add_argument("--intraday-gate-cutoff", type=float, default=None)
     cmd.add_argument(
+        "--intraday-history-csv",
+        default=None,
+        help="Optional 5m Sensex CSV for refreshing live daily_ctx (< trade_date)",
+    )
+    cmd.add_argument(
+        "--intraday-vix-csv",
+        default=None,
+        help="Optional 5m India VIX CSV for refreshing live daily_ctx (< trade_date)",
+    )
+    cmd.add_argument(
         "--stage2-gate-mode",
         choices=("off", "shadow", "enforce"),
         default="off",
@@ -544,11 +554,13 @@ def _run_move_gate_2h(args: argparse.Namespace) -> int:
     )
     print(
         f"sensex_2h_barrier train_days={model.train_days} train_rows={model.train_rows} "
-        f"train_end={model.train_end_date} kappa={summary.barrier_kappa:.3f} "
-        f"test_days={summary.test_days} test_rows={summary.test_rows} "
-        f"pos={summary.pos_rate:.2%} mean_p={summary.mean_pred:.4f} "
-        f"mean_p_ewma={summary.mean_pred_ewma:.4f} auc={summary.auc:.4f} "
-        f"ll={summary.logloss:.4f} br={summary.brier:.4f} "
+        f"train_end={model.train_end_date} ctx_as_of={summary.ctx_as_of_date} "
+        f"kappa={summary.barrier_kappa:.3f} test_days={summary.test_days} "
+        f"test_rows={summary.test_rows} pos={summary.pos_rate:.2%} "
+        f"mean_p={summary.mean_pred:.4f} mean_p_ewma={summary.mean_pred_ewma:.4f} "
+        f"auc={summary.auc:.4f} auc_p0={summary.auc_barrier_only:.4f} "
+        f"auc_ewma={summary.auc_ewma:.4f} ll={summary.logloss:.4f} br={summary.brier:.4f} "
+        f"ll_p0={summary.logloss_barrier_only:.4f} br_p0={summary.brier_barrier_only:.4f} "
         f"ll_ewma={summary.logloss_ewma:.4f} br_ewma={summary.brier_ewma:.4f} "
         f"rev={summary.reversal_rate:.2%}"
     )
@@ -908,6 +920,33 @@ def _validate_session_numeric_args(args: argparse.Namespace) -> None:
         raise ValueError("--state-path cannot be empty or whitespace")
 
 
+def _validate_intraday_cli_args(args: argparse.Namespace) -> None:
+    if args.intraday_gate_mode == "off" and args.intraday_gate_model is not None:
+        raise ValueError("--intraday-gate-model requires --intraday-gate-mode shadow or enforce")
+    if args.intraday_gate_mode != "off" and not (
+        args.intraday_gate_model and args.intraday_gate_model.strip()
+    ):
+        raise ValueError(
+            f"--intraday-gate-mode {args.intraday_gate_mode} requires --intraday-gate-model"
+        )
+    hist_csv = args.intraday_history_csv.strip() if args.intraday_history_csv is not None else None
+    vix_csv = args.intraday_vix_csv.strip() if args.intraday_vix_csv is not None else None
+    if bool(hist_csv) != bool(vix_csv) or (
+        (args.intraday_history_csv is not None and not hist_csv)
+        or (args.intraday_vix_csv is not None and not vix_csv)
+    ):
+        raise ValueError(
+            "--intraday-history-csv and --intraday-vix-csv must both be non-empty paths"
+        )
+    if (
+        args.stage2_gate_mode != "off" or args.intraday_gate_mode != "off"
+    ) and not args.enable_live_vix:
+        logger.warning(
+            "Running intraday/stage2 gate without --enable-live-vix; "
+            "live kappa & VIX deltas will be 0.0"
+        )
+
+
 def _build_session_configs(
     args: argparse.Namespace,
     *,
@@ -929,6 +968,7 @@ def _build_session_configs(
     )
     if mg_csv is None and has_mg_override:
         raise ValueError("--move-gate-* flags require --move-gate-csv to be set")
+    _validate_intraday_cli_args(args)
     if args.roll_modify_cooldown_ms < 0:
         raise ValueError(
             f"--roll-modify-cooldown-ms must be >= 0, got {args.roll_modify_cooldown_ms}"
@@ -1347,6 +1387,8 @@ def _run_session(args: argparse.Namespace, *, mode: str) -> int:
             intraday_gate_model_path=args.intraday_gate_model,
             intraday_gate_mode=args.intraday_gate_mode,
             intraday_gate_cutoff=args.intraday_gate_cutoff,
+            intraday_history_csv=args.intraday_history_csv,
+            intraday_vix_csv=args.intraday_vix_csv,
             stage2_gate_mode=args.stage2_gate_mode,
             stage2_max_dte=args.stage2_max_dte,
             stage2_min_vrp_ratio=args.stage2_min_vrp_ratio,

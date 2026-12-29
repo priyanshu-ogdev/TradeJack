@@ -16,11 +16,23 @@ from algotrader.move_gate import (
 
 _NIFTY_TUE_START = date(2025, 9, 1)
 
+# NSE weekday holidays affecting Nifty weekly expiry that were absent from BSE expiry-only 2024-25.
+NSE_EXTRA_HOLIDAYS_2024_2025: frozenset[date] = frozenset(
+    {
+        date(2024, 8, 15),  # Thu Independence Day (shifts Nifty expiry -> Wed 2024-08-14)
+        date(2025, 5, 1),  # Thu Maharashtra Day (shifts Nifty expiry -> Wed 2025-04-30)
+        date(2025, 10, 21),  # Tue Diwali Laxmi Pujan (shifts/cancels regular Tue session)
+    }
+)
+DEFAULT_NSE_TRADING_HOLIDAYS: frozenset[date] = (
+    DEFAULT_BSE_TRADING_HOLIDAYS | NSE_EXTRA_HOLIDAYS_2024_2025
+)
+
 
 def is_nifty_weekly_expiry_day(
     trade_d: date,
     *,
-    holidays: frozenset[date] = DEFAULT_BSE_TRADING_HOLIDAYS,
+    holidays: frozenset[date] = DEFAULT_NSE_TRADING_HOLIDAYS,
 ) -> bool:
     """Return True if trade_d is NSE Nifty 50 weekly expiry (Thu pre-Sep 2025, Tue Sep 2025+)."""
     if trade_d.weekday() >= 5 or trade_d in holidays:
@@ -50,7 +62,7 @@ def enrich_samples_with_vix_and_nifty_expiry(
     samples: Sequence[DaySample],
     vix_or5_log_by_date: Mapping[date, float],
     *,
-    holidays: frozenset[date] = DEFAULT_BSE_TRADING_HOLIDAYS,
+    holidays: frozenset[date] = DEFAULT_NSE_TRADING_HOLIDAYS,
 ) -> list[DaySample]:
     """Keep only VIX-aligned days (no zero-imputation) and append log(VIX) + is_nifty_expiry."""
     enriched: list[DaySample] = []
