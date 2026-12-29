@@ -50,6 +50,8 @@ from algotrader.models import (
     Tick,
 )
 from algotrader.move_gate import (
+    DEFAULT_MOVE_GATE_CUTOFF,
+    DEFAULT_MOVE_GATE_THRESHOLD_BPS,
     Bar5m,
     LiveGateDecision,
     PreparedMoveGate,
@@ -154,8 +156,8 @@ class MoveGateConfig:
     """Optional real-time causal volatility gate evaluated on the live 09:15-09:20 OR5 bar."""
 
     history_csv: str
-    threshold_bps: int = 50
-    cutoff: float = 0.60
+    threshold_bps: int = DEFAULT_MOVE_GATE_THRESHOLD_BPS
+    cutoff: float = DEFAULT_MOVE_GATE_CUTOFF
     skip_weekdays: tuple[int, ...] = ()
     fail_open: bool = False
 
@@ -2403,6 +2405,7 @@ class TradingSessionRunner:
                 cutoff=self._move_gate_cfg.cutoff,
                 skip_weekdays=self._move_gate_cfg.skip_weekdays,
                 max_history_age_days=6,
+                max_missing_trading_days=0,
                 expiry_exit_hhmm=_parse_hhmm(self._cfg.expiry_day_squareoff_ist),
                 regular_exit_hhmm=_parse_hhmm(self._cfg.squareoff_ist),
             )
@@ -4316,12 +4319,15 @@ class TradingSessionRunner:
         )
         logger.info(
             "entry_iv_vs_gate combined_prem_bps=%.1f strangle_be_bps=%.1f "
-            "exp_exc_bps=%.1f be_ratio=%.2f p_move=%.3f",
+            "exp_exc_bps=%.1f be_ratio=%.2f p_move=%.3f thr_bps=%d cut=%.2f reason=%s",
             straddle_bps,
             strangle_be_bps,
             self._gate_decision.expected_excursion_bps,
             be_ratio,
             self._gate_decision.p_move,
+            self._gate_decision.threshold_bps,
+            self._gate_decision.cutoff,
+            self._gate_decision.reason,
         )
 
     def _reservation_prices(self, ce_px: int, pe_px: int) -> tuple[int, int]:

@@ -683,7 +683,7 @@ def test_bl_4a_5b_6a_6b_6c_and_7_backlog_fixes(
 
     # BL-6a & BL-6b: persisted gate decision sidecar survives restart.
     store = JsonStateStore(tmp_path / "gstate.json")
-    dec = LiveGateDecision(date(2026, 12, 15), 50, 0.6, 0.72, 95.0, True, 120, "GATE_PASS")
+    dec = LiveGateDecision(date(2026, 12, 15), 70, 0.50, 0.72, 95.0, True, 120, "GATE_PASS")
     store.save_gate_decision(dec)
     assert store.load_gate_decision(date(2026, 12, 15)) == dec
     assert store.load_gate_decision(date(2026, 12, 16)) is None

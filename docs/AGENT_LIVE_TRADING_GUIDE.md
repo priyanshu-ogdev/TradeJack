@@ -81,7 +81,7 @@ tradejack paper-live --refresh-scrip-master --bfo-safe-limits --entry-mode targe
 Optional variants:
 - Baseline immediate entry (legacy `-50%` SL + stagnation): `tradejack paper-live --refresh-scrip-master --bfo-safe-limits --offset-value 500 --sl-pct 0.50 --stagnation-sec 1800`
 - Dynamic dip-trailing `BUY STOPLOSS_LIMIT`: `tradejack paper-live --refresh-scrip-master --bfo-safe-limits --entry-mode dynamic_buy_stop --offset-value 500 --sl-pct 0.50`
-- Causal 09:20 OR5 move-gate (volatility-regime filter; **not** a standalone profit predictor): append `--move-gate-csv data/history/sensex_5m.csv --move-gate-threshold-bps 50 --move-gate-cutoff 0.60`
+- Causal 09:20 OR5 move-gate (volatility-regime filter; **not** a standalone profit predictor): append `--move-gate-csv data/history/sensex_5m.csv --move-gate-threshold-bps 70 --move-gate-cutoff 0.50` *(or `--move-gate-cutoff 0.65` for ~74.6% precision / lower trade rate)*
 
 ### Honest Fill & `₹10,000` Sizing Reference (Black-76 + Exact Charges)
 

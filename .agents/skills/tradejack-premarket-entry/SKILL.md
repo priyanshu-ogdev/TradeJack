@@ -29,13 +29,13 @@ Never guess option math mentally. Use TradeJack's deterministic pure-stdlib scri
 2. **History freshness & volatility-regime check:**
    ```powershell
    python scripts/fetch_sensex_history.py --merge
-   tradejack move-gate --csv data/history/sensex_5m.csv
+   tradejack move-gate --csv data/history/sensex_5m.csv --threshold-bps 70 --cutoff 0.50
    ```
-   *(With `--merge` and no `--start`, defaults to `latest CSV bar - 2d` so daily sync is 1 fast chunk.)* Treat `move-gate` as a **volatility-regime filter**, never a standalone profit predictor. Record `expected_excursion_bps` and `nested_oos_cutoff`.
+   *(With `--merge` and no `--start`, defaults to `latest CSV bar - 2d` and interval-matched `--out` so daily sync is 1 fast chunk and never mixes `1m` into `sensex_5m.csv`.)* Treat `move-gate` as a **volatility-regime filter**, never a standalone profit predictor. Default threshold is **`70 bps` (`0.70%`)** at cutoff **`0.50`** (`F0.5`/accuracy peak; use **`0.65`** for ~74.6% precision / lower trade rate). Record `expected_excursion_bps` and `nested_oos_cutoff`.
 
 3. **Contract rollover & expiry check:**
    - Lot size: **`20`** through `31DEC2026`, **`25`** from **`07JAN2027`** onward (`calc_strangle_card.py` and `plan-allocation` auto-select by `--expiry-date`, or `--trade-date` when `--expiry-date` is omitted).
-   - Holiday-shifted weekly expiries (`BSE_TRADING_HOLIDAYS_2026_2027`): `2026-03-25`, `2026-05-27`, `2027-04-13`. *(H2 2027 has no full-day weekday holidays; 2023–2025 training dates are not bundled.)*
+   - Holiday-shifted weekly expiries (`BSE_TRADING_HOLIDAYS_2026_2027`): `2026-01-14` (`2026-01-15` BMC elections), `2026-03-25`, `2026-05-27`, `2027-04-13`. *(H2 2027 has no full-day weekday holidays; `DEFAULT_BSE_TRADING_HOLIDAYS` also includes verified 2024–2025 expiry-shifting dates.)*
    - Hard exit: **`12:00:00 IST`** on expiry/0-DTE; **`15:10:00 IST`** on non-expiry days.
 
 4. **On-the-spot 50/50 sizing & exact post-charge Decision Card:**

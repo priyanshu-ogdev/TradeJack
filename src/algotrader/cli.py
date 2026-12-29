@@ -46,6 +46,9 @@ from algotrader.models import (
     Tick,
 )
 from algotrader.move_gate import (
+    DEFAULT_MOVE_GATE_CUTOFF,
+    DEFAULT_MOVE_GATE_CUTOFFS,
+    DEFAULT_MOVE_GATE_THRESHOLD_BPS,
     audit_recent_window,
     build_daily_samples,
     collect_walk_forward_predictions,
@@ -208,8 +211,18 @@ def _add_session_args(cmd: argparse.ArgumentParser, *, include_mode: bool) -> No
         default=None,
         help="Optional 5m Sensex CSV enabling real-time 09:20 OR5 move-gate filter",
     )
-    cmd.add_argument("--move-gate-threshold-bps", type=int, default=50)
-    cmd.add_argument("--move-gate-cutoff", type=float, default=0.60)
+    cmd.add_argument(
+        "--move-gate-threshold-bps",
+        type=int,
+        default=None,
+        help=f"Move-gate bps threshold (default {DEFAULT_MOVE_GATE_THRESHOLD_BPS})",
+    )
+    cmd.add_argument(
+        "--move-gate-cutoff",
+        type=float,
+        default=None,
+        help=f"Move-gate probability cutoff (default {DEFAULT_MOVE_GATE_CUTOFF:.2f})",
+    )
     cmd.add_argument("--move-gate-skip-friday", action="store_true")
     cmd.add_argument("--move-gate-fail-open", action="store_true")
     cmd.add_argument("--allow-reentry", action="store_true")
@@ -468,12 +481,22 @@ def build_parser() -> argparse.ArgumentParser:
     fri_grp.add_argument("--skip-friday", action="store_true", help="Exclude Friday completely")
     mg.add_argument(
         "--cutoffs",
-        default="0.50,0.55,0.60,0.65,0.70,0.75",
+        default=",".join(f"{c:.2f}" for c in DEFAULT_MOVE_GATE_CUTOFFS),
         help="Probability cutoffs to sweep for TP/FP/F1/F0.5",
     )
     mg.add_argument("--audit-since", default=None, help="Audit every day since YYYY-MM-DD")
-    mg.add_argument("--audit-threshold-bps", type=int, default=50)
-    mg.add_argument("--audit-cutoff", type=float, default=0.60)
+    mg.add_argument(
+        "--audit-threshold-bps",
+        "--threshold-bps",
+        type=int,
+        default=DEFAULT_MOVE_GATE_THRESHOLD_BPS,
+    )
+    mg.add_argument(
+        "--audit-cutoff",
+        "--cutoff",
+        type=float,
+        default=DEFAULT_MOVE_GATE_CUTOFF,
+    )
     return parser
 
 
@@ -789,8 +812,8 @@ def _build_session_configs(
     if args.move_gate_csv is not None and not mg_csv:
         raise ValueError("--move-gate-csv cannot be empty or whitespace")
     has_mg_override = (
-        args.move_gate_threshold_bps != 50
-        or not math.isclose(args.move_gate_cutoff, 0.60, abs_tol=1e-9)
+        args.move_gate_threshold_bps is not None
+        or args.move_gate_cutoff is not None
         or args.move_gate_skip_friday
         or args.move_gate_fail_open
     )
@@ -947,8 +970,16 @@ def _build_session_configs(
     mg_cfg = (
         MoveGateConfig(
             history_csv=mg_csv,
-            threshold_bps=args.move_gate_threshold_bps,
-            cutoff=args.move_gate_cutoff,
+            threshold_bps=(
+                args.move_gate_threshold_bps
+                if args.move_gate_threshold_bps is not None
+                else DEFAULT_MOVE_GATE_THRESHOLD_BPS
+            ),
+            cutoff=(
+                args.move_gate_cutoff
+                if args.move_gate_cutoff is not None
+                else DEFAULT_MOVE_GATE_CUTOFF
+            ),
             skip_weekdays=(4,) if args.move_gate_skip_friday else (),
             fail_open=args.move_gate_fail_open,
         )
@@ -1384,13 +1415,16 @@ def _run_move_gate(args: argparse.Namespace) -> int:
         print(
             f"thr={bps}bps({bps / 100:.2f}%) n={ev.total_oos_days} "
             f"base={ev.base_rate:.1%} auc={ev.roc_auc:.3f} "
-            f"brier={ev.brier_model:.4f}(base={ev.brier_base:.4f},or5={ev.brier_or5_rule:.4f}) "
+            f"brier={ev.brier_model:.4f}(base={ev.brier_base:.4f},"
+            f"or5={ev.brier_or5_rule:.4f},rv20={ev.brier_rv20_rule:.4f},"
+            f"auc_rv20={ev.roc_auc_rv20_rule:.3f}) "
             f"skill={ev.brier_skill:+.3f} topQ={ev.precision_top_quartile:.1%}"
         )
     vr = evaluate_walk_forward_variance(samples)
     print(
         f"ridge_excursion n={vr.total_oos_days} actual_mean={vr.mean_actual_bps:.1f}bps "
         f"pred_mean={vr.mean_pred_bps:.1f}bps mae={vr.mae_bps:.1f}bps "
+        f"mae_unsmeared={vr.mae_unsmeared_bps:.1f}bps "
         f"rv20_mae={vr.mae_rv20_baseline_bps:.1f}bps corr={vr.corr:.3f}"
     )
 

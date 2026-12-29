@@ -182,7 +182,7 @@ def test_ml_high_1_2_3_stale_ws_snapshot_sidecar_validation_and_degraded_or5(
 
     # ML-HIGH-2: incompatible config (cutoff mismatch or SKIPPED_WEEKDAY) is ignored on restore.
     store.save_gate_decision(
-        LiveGateDecision(date(2026, 12, 28), 50, 0.50, 0.55, 60.0, True, 300, "GATE_PASS")
+        LiveGateDecision(date(2026, 12, 28), 70, 0.50, 0.55, 60.0, True, 300, "GATE_PASS")
     )
     r_strict = TradingSessionRunner(
         SessionConfig(
@@ -200,7 +200,7 @@ def test_ml_high_1_2_3_stale_ws_snapshot_sidecar_validation_and_degraded_or5(
 
     # Friday skip_weekdays enforced directly in _entry_allowed even if sidecar says GATE_PASS!
     fri = date(2026, 12, 25)
-    store.save_gate_decision(LiveGateDecision(fri, 50, 0.60, 0.80, 90.0, True, 300, "GATE_PASS"))
+    store.save_gate_decision(LiveGateDecision(fri, 70, 0.50, 0.80, 90.0, True, 300, "GATE_PASS"))
     r_fri = TradingSessionRunner(
         SessionConfig(
             fri,

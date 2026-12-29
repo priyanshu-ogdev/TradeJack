@@ -21,7 +21,7 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
 
 from algotrader.broker import SmartAPIBroker, _harden_logzero  # noqa: E402
 from algotrader.broker_errors import redact_secret_text  # noqa: E402
-from algotrader.config import load_broker_config_from_env  # noqa: E402
+from algotrader.config import load_broker_config_from_env, load_static_ips_from_env  # noqa: E402
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 _SENSEX_TOKEN = "99919000"  # noqa: S105
@@ -34,6 +34,26 @@ _CHUNK_DAYS_BY_INTERVAL = {
     "THIRTY_MINUTE": 180,
     "ONE_HOUR": 365,
     "ONE_DAY": 1000,
+}
+_INTERVAL_MINUTES = {
+    "ONE_MINUTE": 1,
+    "THREE_MINUTE": 3,
+    "FIVE_MINUTE": 5,
+    "TEN_MINUTE": 10,
+    "FIFTEEN_MINUTE": 15,
+    "THIRTY_MINUTE": 30,
+    "ONE_HOUR": 60,
+    "ONE_DAY": 1440,
+}
+_DEFAULT_OUT_BY_INTERVAL = {
+    "ONE_MINUTE": "data/history/sensex_1m.csv",
+    "THREE_MINUTE": "data/history/sensex_3m.csv",
+    "FIVE_MINUTE": "data/history/sensex_5m.csv",
+    "TEN_MINUTE": "data/history/sensex_10m.csv",
+    "FIFTEEN_MINUTE": "data/history/sensex_15m.csv",
+    "THIRTY_MINUTE": "data/history/sensex_30m.csv",
+    "ONE_HOUR": "data/history/sensex_1h.csv",
+    "ONE_DAY": "data/history/sensex_1d.csv",
 }
 
 
@@ -49,29 +69,63 @@ def _is_rate_error(text: str) -> bool:
     return any(k in low for k in ("rate", "throttl", "too many")) or bool(_HTTP_429_RE.search(low))
 
 
+def _effective_fromdate(start_d: date, end_d: date, today_ist: date | None = None) -> date:
+    """Pull fromdate back 1 day when start_d == today to bypass SmartAPI v2 false rate limits."""
+    ref_today = today_ist if today_ist is not None else datetime.now(_IST).date()
+    if start_d == ref_today and end_d == ref_today:
+        return start_d - timedelta(days=1)
+    return start_d
+
+
+def _check_merge_interval_match(
+    rows_by_ts: dict[str, tuple[object, object, object, object, object]],
+    norm_interval: str,
+) -> None:
+    if len(rows_by_ts) < 2:
+        return
+    expected_min = _INTERVAL_MINUTES[norm_interval]
+    parsed = sorted(datetime.fromisoformat(ts) for ts in rows_by_ts)
+    min_delta: int | None = None
+    for prev, cur in zip(parsed, parsed[1:], strict=False):
+        if expected_min < 1440 and prev.date() != cur.date():
+            continue
+        diff_min = round((cur - prev).total_seconds() / 60.0)
+        if diff_min > 0 and (min_delta is None or diff_min < min_delta):
+            min_delta = diff_min
+    if min_delta is not None and min_delta != expected_min:
+        raise ValueError(
+            f"Refusing to merge {norm_interval} ({expected_min}m) into CSV with "
+            f"detected {min_delta}m bar spacing; pass a separate --out path"
+        )
+
+
 def _fetch_chunk(
     client: _CandleClient,
     start_d: date,
     end_d: date,
     interval: str,
     sleep_sec: float,
+    *,
+    today_ist: date | None = None,
 ) -> list[list[object]]:
+    eff_start = _effective_fromdate(start_d, end_d, today_ist)
     payload = {
         "exchange": "BSE",
         "symboltoken": _SENSEX_TOKEN,
         "interval": interval,
-        "fromdate": f"{start_d.isoformat()} 09:15",
+        "fromdate": f"{eff_start.isoformat()} 09:15",
         "todate": f"{end_d.isoformat()} 15:30",
     }
     backoff = max(sleep_sec, 1.0)
     for attempt in range(4):
-        time.sleep(sleep_sec if attempt == 0 else backoff)
+        wait_s = sleep_sec if attempt == 0 else backoff
+        time.sleep(wait_s)
         try:
             resp = client.getCandleData(payload)
         except Exception as exc:  # noqa: BLE001 — SmartAPI raises custom DataException on 403
             if _is_rate_error(str(exc)) and attempt < 3:
-                print(f"  rate-limited on {start_d}..{end_d}, backing off {backoff:.1f}s")
                 backoff *= 2.0
+                print(f"  rate-limited on {eff_start}..{end_d}, backing off {backoff:.1f}s")
                 continue
             raise RuntimeError(redact_secret_text(str(exc))) from None
         if isinstance(resp, dict) and resp.get("status") is True:
@@ -85,11 +139,12 @@ def _fetch_chunk(
         code = resp.get("errorcode", "") if isinstance(resp, dict) else ""
         if _is_rate_error(msg) and attempt < 3:
             backoff *= 2.0
+            print(f"  rate-limited ({code}) on {eff_start}..{end_d}, backing off {backoff:.1f}s")
             continue
         if isinstance(resp, dict) and (resp.get("status") is False or code):
-            raise RuntimeError(f"SmartAPI candle error {code} on {start_d}..{end_d}: {msg}")
-        raise RuntimeError(f"Malformed candle response on {start_d}..{end_d}: {msg}")
-    raise RuntimeError(f"Rate-limit retries exhausted for {start_d}..{end_d}")
+            raise RuntimeError(f"SmartAPI candle error {code} on {eff_start}..{end_d}: {msg}")
+        raise RuntimeError(f"Malformed candle response on {eff_start}..{end_d}: {msg}")
+    raise RuntimeError(f"Rate-limit retries exhausted for {eff_start}..{end_d}")
 
 
 _REQUIRED_CSV_COLS = ("timestamp", "open", "high", "low", "close", "volume")
@@ -210,6 +265,10 @@ def _login_candle_client(env_file: str) -> tuple[Any, str]:
     _harden_logzero()
     SmartAPIBroker.reject_proxy_or_custom_ca_env()
     client = smart_mod.SmartConnect(api_key=b_cfg.api_key, root=root_url)
+    static_v4, static_v6 = load_static_ips_from_env(env_file)
+    expected_ip = static_v6 if b_cfg.use_ipv6_endpoint else static_v4
+    if expected_ip:
+        client.clientPublicIp = expected_ip
     SmartAPIBroker._disable_client_env_proxies(client)
     _harden_logzero()
     totp = pyotp_mod.TOTP(b_cfg.totp_secret).now()
@@ -222,6 +281,26 @@ def _login_candle_client(env_file: str) -> tuple[Any, str]:
     return client, b_cfg.client_code
 
 
+def _ingest_chunk_rows(
+    batch: list[list[object]],
+    rows_by_ts: dict[str, tuple[object, object, object, object, object]],
+    min_keep_date: date,
+) -> int:
+    skipped = 0
+    for rec in batch:
+        if not isinstance(rec, list) or len(rec) < 6:
+            skipped += 1
+            continue
+        valid = _validate_candle_row(rec[0], rec[1], rec[2], rec[3], rec[4], rec[5])
+        if valid is None:
+            skipped += 1
+            continue
+        if datetime.fromisoformat(valid[0]).date() < min_keep_date:
+            continue
+        rows_by_ts[valid[0]] = valid[1:]
+    return skipped
+
+
 def fetch_sensex_history(
     start_date: date,
     end_date: date,
@@ -231,6 +310,9 @@ def fetch_sensex_history(
     interval: str = "FIVE_MINUTE",
     sleep_sec: float = 1.0,
     merge: bool = False,
+    allow_partial_today: bool = False,
+    initial_rows: dict[str, tuple[object, object, object, object, object]] | None = None,
+    now_ist: datetime | None = None,
 ) -> int:
     """Download BSE Sensex spot OHLC candles safely into a deduplicated CSV."""
     if start_date > end_date:
@@ -240,27 +322,36 @@ def fetch_sensex_history(
         raise ValueError(
             f"Unsupported interval {interval!r}; expected one of {sorted(_CHUNK_DAYS_BY_INTERVAL)}"
         )
+    ref_now = now_ist if now_ist is not None else datetime.now(_IST)
+    if (
+        end_date == ref_now.date()
+        and (ref_now.hour, ref_now.minute) < (15, 35)
+        and not allow_partial_today
+    ):
+        raise ValueError(
+            "Refusing to fetch incomplete today bars before 15:35 IST; "
+            "pass --allow-partial-today to override"
+        )
+    rows_by_ts = (
+        dict(initial_rows)
+        if (merge and initial_rows is not None)
+        else (_load_existing_rows(out_path) if merge else {})
+    )
+    if merge:
+        _check_merge_interval_match(rows_by_ts, norm_interval)
     chunk_days = _CHUNK_DAYS_BY_INTERVAL[norm_interval]
     client, client_code = _login_candle_client(env_file)
 
-    rows_by_ts = _load_existing_rows(out_path) if merge else {}
     try:
         cur = start_date
         while cur <= end_date:
             chunk_end = min(end_date, cur + timedelta(days=chunk_days - 1))
-            batch = _fetch_chunk(client, cur, chunk_end, norm_interval, sleep_sec)
+            batch = _fetch_chunk(
+                client, cur, chunk_end, norm_interval, sleep_sec, today_ist=ref_now.date()
+            )
             if not batch and _has_weekday(cur, chunk_end):
                 print(f"  WARNING: empty weekday chunk {cur}..{chunk_end}")
-            skipped = 0
-            for rec in batch:
-                if not isinstance(rec, list) or len(rec) < 6:
-                    skipped += 1
-                    continue
-                valid = _validate_candle_row(rec[0], rec[1], rec[2], rec[3], rec[4], rec[5])
-                if valid is None:
-                    skipped += 1
-                    continue
-                rows_by_ts[valid[0]] = valid[1:]
+            skipped = _ingest_chunk_rows(batch, rows_by_ts, cur)
             if skipped:
                 print(f"  WARNING: skipped {skipped} invalid API rows in {cur}..{chunk_end}")
             print(f"fetched {cur}..{chunk_end}: {len(batch)} rows (unique={len(rows_by_ts)})")
@@ -288,26 +379,37 @@ def main() -> int:
     )
     parser.add_argument("--end", default=default_end.isoformat(), help="End YYYY-MM-DD")
     parser.add_argument("--interval", default="FIVE_MINUTE")
-    parser.add_argument("--out", default="data/history/sensex_5m.csv")
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="Output CSV path (default: interval-matched data/history/sensex_<tf>.csv)",
+    )
     parser.add_argument("--env-file", default=".env")
     parser.add_argument("--sleep-sec", type=float, default=1.0)
     parser.add_argument("--merge", action="store_true", help="Merge into existing output CSV")
+    parser.add_argument(
+        "--allow-partial-today",
+        action="store_true",
+        help="Allow fetching incomplete intraday bars for today before 15:35 IST",
+    )
     args = parser.parse_args()
 
     if not math.isfinite(args.sleep_sec) or args.sleep_sec < 0.0:
         raise ValueError(f"--sleep-sec must be finite >= 0, got {args.sleep_sec}")
     if args.sleep_sec < 0.5:
         print("  WARNING: clamping --sleep-sec below 0.5s up to 0.5s to respect SmartAPI limits")
-    out_path = Path(args.out)
+    norm_interval = args.interval.strip().upper()
+    if norm_interval not in _DEFAULT_OUT_BY_INTERVAL:
+        raise ValueError(
+            f"Unsupported interval {args.interval!r}; "
+            f"expected one of {sorted(_CHUNK_DAYS_BY_INTERVAL)}"
+        )
+    out_path = Path(args.out or _DEFAULT_OUT_BY_INTERVAL[norm_interval])
+    existing = _load_existing_rows(out_path) if (args.merge and out_path.exists()) else None
     if args.start is not None:
         start_d = date.fromisoformat(args.start)
-    elif args.merge and out_path.exists():
-        existing = _load_existing_rows(out_path)
-        start_d = (
-            datetime.fromisoformat(max(existing.keys())).date() - timedelta(days=2)
-            if existing
-            else date(2021, 1, 1)
-        )
+    elif existing:
+        start_d = datetime.fromisoformat(max(existing.keys())).date() - timedelta(days=2)
     else:
         start_d = date(2021, 1, 1)
     count = fetch_sensex_history(
@@ -315,11 +417,14 @@ def main() -> int:
         date.fromisoformat(args.end),
         out_path,
         env_file=args.env_file,
-        interval=args.interval,
+        interval=norm_interval,
         sleep_sec=max(0.5, args.sleep_sec),
         merge=args.merge,
+        allow_partial_today=args.allow_partial_today,
+        initial_rows=existing,
+        now_ist=now_ist,
     )
-    print(f"saved {count} unique bars -> {args.out}")
+    print(f"saved {count} unique bars -> {out_path}")
     return 0
 
 

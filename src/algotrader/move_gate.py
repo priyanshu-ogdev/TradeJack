@@ -8,6 +8,22 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+DEFAULT_MOVE_GATE_THRESHOLD_BPS = 70
+# At 70bps (n=1197 OOS), 0.50 maximizes F0.5 (0.586) & accuracy (70.3%) and wins 16/20 nested folds.
+DEFAULT_MOVE_GATE_CUTOFF = 0.50
+DEFAULT_MOVE_GATE_CUTOFFS: tuple[float, ...] = (
+    0.30,
+    0.35,
+    0.40,
+    0.45,
+    0.50,
+    0.55,
+    0.60,
+    0.65,
+    0.70,
+    0.75,
+)
+
 FEATURE_NAMES: tuple[str, ...] = (
     "abs_open_gap_bps",
     "or5_range_bps",
@@ -99,6 +115,8 @@ class GateEvaluation:
     precision_at_50: float
     hit_rate_skipped_at_50: float
     precision_top_quartile: float
+    brier_rv20_rule: float = 0.0
+    roc_auc_rv20_rule: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +129,7 @@ class VarianceRegressionEval:
     mae_bps: float
     mae_rv20_baseline_bps: float
     corr: float
+    mae_unsmeared_bps: float = 0.0
 
 
 _IST = timezone(timedelta(hours=5, minutes=30))
@@ -122,12 +141,27 @@ _SENSEX_FRI_START = date(2023, 5, 15)
 _SENSEX_TUE_START = date(2025, 1, 1)
 _SENSEX_THU_START = date(2025, 9, 1)
 
+# Verified 2024-2025 BSE expiry-shifting holidays (partial historical set; not exhaustive).
+BSE_TRADING_HOLIDAYS_2024_2025: frozenset[date] = frozenset(
+    {
+        # 2024 (shifted Fri expiry -> Thu)
+        date(2024, 1, 26),  # Republic Day
+        date(2024, 3, 8),  # Mahashivratri
+        date(2024, 3, 29),  # Good Friday
+        date(2024, 11, 1),  # Diwali Laxmi Pujan (Muhurat only; shifts Fri expiry -> Thu 2024-10-31)
+        date(2024, 11, 15),  # Guru Nanak Jayanti
+        # 2025 (shifted Thu expiry -> Wed)
+        date(2025, 10, 2),  # Mahatma Gandhi Jayanti / Dussehra
+        date(2025, 12, 25),  # Christmas
+    }
+)
+
 # Official BSE India full-day weekday trading holidays (2026 & H1 2027).
 # H2 2027 has no scheduled full-day weekday holidays (Fri 2027-10-29 is Muhurat trading).
-# Note: 2023-2025 historical holiday dates are not bundled; pass custom `holidays` if available.
 BSE_TRADING_HOLIDAYS_2026_2027: frozenset[date] = frozenset(
     {
         # 2026
+        date(2026, 1, 15),  # BMC / Maharashtra Municipal Elections (shifts Thu expiry -> Wed 01-14)
         date(2026, 1, 26),  # Republic Day
         date(2026, 3, 3),  # Holi
         date(2026, 3, 26),  # Shri Ram Navami (shifts Thu expiry -> Wed 2026-03-25)
@@ -156,6 +190,10 @@ BSE_TRADING_HOLIDAYS_2026_2027: frozenset[date] = frozenset(
     }
 )
 
+DEFAULT_BSE_TRADING_HOLIDAYS: frozenset[date] = (
+    BSE_TRADING_HOLIDAYS_2024_2025 | BSE_TRADING_HOLIDAYS_2026_2027
+)
+
 
 def _sensex_expiry_weekday(trade_d: date) -> int | None:
     if trade_d >= _SENSEX_THU_START:
@@ -170,7 +208,7 @@ def _sensex_expiry_weekday(trade_d: date) -> int | None:
 def is_sensex_weekly_expiry_day(
     trade_d: date,
     *,
-    holidays: frozenset[date] = BSE_TRADING_HOLIDAYS_2026_2027,
+    holidays: frozenset[date] = DEFAULT_BSE_TRADING_HOLIDAYS,
 ) -> bool:
     """Return True if trade_d is the BSE Sensex weekly expiry (holiday-shifted backward)."""
     if trade_d.weekday() >= 5 or trade_d in holidays:
@@ -329,7 +367,7 @@ def _build_features(
     or5: Bar5m,
     history: list[tuple[float, float, float, float, float]],
     *,
-    holidays: frozenset[date] = BSE_TRADING_HOLIDAYS_2026_2027,
+    holidays: frozenset[date] = DEFAULT_BSE_TRADING_HOLIDAYS,
 ) -> tuple[float, ...]:
     _, prev_h, prev_l, prev_c, prev_rng_bps = history[-1]
     prev2_c = history[-2][3]
@@ -366,7 +404,7 @@ def build_daily_samples(
     expiry_exit_hhmm: tuple[int, int] = (12, 0),
     regular_exit_hhmm: tuple[int, int] = (15, 10),
     min_history_bars: int = _MIN_COMPLETE_DAY_BARS,
-    holidays: frozenset[date] = BSE_TRADING_HOLIDAYS_2026_2027,
+    holidays: frozenset[date] = DEFAULT_BSE_TRADING_HOLIDAYS,
 ) -> list[DaySample]:
     """Build strictly causal 09:20 IST samples (excludes weekend/short special sessions).
 
@@ -505,12 +543,13 @@ def _backtrack_logistic_step(
     d = len(weights)
     dir_deriv = -sum(g * s for g, s in zip(grad, step, strict=True))
     cur_loss = _logistic_nll(x_rows, y_vals, bias, weights, l2_reg)
+    armijo_tol = 1e-12 * max(1.0, abs(cur_loss))
     alpha = 1.0
     while alpha >= 1e-4:
         cand_b = bias - alpha * step[0]
         cand_w = [weights[j] - alpha * step[j + 1] for j in range(d)]
         cand_loss = _logistic_nll(x_rows, y_vals, cand_b, cand_w, l2_reg)
-        if cand_loss <= cur_loss + 1e-4 * alpha * dir_deriv:
+        if cand_loss <= cur_loss + 1e-4 * alpha * dir_deriv + armijo_tol:
             return cand_b, cand_w, alpha
         alpha *= 0.5
     return bias, weights, 0.0
@@ -566,20 +605,29 @@ def fit_logistic_l2(
     bias = math.log(p_bar / (1.0 - p_bar))
     weights = [0.0] * d
     converged = False
+    line_search_stopped = False
 
     for _ in range(max_iter):
         grad, hess = _logistic_grad_hess(x_rows, y_vals, bias, weights, l2_reg)
         step = _solve_linear(hess, grad)
+        dir_deriv = -sum(g * s for g, s in zip(grad, step, strict=True))
+        if max(abs(g) for g in grad) < 1e-4 or 0.5 * (-dir_deriv) < 1e-10:
+            converged = True
+            break
         bias, weights, alpha = _backtrack_logistic_step(
             x_rows, y_vals, bias, weights, grad, step, l2_reg
         )
         if alpha == 0.0:
+            line_search_stopped = True
             break
         if max(abs(alpha * s) for s in step) < 1e-6 and max(abs(g) for g in grad) < 1e-4:
             converged = True
             break
     if not converged:
-        logger.warning("fit_logistic_l2 did not fully converge (max_iter=%d)", max_iter)
+        if line_search_stopped:
+            logger.warning("fit_logistic_l2 line search reached float64 floor before convergence")
+        else:
+            logger.warning("fit_logistic_l2 did not fully converge (max_iter=%d)", max_iter)
     return bias, weights
 
 
@@ -751,10 +799,12 @@ def _pick_best_fhalf_cutoff(
     cutoffs: Sequence[float],
 ) -> float:
     best_cut = cutoffs[0]
-    best_key: tuple[float, float] | None = None
+    best_key: tuple[int, float, float] | None = None
     for cand in cutoffs:
         cm = compute_threshold_metrics(prior_y, prior_p, cand)
-        key = (cm.f_half, cand)
+        has_trades = 1 if (cm.tp + cm.fp) > 0 else 0
+        # Prefer active cutoffs; only tie-break higher cutoff when f_half > 0 or all inactive.
+        key = (has_trades, cm.f_half, cand if has_trades else -cand)
         if best_key is None or key > best_key:
             best_key = key
             best_cut = cand
@@ -777,9 +827,9 @@ def _validate_nested_cutoff_args(
 def evaluate_nested_oos_cutoff(
     samples: Sequence[DaySample],
     threshold_bps: int,
-    cutoffs: Sequence[float] = (0.45, 0.50, 0.55, 0.60, 0.65, 0.70),
+    cutoffs: Sequence[float] = DEFAULT_MOVE_GATE_CUTOFFS,
     *,
-    default_cutoff: float = 0.60,
+    default_cutoff: float = DEFAULT_MOVE_GATE_CUTOFF,
     min_prior_oos: int = 60,
     min_train_days: int = 250,
     test_step_days: int = 60,
@@ -816,6 +866,33 @@ def evaluate_nested_oos_cutoff(
     )
 
 
+def _collect_rv20_oos_probs(
+    samples: Sequence[DaySample],
+    threshold_bps: int,
+    *,
+    min_train_days: int,
+    test_step_days: int,
+    purge_days: int,
+    l2_reg: float,
+) -> list[float]:
+    p_rv20_oos: list[float] = []
+    cursor = min_train_days + purge_days
+    while cursor < len(samples):
+        train_end = cursor - purge_days
+        test_end = min(cursor + test_step_days, len(samples))
+        train = samples[:train_end]
+        test = samples[cursor:test_end]
+        y_tr = [1 if s.max_excursion_bps >= threshold_bps else 0 for s in train]
+        rv_tr = [[s.features[6]] for s in train]
+        rv_te = [[s.features[6]] for s in test]
+        means, stds = _fit_scaler(rv_tr)
+        b_rv, w_rv = fit_logistic_l2(_transform(rv_tr, means, stds), y_tr, l2_reg=l2_reg)
+        for rt in _transform(rv_te, means, stds):
+            p_rv20_oos.append(_sigmoid(b_rv + w_rv[0] * rt[0]))
+        cursor = test_end
+    return p_rv20_oos
+
+
 def evaluate_walk_forward_threshold(
     samples: Sequence[DaySample],
     threshold_bps: int,
@@ -834,11 +911,20 @@ def evaluate_walk_forward_threshold(
         purge_days=purge_days,
         l2_reg=l2_reg,
     )
+    p_rv20_oos = _collect_rv20_oos_probs(
+        samples,
+        threshold_bps,
+        min_train_days=min_train_days,
+        test_step_days=test_step_days,
+        purge_days=purge_days,
+        l2_reg=l2_reg,
+    )
 
     n = len(y_oos)
     brier_m = sum((p - y) ** 2 for p, y in zip(p_oos, y_oos, strict=True)) / n
     brier_b = sum((p - y) ** 2 for p, y in zip(p_base_oos, y_oos, strict=True)) / n
     brier_o = sum((p - y) ** 2 for p, y in zip(p_or5_oos, y_oos, strict=True)) / n
+    brier_rv = sum((p - y) ** 2 for p, y in zip(p_rv20_oos, y_oos, strict=True)) / n
     picked = [y for p, y in zip(p_oos, y_oos, strict=True) if p >= 0.5]
     skipped = [y for p, y in zip(p_oos, y_oos, strict=True) if p < 0.5]
     top_k = max(1, n // 4)
@@ -857,6 +943,8 @@ def evaluate_walk_forward_threshold(
         precision_at_50=(sum(picked) / len(picked)) if picked else 0.0,
         hit_rate_skipped_at_50=(sum(skipped) / len(skipped)) if skipped else 0.0,
         precision_top_quartile=sum(y_oos[i] for i in top_idx) / top_k,
+        brier_rv20_rule=brier_rv,
+        roc_auc_rv20_rule=compute_roc_auc(y_oos, p_rv20_oos),
     )
 
 
@@ -882,8 +970,8 @@ def _classify_day_outcome(
 def audit_recent_window(
     samples: Sequence[DaySample],
     *,
-    threshold_bps: int = 50,
-    cutoff: float = 0.60,
+    threshold_bps: int = DEFAULT_MOVE_GATE_THRESHOLD_BPS,
+    cutoff: float = DEFAULT_MOVE_GATE_CUTOFF,
     window_start: date,
     purge_days: int = 5,
     l2_reg: float = 10.0,
@@ -954,6 +1042,7 @@ def evaluate_walk_forward_variance(
         raise ValueError("min_train_days>=1, test_step_days>=1, purge_days>=0 required")
     actuals: list[float] = []
     preds: list[float] = []
+    preds_unsmeared: list[float] = []
     rv20_preds: list[float] = []
 
     cursor = min_train_days + purge_days
@@ -975,10 +1064,10 @@ def evaluate_walk_forward_variance(
             sum(s.features[6] for s in train), 1e-6
         )
         for st, xt in zip(test, _transform(x_te_raw, means, stds), strict=True):
+            raw_pred = _clamped_exp(bias + sum(weights[j] * xt[j] for j in range(len(weights))))
             actuals.append(st.max_excursion_bps)
-            preds.append(
-                smear * _clamped_exp(bias + sum(weights[j] * xt[j] for j in range(len(weights))))
-            )
+            preds_unsmeared.append(raw_pred)
+            preds.append(smear * raw_pred)
             rv20_preds.append(st.features[6] * rv_ratio)
         cursor = test_end
 
@@ -988,6 +1077,7 @@ def evaluate_walk_forward_variance(
     mean_a = sum(actuals) / n
     mean_p = sum(preds) / n
     mae = sum(abs(a - p) for a, p in zip(actuals, preds, strict=True)) / n
+    mae_unsm = sum(abs(a - p) for a, p in zip(actuals, preds_unsmeared, strict=True)) / n
     mae_rv = sum(abs(a - p) for a, p in zip(actuals, rv20_preds, strict=True)) / n
     cov = sum((a - mean_a) * (p - mean_p) for a, p in zip(actuals, preds, strict=True))
     den_a = math.sqrt(sum((a - mean_a) ** 2 for a in actuals))
@@ -1000,6 +1090,7 @@ def evaluate_walk_forward_variance(
         mae_bps=mae,
         mae_rv20_baseline_bps=mae_rv,
         corr=corr,
+        mae_unsmeared_bps=mae_unsm,
     )
 
 
@@ -1050,6 +1141,7 @@ class PreparedMoveGate:
     weights_r: tuple[float, ...]
     day_hist: tuple[tuple[float, float, float, float, float], ...]
     smear_factor: float = 1.0
+    holidays: frozenset[date] = DEFAULT_BSE_TRADING_HOLIDAYS
 
 
 def _last_complete_weekday_date(bars: Sequence[Bar5m]) -> date | None:
@@ -1063,39 +1155,81 @@ def _last_complete_weekday_date(bars: Sequence[Bar5m]) -> date | None:
     return max(complete) if complete else None
 
 
+def _count_missing_trading_days(
+    last_d: date,
+    trade_d: date,
+    holidays: frozenset[date],
+) -> int:
+    missing = 0
+    cur = last_d + timedelta(days=1)
+    while cur < trade_d:
+        if cur.weekday() < 5 and cur not in holidays:
+            missing += 1
+        cur += timedelta(days=1)
+    return missing
+
+
+def _check_history_freshness(
+    prior_bars: Sequence[Bar5m],
+    trade_d: date,
+    *,
+    max_history_age_days: int | None,
+    max_missing_trading_days: int | None,
+    holidays: frozenset[date],
+) -> bool:
+    if max_history_age_days is None and max_missing_trading_days is None:
+        return True
+    last_d = _last_complete_weekday_date(prior_bars)
+    if last_d is None:
+        return False
+    if max_history_age_days is not None and (trade_d - last_d).days > max_history_age_days:
+        raise ValueError(f"Move-gate history CSV stale: last bar {last_d} vs trade date {trade_d}")
+    if max_missing_trading_days is not None:
+        missing = _count_missing_trading_days(last_d, trade_d, holidays)
+        if missing > max_missing_trading_days:
+            raise ValueError(
+                f"Move-gate history CSV stale: missing {missing} trading day(s) "
+                f"between {last_d} and {trade_d}"
+            )
+    return True
+
+
 def prepare_live_move_gate(
     history_bars: Sequence[Bar5m],
     trade_d: date,
     *,
-    threshold_bps: int = 50,
-    cutoff: float = 0.60,
+    threshold_bps: int = DEFAULT_MOVE_GATE_THRESHOLD_BPS,
+    cutoff: float = DEFAULT_MOVE_GATE_CUTOFF,
     skip_weekdays: tuple[int, ...] = (),
     min_train_days: int = 250,
     l2_reg: float = 10.0,
     ridge_l2: float = 20.0,
     max_history_age_days: int | None = None,
+    max_missing_trading_days: int | None = None,
     expiry_exit_hhmm: tuple[int, int] = (12, 0),
     regular_exit_hhmm: tuple[int, int] = (15, 10),
-    holidays: frozenset[date] = BSE_TRADING_HOLIDAYS_2026_2027,
+    holidays: frozenset[date] = DEFAULT_BSE_TRADING_HOLIDAYS,
 ) -> PreparedMoveGate | None:
     """Fit logistic/ridge move-gate once pre-market strictly on completed days < trade_d."""
     if isinstance(threshold_bps, bool) or threshold_bps <= 0 or min_train_days < 1:
         raise ValueError("threshold_bps and min_train_days must be positive ints")
     if not math.isfinite(cutoff) or not (0.0 < cutoff < 1.0):
         raise ValueError(f"cutoff must be in (0, 1), got {cutoff}")
+    if max_missing_trading_days is not None and max_missing_trading_days < 0:
+        raise ValueError(f"max_missing_trading_days must be >= 0, got {max_missing_trading_days}")
     if trade_d.weekday() in skip_weekdays:
         return None
     prior_bars = [b for b in history_bars if b.ts_ist.date() < trade_d]
     if not prior_bars:
         return None
-    if max_history_age_days is not None:
-        last_d = _last_complete_weekday_date(prior_bars)
-        if last_d is None:
-            return None
-        if (trade_d - last_d).days > max_history_age_days:
-            raise ValueError(
-                f"Move-gate history CSV stale: last bar {last_d} vs trade date {trade_d}"
-            )
+    if not _check_history_freshness(
+        prior_bars,
+        trade_d,
+        max_history_age_days=max_history_age_days,
+        max_missing_trading_days=max_missing_trading_days,
+        holidays=holidays,
+    ):
+        return None
     samples = build_daily_samples(
         prior_bars,
         skip_weekdays=skip_weekdays,
@@ -1130,6 +1264,7 @@ def prepare_live_move_gate(
         weights_r=tuple(w_r),
         day_hist=tuple(day_hist),
         smear_factor=smear,
+        holidays=holidays,
     )
 
 
@@ -1143,7 +1278,9 @@ def score_prepared_gate(prepared: PreparedMoveGate, or5_bar: Bar5m) -> LiveGateD
         or or5_bar.high < max(or5_bar.open, or5_bar.close)
     ):
         raise ValueError("OR5 bar contains invalid, non-finite, or out-of-order OHLC prices")
-    feat_today = _build_features(prepared.trade_date, or5_bar, list(prepared.day_hist))
+    feat_today = _build_features(
+        prepared.trade_date, or5_bar, list(prepared.day_hist), holidays=prepared.holidays
+    )
     if not all(math.isfinite(v) for v in feat_today):
         raise ValueError("Computed non-finite live move-gate feature vector")
     x_te = _transform([feat_today], prepared.means, prepared.stds)[0]
@@ -1173,14 +1310,15 @@ def score_live_day(
     trade_d: date,
     or5_bar: Bar5m,
     *,
-    threshold_bps: int = 50,
-    cutoff: float = 0.60,
+    threshold_bps: int = DEFAULT_MOVE_GATE_THRESHOLD_BPS,
+    cutoff: float = DEFAULT_MOVE_GATE_CUTOFF,
     skip_weekdays: tuple[int, ...] = (),
     min_train_days: int = 250,
     l2_reg: float = 10.0,
     ridge_l2: float = 20.0,
     max_history_age_days: int | None = None,
-    holidays: frozenset[date] = BSE_TRADING_HOLIDAYS_2026_2027,
+    max_missing_trading_days: int | None = None,
+    holidays: frozenset[date] = DEFAULT_BSE_TRADING_HOLIDAYS,
 ) -> LiveGateDecision:
     """Score today's 09:15-09:20 OR5 bar strictly against completed prior days."""
     if trade_d.weekday() in skip_weekdays:
@@ -1204,6 +1342,7 @@ def score_live_day(
         l2_reg=l2_reg,
         ridge_l2=ridge_l2,
         max_history_age_days=max_history_age_days,
+        max_missing_trading_days=max_missing_trading_days,
         holidays=holidays,
     )
     if prepared is None:

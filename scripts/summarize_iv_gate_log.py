@@ -16,6 +16,9 @@ _IV_RE = re.compile(
     r"exp_exc_bps=(?P<exp>\d+(?:\.\d+)?)"
     r"(?:\s+be_ratio=(?P<be>\d+(?:\.\d+)?))?\s+"
     r"p_move=(?P<pm>\d+(?:\.\d+)?)"
+    r"(?:\s+thr_bps=(?P<thr>\d+))?"
+    r"(?:\s+cut=(?P<cut>\d+(?:\.\d+)?))?"
+    r"(?:\s+reason=(?P<reason>[A-Z_]+))?"
 )
 
 
@@ -81,6 +84,9 @@ def _parse_iv_gate_line(line: str) -> dict[str, str] | None:
         "be_ratio_raw": repr(be_val) if be_val is not None else "",
         "be_kind": be_kind,
         "p_move": f"{p_move:.3f}",
+        "thr_bps": m.group("thr") or "n/a",
+        "cut": m.group("cut") or "n/a",
+        "reason": m.group("reason") or "n/a",
     }
 
 
@@ -133,9 +139,12 @@ def main() -> int:
     rows, skipped = _parse_iv_gate_with_stats(target)
     print(f"records={len(rows)} skipped={skipped}")
     for r in rows:
+        extra = ""
+        if r["thr_bps"] != "n/a" or r["cut"] != "n/a" or r["reason"] != "n/a":
+            extra = f" thr_bps={r['thr_bps']} cut={r['cut']} reason={r['reason']}"
         print(
             f"{r['date']} prem_bps={r['prem_bps']} strangle_be_bps={r['strangle_be_bps']} "
-            f"exp_exc_bps={r['exp_exc_bps']} be_ratio={r['be_ratio']} p_move={r['p_move']}"
+            f"exp_exc_bps={r['exp_exc_bps']} be_ratio={r['be_ratio']} p_move={r['p_move']}{extra}"
         )
     strangle_be = [
         float(r["be_ratio_raw"]) for r in rows if r["be_kind"] == "strangle" and r["be_ratio_raw"]

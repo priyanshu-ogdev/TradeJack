@@ -1622,8 +1622,8 @@ def test_deep_audit_remaining_bugs_and_lot_size_rules(tmp_path: Path) -> None:
     ]
     mg_runner._prepared_gate = PreparedMoveGate(
         date(2026, 12, 28),
-        50,
-        0.6,
+        70,
+        0.50,
         (),
         300,
         (0.0,) * 13,
