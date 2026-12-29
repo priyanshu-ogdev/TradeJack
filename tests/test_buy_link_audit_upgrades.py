@@ -1413,7 +1413,6 @@ def test_deep_audit_remaining_bugs_and_lot_size_rules(tmp_path: Path) -> None:
     import queue
     import threading
     import time
-    from datetime import UTC, datetime
 
     import pytest
 
@@ -1424,7 +1423,7 @@ def test_deep_audit_remaining_bugs_and_lot_size_rules(tmp_path: Path) -> None:
     from algotrader.dynamic_entry import DynamicEntryConfig, LegEntryWatch, WatchStatus
     from algotrader.dynamic_pair import DynamicPairConfig, DynamicPairState, PairStatus
     from algotrader.models import OrderIntent, OrderType, OrderVariety, Side
-    from algotrader.move_gate import Bar5m, PreparedMoveGate
+    from algotrader.move_gate import PreparedMoveGate
     from algotrader.risk_guard import TokenBucketRateLimiter
     from algotrader.runner import MoveGateConfig
     from algotrader.strategy import StrangleEngine, StrangleState
@@ -1611,27 +1610,19 @@ def test_deep_audit_remaining_bugs_and_lot_size_rules(tmp_path: Path) -> None:
         PaperBroker(costs),
         JsonStateStore(tmp_path / "late_or5.json"),
     )
-    mg_runner._gate_history = [
-        Bar5m(
-            datetime(2026, 12, 24, 9, 15, tzinfo=UTC),
-            100.0,
-            101.0,
-            99.0,
-            100.0,
-        )
-    ]
+    mg_runner._gate_history_loaded = True
     mg_runner._prepared_gate = PreparedMoveGate(
         date(2026, 12, 28),
         70,
         0.50,
         (),
         300,
-        (0.0,) * 13,
-        (1.0,) * 13,
+        (0.0,) * 12,
+        (1.0,) * 12,
         0.0,
-        (0.0,) * 13,
+        (0.0,) * 12,
         0.0,
-        (0.0,) * 13,
+        (0.0,) * 12,
         (),
     )
     mg_runner.process_tick(Tick("99919000", 8_000_000, 0, 0, 1_000, parse_ist_time_sec("09:16:00")))

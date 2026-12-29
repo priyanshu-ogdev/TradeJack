@@ -118,7 +118,7 @@ def test_cli_separate_default_ledgers_and_nested_oos_cutoff() -> None:
     for i in range(420):
         d = start + timedelta(days=i)
         strong = (i % 2) == 0
-        feats = tuple([1.0 if strong else -1.0] * 13)
+        feats = tuple([1.0 if strong else -1.0] * 12)
         samples.append(
             DaySample(
                 trade_date=d,

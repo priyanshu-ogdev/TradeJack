@@ -8,8 +8,15 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from algotrader.move_gate_eval import compute_lognormal_quantiles
+from algotrader.move_gate_reg import (
+    RichDaySummary,
+    build_f3_core_features,
+    compute_rich_day_summary,
+)
+
 DEFAULT_MOVE_GATE_THRESHOLD_BPS = 70
-# At 70bps (n=1197 OOS), 0.50 maximizes F0.5 (0.586) & accuracy (70.3%) and wins 16/20 nested folds.
+# At 70bps (n=1198 OOS, 12-feat F0-wd+prev_signed_ret), 0.50 maximizes F0.5 & accuracy.
 DEFAULT_MOVE_GATE_CUTOFF = 0.50
 DEFAULT_MOVE_GATE_CUTOFFS: tuple[float, ...] = (
     0.30,
@@ -24,21 +31,24 @@ DEFAULT_MOVE_GATE_CUTOFFS: tuple[float, ...] = (
     0.75,
 )
 
+# Dropped is_monday/is_friday (flipped sign across Fri->Tue->Thu expiry shifts); added leverage.
 FEATURE_NAMES: tuple[str, ...] = (
     "abs_open_gap_bps",
     "or5_range_bps",
     "or5_body_ratio",
     "prev_range_bps",
     "prev_abs_ret_bps",
+    "prev_signed_ret_bps",
     "rv_5d_bps",
     "rv_20d_bps",
     "vol_compression",
     "or5_vs_rv20",
     "prev_close_edge",
     "is_expiry_day",
-    "is_monday",
-    "is_friday",
 )
+_IDX_OR5_RANGE = FEATURE_NAMES.index("or5_range_bps")
+_IDX_RV_20D = FEATURE_NAMES.index("rv_20d_bps")
+_IDX_IS_EXPIRY = FEATURE_NAMES.index("is_expiry_day")
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +71,7 @@ class DaySample:
     max_excursion_bps: float
     range_bps: float
     net_close_abs_bps: float
+    reg_features: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +141,8 @@ class VarianceRegressionEval:
     mae_rv20_baseline_bps: float
     corr: float
     mae_unsmeared_bps: float = 0.0
+    rmse_bps: float = 0.0
+    r2: float = 0.0
 
 
 _IST = timezone(timedelta(hours=5, minutes=30))
@@ -362,6 +375,35 @@ def _day_summary(bars: list[Bar5m]) -> tuple[float, float, float, float, float]:
     return d_open, d_high, d_low, d_close, d_range_bps
 
 
+def _recent_rich_history(
+    prior_bars: Sequence[Bar5m],
+    *,
+    min_bars: int = _MIN_COMPLETE_DAY_BARS,
+    limit: int = 22,
+) -> list[RichDaySummary]:
+    by_day: dict[date, list[Bar5m]] = {}
+    for b in prior_bars:
+        if b.ts_ist.date().weekday() >= 5 or not _is_regular_session_bar(b):
+            continue
+        by_day.setdefault(b.ts_ist.date(), []).append(b)
+    summaries: list[RichDaySummary] = []
+    prev_e10: float | None = None
+    prev_e60: float | None = None
+    for d in sorted(by_day.keys()):
+        day_bars = sorted(by_day[d], key=lambda b: b.ts_ist)
+        if len(day_bars) < min_bars:
+            continue
+        rich = compute_rich_day_summary(
+            d,
+            [(b.open, b.high, b.low, b.close) for b in day_bars],
+            prev_e10,
+            prev_e60,
+        )
+        prev_e10, prev_e60 = rich.ewma_10_bps, rich.ewma_60_bps
+        summaries.append(rich)
+    return summaries[-limit:]
+
+
 def _build_features(
     trade_d: date,
     or5: Bar5m,
@@ -377,7 +419,8 @@ def _build_features(
     or5_rng = or5.high - or5.low
     or5_rng_bps = (or5_rng / or5.open) * 10_000.0
     or5_body = abs(or5.close - or5.open) / max(or5_rng, 1e-6)
-    prev_abs_ret_bps = abs(prev_c - prev2_c) / prev2_c * 10_000.0
+    prev_signed_ret_bps = (prev_c - prev2_c) / prev2_c * 10_000.0
+    prev_abs_ret_bps = abs(prev_signed_ret_bps)
     prev_rng = max(prev_h - prev_l, 1e-6)
     prev_close_edge = abs(2.0 * ((prev_c - prev_l) / prev_rng) - 1.0)
     return (
@@ -386,14 +429,13 @@ def _build_features(
         or5_body,
         prev_rng_bps,
         prev_abs_ret_bps,
+        prev_signed_ret_bps,
         rv_5d,
         rv_20d,
         rv_5d / max(rv_20d, 1e-6),
         or5_rng_bps / max(rv_20d, 1e-6),
         prev_close_edge,
         1.0 if is_sensex_weekly_expiry_day(trade_d, holidays=holidays) else 0.0,
-        1.0 if trade_d.weekday() == 0 else 0.0,
-        1.0 if trade_d.weekday() == 4 else 0.0,
     )
 
 
@@ -418,6 +460,9 @@ def build_daily_samples(
         by_day.setdefault(bar.ts_ist.date(), []).append(bar)
 
     history: list[tuple[float, float, float, float, float]] = []
+    rich_history: list[RichDaySummary] = []
+    prev_e10: float | None = None
+    prev_e60: float | None = None
     samples: list[DaySample] = []
     for trade_d in sorted(by_day.keys()):
         day_bars = sorted(by_day[trade_d], key=lambda b: b.ts_ist)
@@ -447,6 +492,9 @@ def build_daily_samples(
                 max_exc = max(hi - entry, entry - lo) / entry * 10_000.0
                 rng_bps = ((hi - lo) / entry) * 10_000.0
                 net_abs = abs(ex_close - entry) / entry * 10_000.0
+                reg_feats = build_f3_core_features(
+                    or5.open, or5.high, or5.low, or5.close, rich_history, is_exp
+                )
                 samples.append(
                     DaySample(
                         trade_date=trade_d,
@@ -456,9 +504,18 @@ def build_daily_samples(
                         max_excursion_bps=max_exc,
                         range_bps=rng_bps,
                         net_close_abs_bps=net_abs,
+                        reg_features=reg_feats,
                     )
                 )
         history.append(_day_summary(day_bars))
+        rich = compute_rich_day_summary(
+            trade_d,
+            [(b.open, b.high, b.low, b.close) for b in day_bars],
+            prev_e10,
+            prev_e60,
+        )
+        prev_e10, prev_e60 = rich.ewma_10_bps, rich.ewma_60_bps
+        rich_history.append(rich)
     return samples
 
 
@@ -883,8 +940,8 @@ def _collect_rv20_oos_probs(
         train = samples[:train_end]
         test = samples[cursor:test_end]
         y_tr = [1 if s.max_excursion_bps >= threshold_bps else 0 for s in train]
-        rv_tr = [[s.features[6]] for s in train]
-        rv_te = [[s.features[6]] for s in test]
+        rv_tr = [[s.features[_IDX_RV_20D]] for s in train]
+        rv_te = [[s.features[_IDX_RV_20D]] for s in test]
         means, stds = _fit_scaler(rv_tr)
         b_rv, w_rv = fit_logistic_l2(_transform(rv_tr, means, stds), y_tr, l2_reg=l2_reg)
         for rt in _transform(rv_te, means, stds):
@@ -1014,8 +1071,8 @@ def audit_recent_window(
                 trade_date=st.trade_date,
                 weekday=_WEEKDAY_NAMES[st.weekday],
                 entry_spot=st.entry_spot,
-                or5_range_bps=st.features[1],
-                rv_20d_bps=st.features[6],
+                or5_range_bps=st.features[_IDX_OR5_RANGE],
+                rv_20d_bps=st.features[_IDX_RV_20D],
                 p_move=prob,
                 pred_excursion_bps=pred_bps,
                 actual_excursion_bps=st.max_excursion_bps,
@@ -1029,6 +1086,75 @@ def audit_recent_window(
     return rows, compute_threshold_metrics(y_true, y_prob, cutoff)
 
 
+def _compute_log_resid_std(
+    x_tr: Sequence[Sequence[float]],
+    y_tr_log: Sequence[float],
+    bias_r: float,
+    weights_r: Sequence[float],
+) -> float:
+    n = len(x_tr)
+    if n <= 1:
+        return 0.45
+    ss = 0.0
+    for xi, yi in zip(x_tr, y_tr_log, strict=True):
+        pred = bias_r + sum(weights_r[j] * xi[j] for j in range(len(weights_r)))
+        diff = yi - pred
+        ss += diff * diff
+    return math.sqrt(ss / max(1, n - len(weights_r) - 1))
+
+
+def collect_walk_forward_variance_series(
+    samples: Sequence[DaySample],
+    *,
+    min_train_days: int = 250,
+    test_step_days: int = 60,
+    purge_days: int = 5,
+    l2_reg: float = 20.0,
+) -> tuple[list[float], list[float], list[float], list[float], list[float], list[float]]:
+    """Return OOS (actuals, preds_smear, preds_unsm, rv20_preds, mu_logs, sigma_logs)."""
+    if min_train_days < 1 or test_step_days < 1 or purge_days < 0:
+        raise ValueError("min_train_days>=1, test_step_days>=1, purge_days>=0 required")
+    actuals: list[float] = []
+    preds: list[float] = []
+    preds_unsmeared: list[float] = []
+    rv20_preds: list[float] = []
+    mu_logs: list[float] = []
+    sigma_logs: list[float] = []
+    use_reg = all(bool(s.reg_features) for s in samples)
+
+    cursor = min_train_days + purge_days
+    while cursor < len(samples):
+        train_end = cursor - purge_days
+        test_end = min(cursor + test_step_days, len(samples))
+        train = samples[:train_end]
+        test = samples[cursor:test_end]
+        x_tr_raw = [s.reg_features if use_reg else s.features for s in train]
+        x_te_raw = [s.reg_features if use_reg else s.features for s in test]
+        y_tr = [math.log(max(s.max_excursion_bps, 1.0)) for s in train]
+        means, stds = _fit_scaler(x_tr_raw)
+        x_tr_scaled = _transform(x_tr_raw, means, stds)
+        bias, weights = fit_ridge(x_tr_scaled, y_tr, l2_reg=l2_reg)
+        smear = compute_duan_smearing(x_tr_scaled, y_tr, bias, weights)
+        sigma = _compute_log_resid_std(x_tr_scaled, y_tr, bias, weights)
+
+        rv_ratio = sum(s.max_excursion_bps for s in train) / max(
+            sum(s.features[_IDX_RV_20D] for s in train), 1e-6
+        )
+        for st, xt in zip(test, _transform(x_te_raw, means, stds), strict=True):
+            mu = bias + sum(weights[j] * xt[j] for j in range(len(weights)))
+            raw_pred = _clamped_exp(mu)
+            actuals.append(st.max_excursion_bps)
+            preds_unsmeared.append(raw_pred)
+            preds.append(smear * raw_pred)
+            rv20_preds.append(st.features[_IDX_RV_20D] * rv_ratio)
+            mu_logs.append(mu)
+            sigma_logs.append(sigma)
+        cursor = test_end
+    if not actuals:
+        raise ValueError("Insufficient samples for walk-forward variance evaluation")
+    return actuals, preds, preds_unsmeared, rv20_preds, mu_logs, sigma_logs
+
+
 def evaluate_walk_forward_variance(
     samples: Sequence[DaySample],
     *,
@@ -1038,47 +1164,21 @@ def evaluate_walk_forward_variance(
     l2_reg: float = 20.0,
 ) -> VarianceRegressionEval:
     """Purged expanding walk-forward Ridge regression on log(max_excursion_bps)."""
-    if min_train_days < 1 or test_step_days < 1 or purge_days < 0:
-        raise ValueError("min_train_days>=1, test_step_days>=1, purge_days>=0 required")
-    actuals: list[float] = []
-    preds: list[float] = []
-    preds_unsmeared: list[float] = []
-    rv20_preds: list[float] = []
-
-    cursor = min_train_days + purge_days
-    while cursor < len(samples):
-        train_end = cursor - purge_days
-        test_end = min(cursor + test_step_days, len(samples))
-        train = samples[:train_end]
-        test = samples[cursor:test_end]
-        x_tr_raw = [s.features for s in train]
-        x_te_raw = [s.features for s in test]
-        y_tr = [math.log(max(s.max_excursion_bps, 1.0)) for s in train]
-        means, stds = _fit_scaler(x_tr_raw)
-        x_tr_scaled = _transform(x_tr_raw, means, stds)
-        bias, weights = fit_ridge(x_tr_scaled, y_tr, l2_reg=l2_reg)
-        smear = compute_duan_smearing(x_tr_scaled, y_tr, bias, weights)
-
-        # Calibrate simple scalar factor from rv_20d -> mean(max_excursion) strictly on train
-        rv_ratio = sum(s.max_excursion_bps for s in train) / max(
-            sum(s.features[6] for s in train), 1e-6
-        )
-        for st, xt in zip(test, _transform(x_te_raw, means, stds), strict=True):
-            raw_pred = _clamped_exp(bias + sum(weights[j] * xt[j] for j in range(len(weights))))
-            actuals.append(st.max_excursion_bps)
-            preds_unsmeared.append(raw_pred)
-            preds.append(smear * raw_pred)
-            rv20_preds.append(st.features[6] * rv_ratio)
-        cursor = test_end
-
+    actuals, preds, preds_unsmeared, rv20_preds, _, _ = collect_walk_forward_variance_series(
+        samples,
+        min_train_days=min_train_days,
+        test_step_days=test_step_days,
+        purge_days=purge_days,
+        l2_reg=l2_reg,
+    )
     n = len(actuals)
-    if n == 0:
-        raise ValueError("Insufficient samples for walk-forward variance evaluation")
     mean_a = sum(actuals) / n
     mean_p = sum(preds) / n
     mae = sum(abs(a - p) for a, p in zip(actuals, preds, strict=True)) / n
     mae_unsm = sum(abs(a - p) for a, p in zip(actuals, preds_unsmeared, strict=True)) / n
     mae_rv = sum(abs(a - p) for a, p in zip(actuals, rv20_preds, strict=True)) / n
+    mse = sum((a - p) ** 2 for a, p in zip(actuals, preds, strict=True)) / n
+    var_a = sum((a - mean_a) ** 2 for a in actuals) / n
     cov = sum((a - mean_a) * (p - mean_p) for a, p in zip(actuals, preds, strict=True))
     den_a = math.sqrt(sum((a - mean_a) ** 2 for a in actuals))
     den_p = math.sqrt(sum((p - mean_p) ** 2 for p in preds))
@@ -1091,6 +1191,8 @@ def evaluate_walk_forward_variance(
         mae_rv20_baseline_bps=mae_rv,
         corr=corr,
         mae_unsmeared_bps=mae_unsm,
+        rmse_bps=math.sqrt(mse),
+        r2=(1.0 - mse / var_a) if var_a > 0.0 else 0.0,
     )
 
 
@@ -1106,6 +1208,8 @@ class LiveGateDecision:
     allow_trade: bool
     train_days: int
     reason: str
+    q50_excursion_bps: float = 0.0
+    q90_excursion_bps: float = 0.0
 
 
 def compute_duan_smearing(
@@ -1142,6 +1246,12 @@ class PreparedMoveGate:
     day_hist: tuple[tuple[float, float, float, float, float], ...]
     smear_factor: float = 1.0
     holidays: frozenset[date] = DEFAULT_BSE_TRADING_HOLIDAYS
+    sigma_log_resid: float = 0.0
+    reg_means: tuple[float, ...] = ()
+    reg_stds: tuple[float, ...] = ()
+    reg_bias_r: float = 0.0
+    reg_weights_r: tuple[float, ...] = ()
+    rich_hist: tuple[RichDaySummary, ...] = ()
 
 
 def _last_complete_weekday_date(bars: Sequence[Bar5m]) -> date | None:
@@ -1240,16 +1350,21 @@ def prepare_live_move_gate(
     if len(samples) < min_train_days:
         return None
     day_hist = _recent_day_history(prior_bars, min_bars=_MIN_COMPLETE_DAY_BARS, limit=20)
-    if len(day_hist) < 20:
+    rich_hist = _recent_rich_history(prior_bars, min_bars=_MIN_COMPLETE_DAY_BARS, limit=22)
+    if len(day_hist) < 20 or len(rich_hist) < 22:
         return None
     x_tr_raw = [s.features for s in samples]
+    r_tr_raw = [s.reg_features for s in samples]
     y_cls = [1 if s.max_excursion_bps >= threshold_bps else 0 for s in samples]
     y_reg = [math.log(max(s.max_excursion_bps, 1.0)) for s in samples]
     means, stds = _fit_scaler(x_tr_raw)
     x_tr = _transform(x_tr_raw, means, stds)
     bias_c, w_c = fit_logistic_l2(x_tr, y_cls, l2_reg=l2_reg)
-    bias_r, w_r = fit_ridge(x_tr, y_reg, l2_reg=ridge_l2)
-    smear = compute_duan_smearing(x_tr, y_reg, bias_r, w_r)
+    r_means, r_stds = _fit_scaler(r_tr_raw)
+    r_tr = _transform(r_tr_raw, r_means, r_stds)
+    bias_r, w_r = fit_ridge(r_tr, y_reg, l2_reg=ridge_l2)
+    smear = compute_duan_smearing(r_tr, y_reg, bias_r, w_r)
+    sigma_r = _compute_log_resid_std(r_tr, y_reg, bias_r, w_r)
     return PreparedMoveGate(
         trade_date=trade_d,
         threshold_bps=threshold_bps,
@@ -1265,6 +1380,12 @@ def prepare_live_move_gate(
         day_hist=tuple(day_hist),
         smear_factor=smear,
         holidays=holidays,
+        sigma_log_resid=sigma_r,
+        reg_means=tuple(r_means),
+        reg_stds=tuple(r_stds),
+        reg_bias_r=bias_r,
+        reg_weights_r=tuple(w_r),
+        rich_hist=tuple(rich_hist),
     )
 
 
@@ -1287,9 +1408,19 @@ def score_prepared_gate(prepared: PreparedMoveGate, or5_bar: Bar5m) -> LiveGateD
     p_move = _sigmoid(
         prepared.bias_c + sum(prepared.weights_c[j] * x_te[j] for j in range(len(x_te)))
     )
-    exp_bps = prepared.smear_factor * _clamped_exp(
-        prepared.bias_r + sum(prepared.weights_r[j] * x_te[j] for j in range(len(x_te)))
-    )
+    if prepared.reg_weights_r and prepared.rich_hist:
+        is_exp = feat_today[_IDX_IS_EXPIRY] >= 0.5
+        r_raw = build_f3_core_features(
+            or5_bar.open, or5_bar.high, or5_bar.low, or5_bar.close, prepared.rich_hist, is_exp
+        )
+        r_te = _transform([r_raw], prepared.reg_means, prepared.reg_stds)[0]
+        mu_log = prepared.reg_bias_r + sum(
+            prepared.reg_weights_r[j] * r_te[j] for j in range(len(r_te))
+        )
+    else:
+        mu_log = prepared.bias_r + sum(prepared.weights_r[j] * x_te[j] for j in range(len(x_te)))
+    exp_bps = prepared.smear_factor * _clamped_exp(mu_log)
+    q50_bps, _, q90_bps = compute_lognormal_quantiles(mu_log, prepared.sigma_log_resid)
     if not math.isfinite(p_move) or not math.isfinite(exp_bps):
         raise ValueError("Non-finite move-gate prediction")
     allow = p_move >= prepared.cutoff
@@ -1302,6 +1433,8 @@ def score_prepared_gate(prepared: PreparedMoveGate, or5_bar: Bar5m) -> LiveGateD
         allow_trade=allow,
         train_days=prepared.train_days,
         reason="GATE_PASS" if allow else "GATE_BELOW_CUTOFF",
+        q50_excursion_bps=q50_bps,
+        q90_excursion_bps=q90_bps,
     )
 
 

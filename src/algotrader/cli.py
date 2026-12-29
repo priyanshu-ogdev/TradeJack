@@ -52,11 +52,19 @@ from algotrader.move_gate import (
     audit_recent_window,
     build_daily_samples,
     collect_walk_forward_predictions,
+    collect_walk_forward_variance_series,
+    compute_roc_auc,
     compute_threshold_metrics,
     evaluate_nested_oos_cutoff,
     evaluate_walk_forward_threshold,
     evaluate_walk_forward_variance,
+    is_sensex_weekly_expiry_day,
     load_5m_bars_csv,
+)
+from algotrader.move_gate_eval import (
+    compute_calibration_diagnostics,
+    compute_slice_eval,
+    evaluate_lognormal_aci_intervals,
 )
 from algotrader.paper_sim import PaperSimConfig
 from algotrader.premium_roll import TargetPremiumRollConfig
@@ -1421,14 +1429,48 @@ def _run_move_gate(args: argparse.Namespace) -> int:
             f"skill={ev.brier_skill:+.3f} topQ={ev.precision_top_quartile:.1%}"
         )
     vr = evaluate_walk_forward_variance(samples)
+    acts, _, _, _, mu_logs, sig_logs = collect_walk_forward_variance_series(samples)
+    aci80 = evaluate_lognormal_aci_intervals(acts, mu_logs, sig_logs, alpha=0.20)
+    aci90 = evaluate_lognormal_aci_intervals(acts, mu_logs, sig_logs, alpha=0.10)
     print(
         f"ridge_excursion n={vr.total_oos_days} actual_mean={vr.mean_actual_bps:.1f}bps "
         f"pred_mean={vr.mean_pred_bps:.1f}bps mae={vr.mae_bps:.1f}bps "
-        f"mae_unsmeared={vr.mae_unsmeared_bps:.1f}bps "
-        f"rv20_mae={vr.mae_rv20_baseline_bps:.1f}bps corr={vr.corr:.3f}"
+        f"mae_unsmeared={vr.mae_unsmeared_bps:.1f}bps rmse={vr.rmse_bps:.1f}bps "
+        f"r2={vr.r2:+.3f} rv20_mae={vr.mae_rv20_baseline_bps:.1f}bps corr={vr.corr:.3f}"
+    )
+    print(
+        f"aci_intervals "
+        f"80%=(cov={aci80.coverage:.1%},recent={aci80.recent_coverage:.1%},"
+        f"w={aci80.mean_width_bps:.1f}bps) "
+        f"90%=(cov={aci90.coverage:.1%},recent={aci90.recent_coverage:.1%},"
+        f"w={aci90.mean_width_bps:.1f}bps)"
     )
 
-    _, y_oos, p_oos, _, _ = collect_walk_forward_predictions(samples, args.audit_threshold_bps)
+    s_oos, y_oos, p_oos, _, _ = collect_walk_forward_predictions(samples, args.audit_threshold_bps)
+    cal = compute_calibration_diagnostics(y_oos, p_oos)
+    print(
+        f"calibration@{args.audit_threshold_bps}bps "
+        f"ll={cal.log_loss:.4f} brier={cal.brier_model:.4f} "
+        f"clim={cal.brier_climatology:.4f} skill_clim={cal.brier_skill_climatology:+.3f} "
+        f"ece={cal.ece:.4f} mce={cal.mce:.4f}"
+    )
+    for label, flag in (("expiry", True), ("regular", False)):
+        idxs = [
+            i for i, st in enumerate(s_oos) if is_sensex_weekly_expiry_day(st.trade_date) is flag
+        ]
+        sl = compute_slice_eval(
+            label,
+            [y_oos[i] for i in idxs],
+            [p_oos[i] for i in idxs],
+            args.audit_cutoff,
+            compute_roc_auc,
+        )
+        print(
+            f"slice={sl.label:7s} n={sl.count} base={sl.base_rate:.1%} auc={sl.roc_auc:.3f} "
+            f"skill_clim={sl.brier_skill_climatology:+.3f} "
+            f"cut={args.audit_cutoff:.2f} tr={sl.trade_rate:.1%} "
+            f"TP={sl.tp} FP={sl.fp} prec={sl.precision:.1%}"
+        )
     print(
         f"--- cutoff sweep @ {args.audit_threshold_bps}bps "
         f"({args.audit_threshold_bps / 100:.2f}%) ---"

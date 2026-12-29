@@ -95,8 +95,10 @@ def test_threshold_metrics_f1_f05_friday_feature_and_recent_audit() -> None:
     assert abs(m.f1 - (2 * 0.75 * 0.6) / 1.35) < 1e-9
     assert m.f_half > m.f1  # Precision > Recall -> F0.5 > F1
 
-    assert "is_friday" in FEATURE_NAMES
-    fri_idx = FEATURE_NAMES.index("is_friday")
+    assert "is_friday" not in FEATURE_NAMES
+    assert "is_monday" not in FEATURE_NAMES
+    assert "prev_signed_ret_bps" in FEATURE_NAMES
+    exp_idx = FEATURE_NAMES.index("is_expiry_day")
     bars: list[Bar5m] = []
     start = date(2025, 1, 6)
     day_idx = 0
@@ -116,7 +118,7 @@ def test_threshold_metrics_f1_f05_friday_feature_and_recent_audit() -> None:
         day_idx += 1
 
     all_samples = build_daily_samples(bars, skip_weekdays=())
-    assert any(s.features[fri_idx] == 1.0 for s in all_samples)
+    assert any(s.features[exp_idx] == 1.0 for s in all_samples)
     window_start = all_samples[-15].trade_date
     rows, rm = audit_recent_window(
         all_samples, threshold_bps=50, cutoff=0.55, window_start=window_start, purge_days=2

@@ -143,6 +143,10 @@ def _parse_gate_decision(raw: object, trade_date: date) -> LiveGateDecision | No
     if not isinstance(raw["allow_trade"], bool) or not isinstance(raw["reason"], str):
         raise ValueError("Persisted gate allow_trade must be bool and reason must be str")
     thr, train_days, cutoff, p_move, exp_bps = _validate_gate_numeric_fields(raw)
+    q50_raw = raw.get("q50_excursion_bps", 0.0)
+    q90_raw = raw.get("q90_excursion_bps", 0.0)
+    q50 = float(str(q50_raw)) if q50_raw is not None else 0.0
+    q90 = float(str(q90_raw)) if q90_raw is not None else 0.0
     return LiveGateDecision(
         trade_date=dec_date,
         threshold_bps=thr,
@@ -152,6 +156,8 @@ def _parse_gate_decision(raw: object, trade_date: date) -> LiveGateDecision | No
         allow_trade=raw["allow_trade"],
         train_days=train_days,
         reason=raw["reason"],
+        q50_excursion_bps=q50 if math.isfinite(q50) and q50 >= 0.0 else 0.0,
+        q90_excursion_bps=q90 if math.isfinite(q90) and q90 >= 0.0 else 0.0,
     )
 
 
@@ -362,6 +368,8 @@ class JsonStateStore:
                 "allow_trade": decision.allow_trade,
                 "train_days": decision.train_days,
                 "reason": decision.reason,
+                "q50_excursion_bps": decision.q50_excursion_bps,
+                "q90_excursion_bps": decision.q90_excursion_bps,
             },
             separators=(",", ":"),
             allow_nan=False,

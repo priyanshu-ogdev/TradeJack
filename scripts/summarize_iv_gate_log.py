@@ -23,11 +23,16 @@ _IV_RE = re.compile(
 
 
 def _iter_log_files(path: Path) -> list[Path]:
-    files = [
-        path.with_name(f"{path.name}.{idx}")
-        for idx in range(5, 0, -1)
-        if path.with_name(f"{path.name}.{idx}").exists()
-    ]
+    prefix = f"{path.name}."
+    rotated: list[tuple[int, Path]] = []
+    if path.parent.is_dir():
+        for cand in path.parent.iterdir():
+            if not cand.name.startswith(prefix) or not cand.is_file():
+                continue
+            suffix = cand.name[len(prefix) :]
+            if suffix.isdigit():
+                rotated.append((int(suffix), cand))
+    files = [cand for _, cand in sorted(rotated, key=lambda item: item[0], reverse=True)]
     if path.exists():
         files.append(path)
     return files
@@ -92,12 +97,17 @@ def _parse_iv_gate_line(line: str) -> dict[str, str] | None:
 
 def _parse_iv_gate_with_stats(path: Path) -> tuple[list[dict[str, str]], int]:
     out: list[dict[str, str]] = []
+    seen: set[str] = set()
     skipped = 0
     for log_file in _iter_log_files(path):
         with log_file.open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if "entry_iv_vs_gate" not in line:
                     continue
+                norm = line.strip()
+                if norm in seen:
+                    continue
+                seen.add(norm)
                 rec = _parse_iv_gate_line(line)
                 if rec is None:
                     skipped += 1

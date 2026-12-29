@@ -257,19 +257,19 @@ def test_ml_high_1_2_3_stale_ws_snapshot_sidecar_validation_and_degraded_or5(
         PaperBroker(CostConfig()),
         JsonStateStore(tmp_path / "deg.json"),
     )
-    r_deg._gate_history = [Bar5m(datetime(2026, 12, 24, 9, 15, tzinfo=_IST), 100, 101, 99, 100)]  # noqa: SLF001
+    r_deg._gate_history_loaded = True  # noqa: SLF001
     r_deg._prepared_gate = PreparedMoveGate(  # noqa: SLF001
         date(2026, 12, 28),
         50,
         0.6,
         (),
         300,
-        (0.0,) * 13,
-        (1.0,) * 13,
+        (0.0,) * 12,
+        (1.0,) * 12,
         0.0,
-        (0.0,) * 13,
+        (0.0,) * 12,
         0.0,
-        (0.0,) * 13,
+        (0.0,) * 12,
         (),
     )
     r_deg.process_tick(Tick("99919000", 8_000_000, 0, 0, 1_000, parse_ist_time_sec("09:19:50")))
@@ -293,12 +293,12 @@ def test_ml_med_10_11_12_and_cli_validation(tmp_path: Path) -> None:
         0.6,
         (),
         300,
-        (0.0,) * 13,
-        (1.0,) * 13,
+        (0.0,) * 12,
+        (1.0,) * 12,
         0.0,
-        (0.0,) * 13,
+        (0.0,) * 12,
         0.0,
-        (0.0,) * 13,
+        (0.0,) * 12,
         ((100, 101, 99, 100, 100),) * 20,
     )
     with pytest.raises(ValueError, match="out-of-order OHLC"):

@@ -160,6 +160,7 @@ class MoveGateConfig:
     cutoff: float = DEFAULT_MOVE_GATE_CUTOFF
     skip_weekdays: tuple[int, ...] = ()
     fail_open: bool = False
+    or5_max_tick_gap_sec: int = 30
 
     def __post_init__(self) -> None:
         if not isinstance(self.history_csv, str) or not self.history_csv.strip():
@@ -168,6 +169,10 @@ class MoveGateConfig:
             raise ValueError(f"MoveGateConfig cutoff must be in (0, 1), got {self.cutoff}")
         if isinstance(self.threshold_bps, bool) or self.threshold_bps <= 0:
             raise ValueError(f"MoveGateConfig threshold_bps must be > 0, got {self.threshold_bps}")
+        if isinstance(self.or5_max_tick_gap_sec, bool) or self.or5_max_tick_gap_sec < 0:
+            raise ValueError(
+                f"MoveGateConfig or5_max_tick_gap_sec must be >= 0, got {self.or5_max_tick_gap_sec}"
+            )
         for wd in self.skip_weekdays:
             if isinstance(wd, bool) or not isinstance(wd, int) or not (0 <= wd <= 6):
                 raise ValueError(f"MoveGateConfig skip_weekdays must be ints in 0..6, got {wd!r}")
@@ -284,7 +289,7 @@ class TradingSessionRunner:
         self._or5_rest_count = 0
         self._or5_first_sec = -1
         self._gate_decision: LiveGateDecision | None = None
-        self._gate_history: list[Bar5m] | None = None
+        self._gate_history_loaded = False
         self._prepared_gate: PreparedMoveGate | None = None
         self._gate_load_reason: str | None = None
         if self._move_gate_cfg is not None and session_config.strategy.entry_end_sec < _OR5_END_SEC:
@@ -2397,9 +2402,10 @@ class TradingSessionRunner:
         if self._move_gate_cfg is None:
             return
         try:
-            self._gate_history = load_5m_bars_csv(self._move_gate_cfg.history_csv)
+            history_bars = load_5m_bars_csv(self._move_gate_cfg.history_csv)
+            self._gate_history_loaded = True
             self._prepared_gate = prepare_live_move_gate(
-                self._gate_history,
+                history_bars,
                 self._trade_date,
                 threshold_bps=self._move_gate_cfg.threshold_bps,
                 cutoff=self._move_gate_cfg.cutoff,
@@ -3814,7 +3820,7 @@ class TradingSessionRunner:
         if self._gate_load_reason is not None and self._prepared_gate is None:
             self._gate_decision = self._missing_gate_decision(self._gate_load_reason)
             return
-        if self._gate_history is None:
+        if not self._gate_history_loaded:
             self._gate_decision = self._missing_gate_decision("NO_HISTORY_DATA")
             return
         if not self._or5_samples:
@@ -3838,13 +3844,21 @@ class TradingSessionRunner:
         ordered = sorted(self._or5_samples, key=lambda item: (item[0], item[1]))
         prices = [item[2] for item in ordered]
         first_sec = ordered[0][0]
-        if self._or5_ws_count == 0 or first_sec > _OR5_LATE_START_SEC:
+        max_gap = self._max_or5_gap_sec(ordered)
+        gap_limit = self._move_gate_cfg.or5_max_tick_gap_sec
+        if (
+            self._or5_ws_count == 0
+            or first_sec > _OR5_LATE_START_SEC
+            or (gap_limit > 0 and max_gap > gap_limit)
+        ):
             self._health.record_alert("MOVE_GATE_DEGRADED_OR5_DATA")
             logger.warning(
-                "OR5 quality degraded (ws=%d rest=%d first_sec=%d); refusing to score/persist",
+                "OR5 quality degraded (ws=%d rest=%d first_sec=%d max_gap=%ds); "
+                "refusing to score/persist",
                 self._or5_ws_count,
                 self._or5_rest_count,
                 first_sec,
+                max_gap,
             )
             self._gate_decision = self._missing_gate_decision("DEGRADED_OR5_DATA")
             return
@@ -3871,12 +3885,31 @@ class TradingSessionRunner:
             return
         self._save_gate_decision()
         logger.info(
-            "Move-gate decision: allow=%s p=%.3f exp=%.1fbps reason=%s",
+            "Move-gate decision: allow=%s p=%.3f exp=%.1fbps q50=%.1f q90=%.1f "
+            "or5=(%.2f,%.2f,%.2f,%.2f) max_gap=%ds reason=%s",
             self._gate_decision.allow_trade,
             self._gate_decision.p_move,
             self._gate_decision.expected_excursion_bps,
+            self._gate_decision.q50_excursion_bps,
+            self._gate_decision.q90_excursion_bps,
+            bar.open,
+            bar.high,
+            bar.low,
+            bar.close,
+            max_gap,
             self._gate_decision.reason,
         )
+
+    @staticmethod
+    def _max_or5_gap_sec(ordered: Sequence[tuple[int, int, float]]) -> int:
+        if not ordered:
+            return _OR5_END_SEC - _OR5_START_SEC
+        gap = max(ordered[0][0] - _OR5_START_SEC, _OR5_END_SEC - ordered[-1][0])
+        for prev, cur in zip(ordered, ordered[1:], strict=False):
+            step = cur[0] - prev[0]
+            if step > gap:
+                gap = step
+        return gap
 
     def _record_spot_for_or5(self, tick: Tick) -> None:
         if self._move_gate_cfg is None or self._gate_decision is not None:
@@ -4297,13 +4330,16 @@ class TradingSessionRunner:
         _, raw_pe_buy = compute_total_buy_cost_paise(
             qty_pe, raw_pe_px, pe.lot_size, pe.freeze_qty, self._costs
         )
+        # Estimate single-leg breakeven exit STT (winner covers both premiums; loser ~0).
+        be_sell_px = raw_ce_px + raw_pe_px
         _, raw_ce_sell = compute_total_sell_cost_paise(
-            qty_ce, raw_ce_px, ce.lot_size, ce.freeze_qty, self._costs
+            qty_ce, be_sell_px, ce.lot_size, ce.freeze_qty, self._costs
         )
         _, raw_pe_sell = compute_total_sell_cost_paise(
-            qty_pe, raw_pe_px, pe.lot_size, pe.freeze_qty, self._costs
+            qty_pe, be_sell_px, pe.lot_size, pe.freeze_qty, self._costs
         )
-        est_rt_charges = raw_ce_buy + raw_pe_buy + raw_ce_sell + raw_pe_sell
+        est_rt_charges = raw_ce_buy + raw_pe_buy + max(raw_ce_sell, raw_pe_sell)
+        avg_qty = min(qty_ce, qty_pe) if (qty_ce > 0 and qty_pe > 0) else max(qty_ce, qty_pe)
         straddle_bps, _ = compute_strangle_breakeven_metrics(
             tick.ltp_paise, raw_ce_px, raw_pe_px, self._gate_decision.expected_excursion_bps
         )
@@ -4315,11 +4351,16 @@ class TradingSessionRunner:
             ce_strike_paise=ce.strike_paise,
             pe_strike_paise=pe.strike_paise,
             round_trip_charges_paise=est_rt_charges,
-            qty_per_leg=qty_ce,
+            qty_per_leg=avg_qty,
         )
+        try:
+            dte_days = max(0, (date.fromisoformat(ce.expiry) - self._trade_date).days)
+        except ValueError:
+            dte_days = 0
         logger.info(
             "entry_iv_vs_gate combined_prem_bps=%.1f strangle_be_bps=%.1f "
-            "exp_exc_bps=%.1f be_ratio=%.2f p_move=%.3f thr_bps=%d cut=%.2f reason=%s",
+            "exp_exc_bps=%.1f be_ratio=%.2f p_move=%.3f thr_bps=%d cut=%.2f reason=%s "
+            "mode=%s entry_mode=%s dte=%d q50=%.1f q90=%.1f",
             straddle_bps,
             strangle_be_bps,
             self._gate_decision.expected_excursion_bps,
@@ -4328,6 +4369,11 @@ class TradingSessionRunner:
             self._gate_decision.threshold_bps,
             self._gate_decision.cutoff,
             self._gate_decision.reason,
+            self._ledger_mode,
+            self._cfg.entry_mode,
+            dte_days,
+            self._gate_decision.q50_excursion_bps,
+            self._gate_decision.q90_excursion_bps,
         )
 
     def _reservation_prices(self, ce_px: int, pe_px: int) -> tuple[int, int]:

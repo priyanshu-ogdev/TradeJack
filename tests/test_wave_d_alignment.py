@@ -315,7 +315,9 @@ def test_runner_drain_static_ip_and_move_gate_score_failed(
             StrategyConfig(),
             CostConfig(),
             RiskConfig(kill_switch_file=str(tmp_path / "KILL2")),
-            move_gate=MoveGateConfig(history_csv=str(hist_csv), fail_open=False),
+            move_gate=MoveGateConfig(
+                history_csv=str(hist_csv), fail_open=False, or5_max_tick_gap_sec=300
+            ),
         ),
         make_test_master(),
         PaperBroker(CostConfig()),

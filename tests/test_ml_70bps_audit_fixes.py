@@ -15,9 +15,12 @@ from algotrader.move_gate import (
     DEFAULT_BSE_TRADING_HOLIDAYS,
     DEFAULT_MOVE_GATE_CUTOFF,
     DEFAULT_MOVE_GATE_THRESHOLD_BPS,
+    FEATURE_NAMES,
     Bar5m,
+    PreparedMoveGate,
     _pick_best_fhalf_cutoff,
     build_daily_samples,
+    collect_walk_forward_variance_series,
     evaluate_walk_forward_threshold,
     evaluate_walk_forward_variance,
     is_sensex_weekly_expiry_day,
@@ -25,7 +28,11 @@ from algotrader.move_gate import (
     prepare_live_move_gate,
     score_prepared_gate,
 )
-from algotrader.runner import MoveGateConfig
+from algotrader.move_gate_eval import (
+    compute_calibration_diagnostics,
+    evaluate_lognormal_aci_intervals,
+)
+from algotrader.runner import MoveGateConfig, SessionConfig, TradingSessionRunner
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -180,6 +187,76 @@ def test_real_csv_70bps_logistic_converges_without_false_warning(
     assert 0.0 < ev.roc_auc_rv20_rule < ev.roc_auc
     assert ev.brier_rv20_rule > ev.brier_model
     assert 0.0 < vr.mae_unsmeared_bps <= vr.mae_bps + 1.0
+    assert ev.roc_auc >= 0.74
+    assert vr.r2 >= 0.195
+    acts, _, _, _, mu_logs, sig_logs = collect_walk_forward_variance_series(samples)
+    aci90 = evaluate_lognormal_aci_intervals(acts, mu_logs, sig_logs, alpha=0.10)
+    assert 0.85 <= aci90.coverage <= 0.95
+    cal = compute_calibration_diagnostics([1, 0, 1, 0], [0.8, 0.2, 0.7, 0.3])
+    assert 0.0 <= cal.ece <= 0.25 and cal.log_loss > 0.0
+    assert "prev_signed_ret_bps" in FEATURE_NAMES and "is_friday" not in FEATURE_NAMES
+
+
+def test_or5_mid_window_outage_rejected_and_rotated_logs_scanned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from conftest import make_test_master
+
+    from algotrader.broker import PaperBroker
+    from algotrader.config import CostConfig, RiskConfig, StrategyConfig, parse_ist_time_sec
+    from algotrader.models import Tick
+    from algotrader.state_store import JsonStateStore
+
+    costs = CostConfig()
+    runner = TradingSessionRunner(
+        SessionConfig(
+            date(2026, 12, 29),
+            StrategyConfig(entry_start_ist="09:20:00", entry_end_ist="10:00:00"),
+            costs,
+            RiskConfig(),
+            move_gate=MoveGateConfig(history_csv=str(tmp_path / "m.csv"), or5_max_tick_gap_sec=30),
+        ),
+        make_test_master(),
+        PaperBroker(costs),
+        JsonStateStore(tmp_path / "gap.json"),
+    )
+    runner._gate_history_loaded = True  # noqa: SLF001
+    runner._prepared_gate = PreparedMoveGate(  # noqa: SLF001
+        date(2026, 12, 29),
+        70,
+        0.50,
+        (),
+        300,
+        (0.0,) * len(FEATURE_NAMES),
+        (1.0,) * len(FEATURE_NAMES),
+        0.0,
+        (0.0,) * len(FEATURE_NAMES),
+        0.0,
+        (0.0,) * len(FEATURE_NAMES),
+        (),
+    )
+    # Tick at 09:15:01 and 09:19:56 (4m55s outage) must be rejected as DEGRADED_OR5_DATA!
+    runner.process_tick(Tick("99919000", 8_000_000, 0, 0, 1_000, parse_ist_time_sec("09:15:01")))
+    runner.process_tick(Tick("99919000", 8_001_000, 0, 0, 2_000, parse_ist_time_sec("09:19:56")))
+    runner.process_tick(Tick("99919000", 8_002_000, 0, 0, 3_000, parse_ist_time_sec("09:20:01")))
+    assert runner.gate_decision is not None
+    assert runner.gate_decision.reason == "DEGRADED_OR5_DATA"
+
+    # summarize_iv_gate_log scans rotated files past .5 and deduplicates identical lines.
+    repo_root = Path(__file__).resolve().parent.parent
+    monkeypatch.syspath_prepend(str(repo_root / "scripts"))
+    sig = importlib.import_module("summarize_iv_gate_log")
+    line = (
+        "2026-12-20 09:20:01 INFO entry_iv_vs_gate combined_prem_bps=50.0 "
+        "strangle_be_bps=100.0 exp_exc_bps=70.0 be_ratio=1.43 p_move=0.600\n"
+    )
+    base_log = tmp_path / "tj.log"
+    base_log.write_text(line, encoding="utf-8")
+    (tmp_path / "tj.log.7").write_text(
+        line.replace("2026-12-20", "2026-12-19") + line, encoding="utf-8"
+    )
+    recs = sig.parse_iv_gate_records(base_log)
+    assert [r["date"] for r in recs] == ["2026-12-19", "2026-12-20"]
 
 
 def test_fetch_sensex_history_safety_guards(
