@@ -88,6 +88,10 @@ from algotrader.runtime import (
 from algotrader.scrip_master import SensexScripMaster
 from algotrader.sizing import allocate_strangle_lots
 from algotrader.state_store import JsonStateStore
+from algotrader.vix_features import (
+    build_vix_or5_log_map,
+    enrich_samples_with_vix_and_nifty_expiry,
+)
 
 _SENSEX_BSE_CM_TOKEN = "99919000"  # noqa: S105
 _LIVE_CONFIRM_TOKEN = "I_UNDERSTAND_LIVE_ORDERS"  # noqa: S105
@@ -218,6 +222,11 @@ def _add_session_args(cmd: argparse.ArgumentParser, *, include_mode: bool) -> No
         "--move-gate-csv",
         default=None,
         help="Optional 5m Sensex CSV enabling real-time 09:20 OR5 move-gate filter",
+    )
+    cmd.add_argument(
+        "--ml-store-dir",
+        default=None,
+        help="Optional append-only public ML feature store dir (e.g. data/ml_store)",
     )
     cmd.add_argument(
         "--move-gate-threshold-bps",
@@ -469,6 +478,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional YYYY-MM-DD option expiry date (20->25 lot flip on 2027-01-07)",
     )
 
+    _add_move_gate_subparser(sub)
+    return parser
+
+
+def _add_move_gate_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     mg = sub.add_parser(
         "move-gate",
         help="Evaluate causal Mon-Fri volatility gate & expected move on 5m CSV",
@@ -494,6 +508,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mg.add_argument("--audit-since", default=None, help="Audit every day since YYYY-MM-DD")
     mg.add_argument(
+        "--vix-csv",
+        default=None,
+        help="Optional 5m India VIX CSV (NSE:99926017) adding log(VIX)+NiftyExp",
+    )
+    mg.add_argument(
         "--audit-threshold-bps",
         "--threshold-bps",
         type=int,
@@ -505,7 +524,6 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_MOVE_GATE_CUTOFF,
     )
-    return parser
 
 
 def _add_strategy_args(cmd: argparse.ArgumentParser) -> None:
@@ -1228,6 +1246,7 @@ def _run_session(args: argparse.Namespace, *, mode: str) -> int:
             sizing=sizing_cfg,
             move_gate=mg_cfg,
             market_data_client=live_feed,
+            ml_store_dir=args.ml_store_dir,
         ),
         master,
         exec_broker,
@@ -1417,6 +1436,10 @@ def _run_move_gate(args: argparse.Namespace) -> int:
     bars = load_5m_bars_csv(args.csv)
     skip = (4,) if args.skip_friday else ()
     samples = build_daily_samples(bars, skip_weekdays=skip)
+    if args.vix_csv:
+        vix_map = build_vix_or5_log_map(load_5m_bars_csv(args.vix_csv))
+        samples = enrich_samples_with_vix_and_nifty_expiry(samples, vix_map)
+        print(f"vix_enriched=True csv={args.vix_csv} aligned_samples={len(samples)}")
     print(f"bars={len(bars)} trade_samples={len(samples)} skip_weekdays={list(skip)}")
     for bps in thr_list:
         ev = evaluate_walk_forward_threshold(samples, bps)

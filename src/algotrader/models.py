@@ -114,6 +114,11 @@ class Tick:
     asks: tuple[DepthLevel, ...] = ()
     is_rest_fallback: bool = False
     exchange_ts_ms: int = 0
+    open_interest: int = 0
+    volume: int = 0
+    vwap_paise: int = 0
+    total_buy_qty: int = 0
+    total_sell_qty: int = 0
 
 
 @dataclass(frozen=True, slots=True)

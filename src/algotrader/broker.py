@@ -493,7 +493,7 @@ def parse_ws_quote(
     ts_ns: int,
     ist_sec: int,
 ) -> Tick | None:
-    """Parse SmartWebSocketV2 payload into Tick, embedding full 5-level depth safely."""
+    """Parse SmartWebSocketV2 payload into Tick, embedding 5-level depth and OI/volume/VWAP."""
     parsed = parse_ws_tick_paise(message)
     if parsed is None:
         return None
@@ -513,6 +513,11 @@ def parse_ws_quote(
         bids=bids,
         asks=asks,
         exchange_ts_ms=exchange_ts_ms,
+        open_interest=_safe_nonneg_int(message.get("open_interest")),
+        volume=_safe_nonneg_int(message.get("volume_trade_for_the_day")),
+        vwap_paise=_safe_nonneg_int(message.get("average_traded_price")),
+        total_buy_qty=_safe_nonneg_int(message.get("total_buy_quantity")),
+        total_sell_qty=_safe_nonneg_int(message.get("total_sell_quantity")),
     )
 
 

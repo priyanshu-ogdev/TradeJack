@@ -45,15 +45,18 @@ _INTERVAL_MINUTES = {
     "ONE_HOUR": 60,
     "ONE_DAY": 1440,
 }
+_INTERVAL_TAG_BY_NAME = {
+    "ONE_MINUTE": "1m",
+    "THREE_MINUTE": "3m",
+    "FIVE_MINUTE": "5m",
+    "TEN_MINUTE": "10m",
+    "FIFTEEN_MINUTE": "15m",
+    "THIRTY_MINUTE": "30m",
+    "ONE_HOUR": "1h",
+    "ONE_DAY": "1d",
+}
 _DEFAULT_OUT_BY_INTERVAL = {
-    "ONE_MINUTE": "data/history/sensex_1m.csv",
-    "THREE_MINUTE": "data/history/sensex_3m.csv",
-    "FIVE_MINUTE": "data/history/sensex_5m.csv",
-    "TEN_MINUTE": "data/history/sensex_10m.csv",
-    "FIFTEEN_MINUTE": "data/history/sensex_15m.csv",
-    "THIRTY_MINUTE": "data/history/sensex_30m.csv",
-    "ONE_HOUR": "data/history/sensex_1h.csv",
-    "ONE_DAY": "data/history/sensex_1d.csv",
+    k: f"data/history/sensex_{tag}.csv" for k, tag in _INTERVAL_TAG_BY_NAME.items()
 }
 
 
@@ -107,24 +110,27 @@ def _fetch_chunk(
     sleep_sec: float,
     *,
     today_ist: date | None = None,
+    exchange: str = "BSE",
+    symboltoken: str = _SENSEX_TOKEN,
 ) -> list[list[object]]:
     eff_start = _effective_fromdate(start_d, end_d, today_ist)
     payload = {
-        "exchange": "BSE",
-        "symboltoken": _SENSEX_TOKEN,
+        "exchange": exchange,
+        "symboltoken": symboltoken,
         "interval": interval,
         "fromdate": f"{eff_start.isoformat()} 09:15",
         "todate": f"{end_d.isoformat()} 15:30",
     }
-    backoff = max(sleep_sec, 1.0)
-    for attempt in range(4):
+    backoff = max(sleep_sec, 1.5)
+    max_attempts = 6
+    for attempt in range(max_attempts):
         wait_s = sleep_sec if attempt == 0 else backoff
         time.sleep(wait_s)
         try:
             resp = client.getCandleData(payload)
         except Exception as exc:  # noqa: BLE001 — SmartAPI raises custom DataException on 403
-            if _is_rate_error(str(exc)) and attempt < 3:
-                backoff *= 2.0
+            if _is_rate_error(str(exc)) and attempt < (max_attempts - 1):
+                backoff = min(backoff * 2.0, 30.0)
                 print(f"  rate-limited on {eff_start}..{end_d}, backing off {backoff:.1f}s")
                 continue
             raise RuntimeError(redact_secret_text(str(exc))) from None
@@ -137,8 +143,8 @@ def _fetch_chunk(
         raw_msg = resp.get("message", "") if isinstance(resp, dict) else str(resp)
         msg = redact_secret_text(str(raw_msg))
         code = resp.get("errorcode", "") if isinstance(resp, dict) else ""
-        if _is_rate_error(msg) and attempt < 3:
-            backoff *= 2.0
+        if _is_rate_error(msg) and attempt < (max_attempts - 1):
+            backoff = min(backoff * 2.0, 30.0)
             print(f"  rate-limited ({code}) on {eff_start}..{end_d}, backing off {backoff:.1f}s")
             continue
         if isinstance(resp, dict) and (resp.get("status") is False or code):
@@ -313,8 +319,10 @@ def fetch_sensex_history(
     allow_partial_today: bool = False,
     initial_rows: dict[str, tuple[object, object, object, object, object]] | None = None,
     now_ist: datetime | None = None,
+    exchange: str = "BSE",
+    symboltoken: str = _SENSEX_TOKEN,
 ) -> int:
-    """Download BSE Sensex spot OHLC candles safely into a deduplicated CSV."""
+    """Download SmartAPI historical OHLC candles safely into a deduplicated CSV."""
     if start_date > end_date:
         raise ValueError(f"start_date ({start_date}) must be <= end_date ({end_date})")
     norm_interval = interval.strip().upper()
@@ -347,7 +355,14 @@ def fetch_sensex_history(
         while cur <= end_date:
             chunk_end = min(end_date, cur + timedelta(days=chunk_days - 1))
             batch = _fetch_chunk(
-                client, cur, chunk_end, norm_interval, sleep_sec, today_ist=ref_now.date()
+                client,
+                cur,
+                chunk_end,
+                norm_interval,
+                sleep_sec,
+                today_ist=ref_now.date(),
+                exchange=exchange,
+                symboltoken=symboltoken,
             )
             if not batch and _has_weekday(cur, chunk_end):
                 print(f"  WARNING: empty weekday chunk {cur}..{chunk_end}")
@@ -355,6 +370,8 @@ def fetch_sensex_history(
             if skipped:
                 print(f"  WARNING: skipped {skipped} invalid API rows in {cur}..{chunk_end}")
             print(f"fetched {cur}..{chunk_end}: {len(batch)} rows (unique={len(rows_by_ts)})")
+            if rows_by_ts:
+                _write_history_csv_atomic(out_path, rows_by_ts)
             cur = chunk_end + timedelta(days=1)
     finally:
         with contextlib.suppress(Exception):
@@ -379,10 +396,17 @@ def main() -> int:
     )
     parser.add_argument("--end", default=default_end.isoformat(), help="End YYYY-MM-DD")
     parser.add_argument("--interval", default="FIVE_MINUTE")
+    parser.add_argument("--exchange", default="BSE", help="SmartAPI exchange (e.g. BSE, NSE, BFO)")
+    parser.add_argument("--token", default=_SENSEX_TOKEN, help="SmartAPI symboltoken")
+    parser.add_argument(
+        "--symbol",
+        default="sensex",
+        help="Short lowercase label for default output path (default: sensex)",
+    )
     parser.add_argument(
         "--out",
         default=None,
-        help="Output CSV path (default: interval-matched data/history/sensex_<tf>.csv)",
+        help="Output CSV path (default: data/history/<symbol>_<tf>.csv)",
     )
     parser.add_argument("--env-file", default=".env")
     parser.add_argument("--sleep-sec", type=float, default=1.0)
@@ -404,7 +428,9 @@ def main() -> int:
             f"Unsupported interval {args.interval!r}; "
             f"expected one of {sorted(_CHUNK_DAYS_BY_INTERVAL)}"
         )
-    out_path = Path(args.out or _DEFAULT_OUT_BY_INTERVAL[norm_interval])
+    sym_label = re.sub(r"[^a-z0-9_]+", "_", args.symbol.strip().lower()).strip("_") or "sensex"
+    default_out = f"data/history/{sym_label}_{_INTERVAL_TAG_BY_NAME[norm_interval]}.csv"
+    out_path = Path(args.out or default_out)
     existing = _load_existing_rows(out_path) if (args.merge and out_path.exists()) else None
     if args.start is not None:
         start_d = date.fromisoformat(args.start)
@@ -423,6 +449,8 @@ def main() -> int:
         allow_partial_today=args.allow_partial_today,
         initial_rows=existing,
         now_ist=now_ist,
+        exchange=args.exchange.strip().upper(),
+        symboltoken=args.token.strip(),
     )
     print(f"saved {count} unique bars -> {out_path}")
     return 0

@@ -30,6 +30,7 @@ from algotrader.dynamic_pair import (
 )
 from algotrader.ledger import LedgerMode, TradeLedger
 from algotrader.limit_ladder import resolve_reference_price_paise, select_ladder_price_paise
+from algotrader.ml_store import MarketDailyRecord, MlFeatureStore, TradeOutcomeRecord
 from algotrader.models import (
     EntryQuotes,
     ExitReason,
@@ -195,6 +196,7 @@ class SessionConfig:
     sizing: CapitalSizingConfig | None = None
     move_gate: MoveGateConfig | None = None
     market_data_client: object | None = None
+    ml_store_dir: str | None = None
 
 
 class TradingSessionRunner:
@@ -236,6 +238,9 @@ class TradingSessionRunner:
         self._md_client = session_config.market_data_client or broker
         self._store = state_store
         self._ledger = ledger
+        self._ml_store = (
+            MlFeatureStore(session_config.ml_store_dir) if session_config.ml_store_dir else None
+        )
         self._risk = DailyRiskGuard(session_config.risk)
         self._engine = StrangleEngine(session_config.strategy, effective_costs)
         self._queue: queue.SimpleQueue[Tick] = queue.SimpleQueue()
@@ -3884,6 +3889,7 @@ class TradingSessionRunner:
             self._gate_decision = self._missing_gate_decision("SCORE_FAILED")
             return
         self._save_gate_decision()
+        self._record_ml_daily_features(bar, max_gap)
         logger.info(
             "Move-gate decision: allow=%s p=%.3f exp=%.1fbps q50=%.1f q90=%.1f "
             "or5=(%.2f,%.2f,%.2f,%.2f) max_gap=%ds reason=%s",
@@ -3899,6 +3905,71 @@ class TradingSessionRunner:
             max_gap,
             self._gate_decision.reason,
         )
+
+    def _record_ml_daily_features(self, bar: Bar5m, max_gap: int) -> None:
+        if self._ml_store is None or self._gate_decision is None:
+            return
+        dec = self._gate_decision
+        try:
+            self._ml_store.append_daily_features(
+                MarketDailyRecord(
+                    trade_date=self._trade_date.isoformat(),
+                    session_id=self._boot_nonce,
+                    or5_open=bar.open,
+                    or5_high=bar.high,
+                    or5_low=bar.low,
+                    or5_close=bar.close,
+                    or5_ws_count=self._or5_ws_count,
+                    or5_rest_count=self._or5_rest_count,
+                    or5_max_gap_sec=max_gap,
+                    threshold_bps=dec.threshold_bps,
+                    cutoff=dec.cutoff,
+                    p_move=dec.p_move,
+                    expected_excursion_bps=dec.expected_excursion_bps,
+                    q50_excursion_bps=dec.q50_excursion_bps,
+                    q90_excursion_bps=dec.q90_excursion_bps,
+                    allow_trade=dec.allow_trade,
+                    reason=dec.reason,
+                )
+            )
+        except OSError as exc:
+            logger.warning("Failed appending ML daily features: %s", exc)
+
+    def _record_ml_trade_outcome(self, st: StrangleState) -> None:
+        if self._ml_store is None:
+            return
+        ce, pe = st.ce_leg, st.pe_leg
+        chg = (ce.accrued_charges_paise if ce else 0) + (pe.accrued_charges_paise if pe else 0)
+        ex_r = (
+            ce.exit_reason.value
+            if (ce and ce.exit_reason)
+            else (pe.exit_reason.value if (pe and pe.exit_reason) else "")
+        )
+        try:
+            self._ml_store.append_trade_outcome(
+                TradeOutcomeRecord(
+                    trade_date=self._trade_date.isoformat(),
+                    session_id=self._boot_nonce,
+                    mode=self._ledger_mode,
+                    entered=True,
+                    skip_reason="",
+                    ce_symbol=ce.contract.symbol if ce else "",
+                    pe_symbol=pe.contract.symbol if pe else "",
+                    qty_per_leg=ce.qty if ce else (pe.qty if pe else 0),
+                    actual_ce_px_paise=ce.entry_price_paise if ce else 0,
+                    actual_pe_px_paise=pe.entry_price_paise if pe else 0,
+                    exit_reason=ex_r,
+                    gross_pnl_paise=st.realized_pnl_paise + chg,
+                    charges_paise=chg,
+                    net_pnl_paise=st.realized_pnl_paise,
+                    ce_mfe_paise=ce.highest_ltp_paise if ce else 0,
+                    ce_mae_paise=ce.lowest_ltp_paise if ce else 0,
+                    pe_mfe_paise=pe.highest_ltp_paise if pe else 0,
+                    pe_mae_paise=pe.lowest_ltp_paise if pe else 0,
+                )
+            )
+        except OSError as exc:
+            logger.warning("Failed appending ML trade outcome: %s", exc)
 
     @staticmethod
     def _max_or5_gap_sec(ordered: Sequence[tuple[int, int, float]]) -> int:
@@ -4527,6 +4598,11 @@ class TradingSessionRunner:
                 except OSError as exc:
                     self._health.record_alert(f"LEDGER_WRITE_FAILED: {exc}")
                     logger.error("Failed persisting closed leg to ledger: %s", exc)
+            if (
+                self._state.phase is StranglePhase.CLOSED
+                and prev_state.phase is not StranglePhase.CLOSED
+            ):
+                self._record_ml_trade_outcome(self._state)
 
 
 def _leg_sig(leg: LegPosition | None) -> tuple[object, ...]:
